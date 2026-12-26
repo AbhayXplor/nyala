@@ -642,6 +642,235 @@ bool kv_type_from_name(const std::string& s, ggml_type& out) {
     return false;
 }
 
+bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOptions& opt, FitPlan& plan, std::string& err) {
+    plan = FitPlan();
+    err.clear();
+    plan.kv_k = opt.kv_k;
+    plan.kv_v = opt.kv_v;
+    plan.ctx = opt.ctx > 0 ? opt.ctx : 4096;
+
+    const std::vector<std::string> shards = gguf_discover_shards(path);
+    ggml_context* mctx0 = nullptr;
+    gguf_context* g0 = gguf_init_from_file(shards[0].c_str(), {true, &mctx0});
+    if (!g0) {
+        err = "cannot open GGUF: " + path;
+        return false;
+    }
+    const KeyReader kr{g0};
+    const std::string arch = kr.str("general.architecture");
+    const std::string A = arch + ".";
+    auto key = [&](const char* suffix) { return A + suffix; };
+    const uint32_t n_layer = kr.u32(key("block_count").c_str(), 0);
+    const uint32_t n_embd = kr.u32(key("embedding_length").c_str(), 0);
+    const uint32_t n_head = kr.u32(key("attention.head_count").c_str(), 0);
+    const uint32_t n_head_kv = kr.u32(key("attention.head_count_kv").c_str(), n_head);
+    const uint32_t head_dim = kr.u32(key("attention.key_length").c_str(), n_head ? n_embd / n_head : 0);
+    const uint32_t head_dim_v = kr.u32(key("attention.value_length").c_str(), head_dim);
+    const uint32_t n_ctx_train = kr.u32(key("context_length").c_str(), 0);
+    const uint32_t n_expert = kr.u32(key("expert_count").c_str(), 0);
+    if (n_layer == 0 || n_embd == 0 || head_dim == 0 || head_dim_v == 0) {
+        err = "incomplete hyper-parameters in GGUF metadata";
+        gguf_free(g0);
+        if (mctx0) ggml_free(mctx0);
+        return false;
+    }
+
+    std::vector<size_t> dense(n_layer, 0), exps(n_layer, 0);
+    size_t head_bytes = 0, total_bytes = 0;
+    for (size_t si = 0; si < shards.size(); ++si) {
+        gguf_context* g = g0;
+        ggml_context* smctx = mctx0;
+        if (si > 0) {
+            smctx = nullptr;
+            g = gguf_init_from_file(shards[si].c_str(), {true, &smctx});
+            if (!g) {
+                err = "cannot open GGUF: " + shards[si];
+                gguf_free(g0);
+                if (mctx0) ggml_free(mctx0);
+                return false;
+            }
+        }
+        const int64_t nt = gguf_get_n_tensors(g);
+        for (int64_t i = 0; i < nt; ++i) {
+            const std::string name = gguf_get_tensor_name(g, i);
+            const size_t sz = gguf_get_tensor_size(g, i);
+            total_bytes += sz;
+            // token_embd.weight stays on CPU (also used by GET_ROWS); output
+            // tensors follow the head device; block tensors follow their layer.
+            if (name == "output.weight" || name == "output_norm.weight") {
+                head_bytes += sz;
+            } else if (name.rfind("blk.", 0) == 0) {
+                const int il = atoi(name.c_str() + 4);
+                if (il >= 0 && il < (int) n_layer) {
+                    if (name.find("_exps.weight") != std::string::npos) exps[(size_t) il] += sz;
+                    else dense[(size_t) il] += sz;
+                }
+            }
+        }
+        if (si > 0) {
+            gguf_free(g);
+            if (smctx) ggml_free(smctx);
+        }
+    }
+    gguf_free(g0);
+    if (mctx0) ggml_free(mctx0);
+    plan.weights_bytes = total_bytes;
+
+    if (!env.gpu) {
+        int ctx = opt.ctx > 0 ? opt.ctx : 4096;
+        if (n_ctx_train > 0 && ctx > (int) n_ctx_train) ctx = (int) n_ctx_train;
+        plan.ok = true;
+        plan.gpu = false;
+        plan.ctx = ctx;
+        char buf[256];
+        snprintf(buf, sizeof(buf), "device=%s (CPU): no GPU placement needed, weights=%.0f MiB, ctx=%d", ggml_backend_dev_name(env.dev), total_bytes / 1048576.0, ctx);
+        plan.note = buf;
+        return true;
+    }
+
+    size_t free_mem = 0, total_mem = 0;
+    ggml_backend_dev_memory(env.dev, &free_mem, &total_mem);
+    size_t base = free_mem;
+    if (opt.max_vram_bytes > 0 && (base == 0 || opt.max_vram_bytes < base)) base = opt.max_vram_bytes;
+    const size_t allowed = base > opt.margin_bytes ? base - opt.margin_bytes : 0;
+    plan.free_bytes = free_mem;
+    plan.budget_bytes = allowed;
+    if (base == 0 || allowed == 0) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "device budget too small (free=%.0f MiB, cap=%.0f MiB, margin=%.0f MiB)", free_mem / 1048576.0, opt.max_vram_bytes / 1048576.0,
+                 opt.margin_bytes / 1048576.0);
+        err = buf;
+        return false;
+    }
+
+    // Engine KV layout matches HParams::kv_embd(): kv_heads * head_dim_v for K and V.
+    const size_t n_embd_k = (size_t) n_head_kv * head_dim_v;
+    const size_t n_embd_v = (size_t) n_head_kv * head_dim_v;
+    const int units = (int) n_layer + 1;  // blocks + output head
+    const int max_ngl = opt.n_gpu_layers < 0 ? units : std::min(opt.n_gpu_layers, units);
+    const int min_ncmoe = std::min(std::max(opt.n_cpu_moe, 0), (int) n_layer);
+    int desired_ctx = opt.ctx > 0 ? opt.ctx : 4096;
+    if (n_ctx_train > 0 && desired_ctx > (int) n_ctx_train) desired_ctx = (int) n_ctx_train;
+    if (desired_ctx < 256) desired_ctx = 256;
+
+    // Quality tiers: the requested KV type and q8_0 (near-f16 with rotation)
+    // are tried before q4_0, which stays lossy even with rotation. Within a
+    // tier the planner maximizes GPU layer units, then prefers the requested
+    // KV type, then fewer routed experts on CPU.
+    std::vector<std::pair<ggml_type, ggml_type>> kvs_good, kvs_poor;
+    kvs_good.push_back({opt.kv_k, opt.kv_v});
+    if (opt.kv_k == opt.kv_v && opt.kv_k == GGML_TYPE_F16) kvs_good.push_back({GGML_TYPE_Q8_0, GGML_TYPE_Q8_0});
+    if (opt.kv_k == opt.kv_v && (opt.kv_k == GGML_TYPE_F16 || opt.kv_k == GGML_TYPE_Q8_0)) kvs_poor.push_back({GGML_TYPE_Q4_0, GGML_TYPE_Q4_0});
+    auto kv_rank = [&](ggml_type kk, ggml_type kv) { return (kk == opt.kv_k && kv == opt.kv_v) ? 0 : (kk == GGML_TYPE_Q8_0 ? 1 : 2); };
+
+    struct Cand {
+        bool found = false;
+        int ngl = 0, ncmoe = 0, ctx = 0;
+        ggml_type kk = GGML_TYPE_F16, kv = GGML_TYPE_F16;
+        size_t gw = 0, gkv = 0;
+    };
+    auto try_ctx = [&](int ctx, const std::vector<std::pair<ggml_type, ggml_type>>& kvs, Cand& best) -> bool {
+        for (const auto& p : kvs) {
+            const size_t k_per = ggml_row_size(p.first, (int64_t) n_embd_k);
+            const size_t v_per = ggml_row_size(p.second, (int64_t) n_embd_v);
+            for (int ngl = max_ngl; ngl >= 1; --ngl) {
+                const int first_gpu = units - ngl;
+                const size_t gkv = (size_t) (ngl - 1) * (k_per + v_per) * (size_t) ctx;
+                const int ncmoe_end = n_expert > 0 ? (int) n_layer : min_ncmoe;
+                bool any = false;
+                for (int ncmoe = min_ncmoe; ncmoe <= ncmoe_end; ++ncmoe) {
+                    size_t gw = head_bytes;  // ngl >= 1: output head is on the GPU
+                    for (int il = std::max(0, first_gpu); il < (int) n_layer; ++il) {
+                        gw += dense[(size_t) il];
+                        if (il >= ncmoe) gw += exps[(size_t) il];
+                    }
+                    if (gw + gkv > allowed) continue;
+                    const int rank = kv_rank(p.first, p.second);
+                    const int best_rank = kv_rank(best.kk, best.kv);
+                    const bool better = !best.found || ngl > best.ngl ||
+                                        (ngl == best.ngl && rank < best_rank) ||
+                                        (ngl == best.ngl && rank == best_rank && ncmoe < best.ncmoe);
+                    if (better) {
+                        best.found = true;
+                        best.ngl = ngl;
+                        best.ncmoe = ncmoe;
+                        best.ctx = ctx;
+                        best.kk = p.first;
+                        best.kv = p.second;
+                        best.gw = gw;
+                        best.gkv = gkv;
+                    }
+                    any = true;
+                }
+                // Lower ngl cannot beat a fitting ngl for this KV type (ngl is the top key).
+                if (any) break;
+            }
+        }
+        return best.found;
+    };
+
+    Cand best;
+    auto try_all_at = [&](int ctx) -> bool {
+        if (try_ctx(ctx, kvs_good, best)) return true;
+        if (try_ctx(ctx, kvs_poor, best)) return true;
+        return false;
+    };
+    if (!try_all_at(desired_ctx)) {
+        // Last resort: shrink context (2048, 1024, 512, 256) before giving up.
+        for (int c = 2048; c >= 256; c /= 2) {
+            if (c >= desired_ctx) continue;
+            if (try_all_at(c)) break;
+        }
+    }
+    if (!best.found) {
+        char buf[384];
+        snprintf(buf, sizeof(buf),
+                 "model does not fit in %.0f MiB device budget (weights=%.0f MiB; free=%.0f MiB, margin=%.0f MiB, cap=%.0f MiB); use --device cpu or allow more memory",
+                 allowed / 1048576.0, total_bytes / 1048576.0, free_mem / 1048576.0, opt.margin_bytes / 1048576.0, opt.max_vram_bytes / 1048576.0);
+        err = buf;
+        return false;
+    }
+
+    bool grown = false;
+    if (opt.ctx == 0) {
+        const size_t gkv_tok = (size_t) (best.ngl - 1) * (ggml_row_size(best.kk, (int64_t) n_embd_k) + ggml_row_size(best.kv, (int64_t) n_embd_v));
+        if (gkv_tok > 0) {
+            const size_t avail = allowed > best.gw ? allowed - best.gw : 0;
+            int c = (int) (avail / gkv_tok);
+            c = (c / 256) * 256;
+            if (c < 256) c = 256;
+            if (n_ctx_train > 0 && c > (int) n_ctx_train) c = (int) n_ctx_train / 256 * 256;
+            if (c > 32768) c = 32768;
+            if (c > best.ctx) {
+                best.ctx = c;
+                best.gkv = gkv_tok * (size_t) c;
+                grown = true;
+            }
+        }
+    }
+
+    plan.ok = true;
+    plan.gpu = true;
+    plan.n_gpu_layers = best.ngl;
+    plan.n_cpu_moe = best.ncmoe;
+    plan.kv_k = best.kk;
+    plan.kv_v = best.kv;
+    plan.ctx = best.ctx;
+    plan.est_gpu_weights = best.gw;
+    plan.est_gpu_kv = best.gkv;
+    plan.spare_bytes = allowed > best.gw + best.gkv ? allowed - best.gw - best.gkv : 0;
+    char buf[768];
+    const std::string cap_str = opt.max_vram_bytes > 0 ? std::to_string(opt.max_vram_bytes >> 20) + " MiB" : std::string("none");
+    snprintf(buf, sizeof(buf),
+             "device=%s free=%.0f MiB cap=%s margin=%.0f MiB allowed=%.0f MiB | weights=%.0f MiB | plan gpu_layers=%d/%d n_cpu_moe=%d/%u kv=%s/%s ctx=%d%s | est gpu_weights=%.0f MiB gpu_kv=%.0f MiB spare=%.0f MiB",
+             ggml_backend_dev_name(env.dev), free_mem / 1048576.0, cap_str.c_str(), opt.margin_bytes / 1048576.0, allowed / 1048576.0, total_bytes / 1048576.0,              best.ngl,
+             units, best.ncmoe, n_layer, ggml_type_name(best.kk), ggml_type_name(best.kv), best.ctx,
+             (std::string(grown ? " (grown)" : "") + (kv_rank(best.kk, best.kv) == 2 ? " (q4_0 KV is lossy)" : "")).c_str(), best.gw / 1048576.0, best.gkv / 1048576.0,
+             plan.spare_bytes / 1048576.0);
+    plan.note = buf;
+    return true;
+}
+
 int model_auto_ctx(const Model& m, const GgmlEnv& env, ggml_type kv_type_k, ggml_type kv_type_v) {
     // Auto-fit: use the largest KV cache (multiple of 256 tokens) that fits in
     // the free device memory, keeping 256 MiB of headroom for compute buffers.

@@ -147,6 +147,35 @@ void model_free(Model& m);
 int model_auto_ctx(const Model& m, const GgmlEnv& env, ggml_type kv_type_k = GGML_TYPE_F16, ggml_type kv_type_v = GGML_TYPE_F16);
 // Parse a KV cache type name (f16, q8_0, q4_0). Returns false for unsupported names.
 bool kv_type_from_name(const std::string& s, ggml_type& out);
+
+// Auto-fit planner: reads only the GGUF directory (no weights) and chooses
+// GPU placement, KV type and context to fit a device memory budget.
+struct FitOptions {
+    size_t max_vram_bytes = 0;           // cap on the device budget; 0 = use free device memory
+    size_t margin_bytes = 512ull << 20;  // headroom for compute buffers and fragmentation
+    int ctx = 4096;                      // requested context; 0 = grow into spare budget
+    ggml_type kv_k = GGML_TYPE_F16;
+    ggml_type kv_v = GGML_TYPE_F16;
+    int n_gpu_layers = -1;               // upper bound; -1 = all layer units
+    int n_cpu_moe = 0;                   // lower bound for routed experts kept on CPU
+};
+struct FitPlan {
+    bool ok = false;
+    bool gpu = false;  // false = CPU device, no GPU placement needed
+    int n_gpu_layers = 0;
+    int n_cpu_moe = 0;
+    int ctx = 4096;
+    ggml_type kv_k = GGML_TYPE_F16;
+    ggml_type kv_v = GGML_TYPE_F16;
+    size_t budget_bytes = 0;  // usable budget after margin
+    size_t free_bytes = 0;
+    size_t weights_bytes = 0;
+    size_t est_gpu_weights = 0;
+    size_t est_gpu_kv = 0;
+    size_t spare_bytes = 0;
+    std::string note;
+};
+bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOptions& opt, FitPlan& plan, std::string& err);
 bool model_validate(const Model& m, std::string& err);
 std::string model_summary(const Model& m);
 

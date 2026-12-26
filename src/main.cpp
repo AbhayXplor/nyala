@@ -52,6 +52,8 @@ static void print_usage() {
         "  --kv-v T          V cache type (overrides --kv-type for V)\n"
         "  --kv-rot on|off   Hadamard rotation for quantized KV caches (default: on)\n"
         "  --prefix-cache on|off  serve: reuse the KV cache across requests (default: on)\n"
+        "  --fit             auto-fit GPU layers, routed experts, KV type and ctx to device memory\n"
+        "  --max-vram-mib N  memory budget cap for --fit (testing; default: free device memory)\n"
         "  --logits-out FILE   dump last prompt logits (binary: u32 count + f32[n])\n"
         "  --bench-tokens N    synthetic prompt length for bench when -p is omitted (default: 256)\n"
         "  --port N          port for serve (default: 8080)\n"
@@ -80,6 +82,8 @@ struct Options {
     ggml_type kv_type_v = GGML_TYPE_F16;
     int kv_rot = 1;          // 1 = Hadamard rotation for quantized KV (auto), 0 = off
     bool prefix_cache = true;  // serve: reuse KV rows for a shared prompt prefix
+    bool fit = false;          // auto-fit placement/ctx/kv type to device memory
+    int max_vram_mib = 0;      // --fit budget cap in MiB (0 = free device memory)
     int port = 8080;
     std::string host = "127.0.0.1";
     std::string logits_out;
@@ -188,6 +192,12 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--prefix-cache");
             if (!v) return false;
             o.prefix_cache = !(strcmp(v, "off") == 0 || strcmp(v, "0") == 0 || strcmp(v, "false") == 0);
+        } else if (a == "--fit") {
+            o.fit = true;
+        } else if (a == "--max-vram-mib") {
+            const char* v = need("--max-vram-mib");
+            if (!v) return false;
+            o.max_vram_mib = atoi(v);
         } else if (a == "--port") {
             const char* v = need("--port");
             if (!v) return false;
@@ -504,6 +514,54 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
     return 0;
 }
 
+// Resolve --fit before loading the model: scan the GGUF directory, choose GPU
+// placement, KV type and context to fit the device budget and update options.
+static bool apply_fit(Options& o) {
+    if (!o.fit) {
+        if (o.max_vram_mib > 0) NYALA_LOG("warning: --max-vram-mib is only used with --fit (ignored)");
+        return true;
+    }
+    GgmlEnv env;
+    std::string err;
+    if (!env_init(env, o.ggml_dir, o.device, o.threads, err)) {
+        if (o.device == "auto") {
+            NYALA_LOG("[fit] device init failed (%s); using CPU", err.c_str());
+            o.device = "cpu";
+            return true;
+        }
+        NYALA_LOG("error: --fit: %s", err.c_str());
+        return false;
+    }
+    FitOptions fo;
+    fo.max_vram_bytes = o.max_vram_mib > 0 ? (size_t) o.max_vram_mib << 20 : 0;
+    fo.ctx = o.ctx;
+    fo.kv_k = o.kv_type_k;
+    fo.kv_v = o.kv_type_v;
+    fo.n_gpu_layers = o.n_gpu_layers;
+    fo.n_cpu_moe = o.n_cpu_moe;
+    FitPlan plan;
+    if (!model_fit_plan(o.model, env, fo, plan, err)) {
+        env_free(env);
+        if (o.device == "auto") {
+            NYALA_LOG("[fit] %s; falling back to CPU", err.c_str());
+            o.device = "cpu";
+            return true;
+        }
+        NYALA_LOG("error: --fit: %s", err.c_str());
+        return false;
+    }
+    env_free(env);
+    if (plan.gpu) {
+        o.n_gpu_layers = plan.n_gpu_layers;
+        o.n_cpu_moe = plan.n_cpu_moe;
+        o.kv_type_k = plan.kv_k;
+        o.kv_type_v = plan.kv_v;
+        o.ctx = plan.ctx;
+    }
+    NYALA_LOG("[fit] %s", plan.note.c_str());
+    return true;
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -532,6 +590,7 @@ int main(int argc, char** argv) {
             NYALA_LOG("error: serve needs -m MODEL.gguf");
             return 2;
         }
+        if (!apply_fit(o)) return 1;
         ServeOptions so;
         so.ggml_dir = o.ggml_dir;
         so.device = o.device;
@@ -563,6 +622,7 @@ int main(int argc, char** argv) {
         NYALA_LOG("error: -p PROMPT is required");
         return 2;
     }
+    if (!apply_fit(o)) return 1;
 
     const bool bench_mode = o.cmd == "bench";
     if (bench_mode && o.samp.temp <= 0.0f) o.samp.temp = 0.0f;  // greedy by default for benchmarks

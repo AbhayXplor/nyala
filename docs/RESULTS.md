@@ -165,6 +165,29 @@ matched characters); it is not caused by the cache logic (chunked prefill
 without cache shows the same diff). The last two prompt tokens are recomputed
 as a prefill batch; the cache is single-entry and is cleared on error/restart.
 
+### 3d. Auto-fit planner (issue #11)
+
+`tests/auto_fit.py`, RTX 4060 Laptop 8 GB, free device memory 7099 MiB,
+margin 512 MiB, default ctx 4096. "allowed" is the budget after the margin.
+
+| model | cap | allowed | chosen plan | est GPU weights + KV | actual |
+|---|---|---:|---|---:|---:|
+| Qwen3-0.6B Q4 | none | 6587 | 29/29 units, f16, ctx 4096 | 251 + 448 = 699 | 250.9 + 448.0 |
+| Qwen3-0.6B Q4 | none, `-c 0` | 6587 | 29/29 units, f16, ctx 32768 (grown) | 251 + 3584 = 3835 | 250.9 + 3584.0 |
+| Qwen3-0.6B Q4 | 800 | 288 | 17/29 units, q8_0 (rot), ctx 4096 | 143 + 136 = 279 | 143.4 + 136.0 |
+| Granite 3B-A800M | none | 6587 | 33/33 units, ncmoe 0, f16, ctx 4096 | 1863 + 256 = 2119 | 1862.7 + 256.0 |
+| Granite 3B-A800M | 1200 | 688 | 33/33 units, ncmoe 27/32, f16, ctx 4096 | 411 + 256 = 667 | 410.8 + 256.0 |
+| Granite 3B-A800M | 900 | 388 | 33/33 units, ncmoe 32/32, f16, ctx 4096 | 119 + 256 = 375 | 119.0 + 256.0 |
+
+Estimates match the engine's actual GPU allocation within about 1 MiB on every
+case. Greedy text from a `--fit` run equals an explicit run with the chosen
+`-ngl`, `--n-cpu-moe`, `--kv-type` and `-c` flags. A 100 MiB cap fails cleanly
+on `--device cuda` ("device budget too small") and falls back to CPU on
+`--device auto`; `--fit` on `--device cpu` logs that no GPU placement is needed;
+`serve --fit --max-vram-mib 1200` starts and passes `/health`. The planner keeps
+the requested KV type (and q8_0 as a near-f16 fallback) over lowering layers or
+using q4_0; a 512 MiB margin is reserved instead of modeling compute buffers.
+
 ## 4. Correctness vs llama.cpp
 
 Method: `tests/verify.py` (greedy 24 tokens; last-prompt-token logits via
