@@ -305,31 +305,7 @@ static bool load_everything(Loaded& L, const Options& o, const std::string& devi
     }
     L.eng.n_batch = o.batch;
     L.eng.flash_attn = (o.flash_attn != 0);
-    int ctx = o.ctx;
-    if (ctx <= 0) {
-        // Auto-fit: use the largest KV cache (multiple of 256 tokens) that fits in
-        // the free device memory, keeping 256 MiB of headroom for compute buffers.
-        const HParams& hp = L.model.hp;
-        size_t free_mem = 0, total_mem = 0;
-        ggml_backend_dev_memory(L.env.dev, &free_mem, &total_mem);
-        size_t kv_per_tok = 2ull * ((size_t) hp.kv_embd() + (size_t) hp.head_dim_v * hp.kv_heads()) * 2ull * hp.n_layer;
-        size_t used_gpu = L.model.gpu_bytes;
-        if (L.env.gpu) {
-            size_t gpu_layers = 0;
-            for (int d : L.model.layer_dev) if (d == 1) gpu_layers++;
-            kv_per_tok = kv_per_tok / hp.n_layer * gpu_layers;
-        }
-        const size_t headroom = 256ull << 20;
-        const size_t used = used_gpu + headroom;
-        const size_t avail = free_mem > used ? free_mem - used : 0;
-        int auto_ctx = kv_per_tok ? (int) (avail / kv_per_tok) : 4096;
-        auto_ctx = (auto_ctx / 256) * 256;
-        if (auto_ctx < 256) auto_ctx = 256;
-        if (hp.n_ctx_train > 0 && (uint32_t) auto_ctx > hp.n_ctx_train) auto_ctx = (int) (hp.n_ctx_train / 256 * 256);
-        if (auto_ctx > 32768) auto_ctx = 32768;
-        ctx = auto_ctx;
-        NYALA_LOG("[mem] -c auto: context=%d (free=%.0f MiB, gpu weights=%.0f MiB, gpu kv/token=%.0f KiB)", ctx, free_mem / 1048576.0, used_gpu / 1048576.0, kv_per_tok / 1024.0);
-    }
+    const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(L.model, L.env);
     if (!L.eng.init(L.model, L.env, ctx, L.err)) {
         L.tok.free();
         model_free(L.model);
@@ -529,7 +505,7 @@ int main(int argc, char** argv) {
         so.host = o.host;
         so.port = o.port;
         so.threads = o.threads;
-        so.ctx = o.ctx > 0 ? o.ctx : 4096;
+        so.ctx = o.ctx;  // 0 = auto-fit (resolved by serve_run)
         so.batch = o.batch;
         so.flash_attn = (o.flash_attn != 0);
         so.n_gpu_layers = o.n_gpu_layers;

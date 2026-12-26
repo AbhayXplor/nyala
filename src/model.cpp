@@ -632,6 +632,32 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
     return true;
 }
 
+int model_auto_ctx(const Model& m, const GgmlEnv& env) {
+    // Auto-fit: use the largest KV cache (multiple of 256 tokens) that fits in
+    // the free device memory, keeping 256 MiB of headroom for compute buffers.
+    // With partial offload only GPU weights and GPU-resident layers' KV count.
+    const HParams& hp = m.hp;
+    size_t free_mem = 0, total_mem = 0;
+    ggml_backend_dev_memory(env.dev, &free_mem, &total_mem);
+    size_t kv_per_tok = 2ull * ((size_t) hp.kv_embd() + (size_t) hp.head_dim_v * hp.kv_heads()) * 2ull * hp.n_layer;
+    const size_t used_gpu = m.gpu_bytes;
+    if (env.gpu && hp.n_layer > 0) {
+        size_t gpu_layers = 0;
+        for (int d : m.layer_dev) if (d == 1) gpu_layers++;
+        kv_per_tok = kv_per_tok / hp.n_layer * gpu_layers;
+    }
+    const size_t headroom = 256ull << 20;
+    const size_t used = used_gpu + headroom;
+    const size_t avail = free_mem > used ? free_mem - used : 0;
+    int ctx = kv_per_tok ? (int) (avail / kv_per_tok) : 4096;
+    ctx = (ctx / 256) * 256;
+    if (ctx < 256) ctx = 256;
+    if (hp.n_ctx_train > 0 && (uint32_t) ctx > hp.n_ctx_train) ctx = (int) (hp.n_ctx_train / 256 * 256);
+    if (ctx > 32768) ctx = 32768;
+    NYALA_LOG("[mem] -c auto: context=%d (free=%.0f MiB, gpu weights=%.0f MiB, gpu kv/token=%.0f KiB)", ctx, free_mem / 1048576.0, used_gpu / 1048576.0, kv_per_tok / 1024.0);
+    return ctx;
+}
+
 void model_free(Model& m) {
     if (m.wbuf) {
         ggml_backend_buffer_free(m.wbuf);
