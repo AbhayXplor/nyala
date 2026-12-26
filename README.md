@@ -123,6 +123,7 @@ Options:
 | `--flash-attn on\|off` | flash attention (`ggml_flash_attn_ext`) or manual softmax attention (default on) |
 | `--kv-type T`, `--kv-k T`, `--kv-v T` | KV cache type `f16` (default), `q8_0` or `q4_0`; `--kv-type` sets both sides |
 | `--kv-rot on\|off` | orthogonal Hadamard rotation for quantized KV caches (default `on`; applies only when KV is quantized) |
+| `--prefix-cache on\|off` | `serve`: reuse KV rows for the common prefix of consecutive requests (default `on`) |
 | `--logits-out FILE` | dump last-prompt-token logits (u32 count + f32[n]) |
 | `--bench-tokens N` | synthetic prompt length for `bench` when `-p` is omitted (default 256) |
 | `--json` | machine-readable stats |
@@ -137,6 +138,14 @@ Options:
 * `GET /v1/models`
 * `POST /v1/completions`: `{"prompt": "...", "max_tokens": 64, "temperature": 0.7, "top_p": 0.95, "seed": 1}`
 * `POST /v1/chat/completions`: `{"messages":[{"role":"user","content":"..."}], "max_tokens": 64}`
+
+`serve` keeps a single-entry KV prefix cache. It tracks the tokens whose KV
+rows are live (prompt plus generated tokens that were evaluated) and, on the
+next request, reuses the longest common prefix with the new prompt. Only the
+suffix is prefilled; the last two prompt tokens are always recomputed through
+the prefill graph. Non-stream responses report
+`usage.prompt_tokens_details.cached_tokens`; the server log prints
+`prompt=... cached=...`. `--prefix-cache off` disables reuse for A/B checks.
 
 `stream: true` is supported on both endpoints via server-sent events:
 `Content-Type: text/event-stream`, one `data: {chunk}` JSON object per token
@@ -159,6 +168,11 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
   RoPE, V is rotated before the cache write, and the attention output is
   unrotated again (`--kv-rot on` by default). The transform is orthogonal, so
   attention is unchanged in exact math; it spreads outliers before quantization.
+* **Prefix cache (`serve`):** the KV rows of the last request stay live; the
+  next request reuses the longest common token prefix (for repeated prompts and
+  multi-turn chats) and prefills only the suffix with absolute positions. Stale
+  rows past the live length are masked out, so no erase is needed. An error or
+  overflow invalidates the entry.
 * **Partial offload:** weights are placed per tensor. `-ngl` puts the last N
   layer units on GPU (blocks plus the output head; token embeddings stay on
   CPU), and `--n-cpu-moe` keeps routed expert tensors of the first N layers on
@@ -216,6 +230,14 @@ Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
   CPU, 201.7 vs 201.8 CUDA). q4_0 KV stays lossy for both nyala and llama.cpp
   (llama q4_0 itself: KLD 3.9 CPU / 5.9 CUDA vs f16); rotation moved nyala
   closer to llama q4_0 on CUDA (KLD 0.82 -> 0.25).
+* Server prefix cache (`tests/serve_prefix.py`): on CPU, a 542-token prompt
+  drops from 807 ms cold to 27 ms cached (about 30x faster to first token, 540
+  cached tokens); a 401-token prompt with 8 generated tokens drops from 663 to
+  111 ms. On CUDA the same 542-token prompt went from 93 ms to 39 ms in one
+  run; CUDA timings are noisy on this laptop. Multi-turn chat reused 28 of 44
+  prompt tokens; a different prompt evicts the entry. Cached-prefix logits
+  differ from a cold prefill only by batch-shape rounding (KLD 0.0055, same
+  argmax on Qwen3 CPU), so a near-tie greedy token can flip.
 
 Correctness against llama.cpp (`tests/verify.py`, 24 greedy tokens and
 last-prompt-token logits; latest run `tests/results/20261226_210810`:
@@ -245,6 +267,9 @@ last-prompt-token logits; latest run `tests/results/20261226_210810`:
   (issue #10).
 * No multi-sequence batching; `serve` handles one request at a time (SSE
   streaming is supported, concurrent requests are not); no auth.
+* The server prefix cache holds one entry (the last request's tokens); restart
+  clears it. Cached-prefix logits differ from a cold prefill by tiny
+  batch-shape rounding (KLD ~0.006), which can flip a near-tie greedy token.
 * Only tested on this laptop; other hardware, OSes and GPUs are unverified.
 * Only `qwen3` and `granitemoe` architectures are implemented (`qwen4exp`,
   Gemma 4, etc. are not).
@@ -253,8 +278,9 @@ last-prompt-token logits; latest run `tests/results/20261226_210810`:
 
 ```bash
 cd inference-engine
-python tests/verify.py     # correctness vs llama.cpp, writes tests/results/<stamp>/
-python bench/run_bench.py  # nyala vs llama-bench, writes bench/results/<stamp>/
+python tests/verify.py              # correctness vs llama.cpp, writes tests/results/<stamp>/
+python tests/serve_prefix.py cuda   # server prefix cache check (cuda or cpu)
+python bench/run_bench.py           # nyala vs llama-bench, writes bench/results/<stamp>/
 ```
 
 ## Reused components and licences

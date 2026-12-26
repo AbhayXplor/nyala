@@ -3,6 +3,11 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Server KV prefix cache: `serve` keeps the live token sequence of the last
+  request, reuses the longest common prefix with the next prompt, prefills only
+  the suffix, reports `usage.prompt_tokens_details.cached_tokens` and logs
+  `cached=...`; `--prefix-cache on|off` (default on) and
+  `tests/serve_prefix.py` check (#29).
 - Hadamard rotation for quantized KV caches (`--kv-rot on|off`, default on
   when KV is quantized): Q/K rotated after RoPE, V rotated before the cache
   write, attention output unrotated before `wo`, with per-device F32
