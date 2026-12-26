@@ -4,7 +4,9 @@
 Test shapes:
   * nyala: synthetic 256-token prompt, 64 generated tokens (-b 256, -c 1024, flash attention on),
     warm-up before timing, median of 3 runs. `bench` uses the same token id generator each run.
-  * llama-bench: -p 256 -n 64 -r 3, threads 6, ngl 0 (CPU) or 99 (CUDA).
+  * llama-bench: -p 256 -n 64 -r 3, threads 6. CPU uses `-dev none`: with
+    `-ngl 0` llama-bench still offloads matmuls to CUDA through op-offload, so
+    that row is NOT a pure CPU measurement. CUDA uses `-ngl 99`.
 
 Raw outputs and results.json are written to bench/results/<timestamp>/; summary.md has the table.
 """
@@ -111,6 +113,10 @@ def main():
         for dev in ("cpu", "cuda"):
             ngl = "0" if dev == "cpu" else "99"
             cmd = [str(LLAMA_BENCH), "-m", model, "-ngl", ngl, "-t", str(THREADS), "-p", str(PP), "-n", str(TG), "-r", "3"]
+            if dev == "cpu":
+                # Disable CUDA devices entirely: -ngl 0 alone still lets llama.cpp
+                # run host-weight matmuls on the GPU (op-offload).
+                cmd[1:1] = ["-dev", "none"]
             rc, out, err = run(cmd)
             (outdir / f"llama_bench_{name}_{dev}.txt").write_text(out + "\n--- stderr ---\n" + err, encoding="utf-8")
             parsed = parse_llama_bench(out)
@@ -129,7 +135,7 @@ def main():
     lines = ["# Benchmark results " + stamp, "",
              f"Hardware: this laptop (RTX 4060 Laptop 8GB, i7-13620H). Threads={THREADS}, ctx={CTX}, batch={BATCH}, pp={PP}, tg={TG}, median of {REPS}.",
              "nyala: synthetic token prompt, flash attention on unless noted, warm-up before timing.",
-             "llama.cpp: llama-bench, same pp/tg sizes.", "",
+             "llama.cpp: llama-bench, same pp/tg sizes; CPU row uses -dev none (pure CPU, no CUDA op-offload), CUDA row uses -ngl 99.", "",
              "| model | device | engine | flash | prefill tok/s | decode tok/s | nyala/llama prefill | nyala/llama decode |",
              "|---|---|---|---:|---:|---:|---:|---:|"]
     for name, _ in MODELS:

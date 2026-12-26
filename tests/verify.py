@@ -109,6 +109,9 @@ def main():
                 if key_txt not in ref_txt:
                     cmd = [str(LLAMA_COMPLETION), "-no-cnv", "-m", model, "-p", prompt, "-n", str(N_PREDICT), "--temp", "0", "--seed", "1",
                            "-ngl", "0" if dev == "cpu" else "99", "-c", str(CTX), "-b", str(BATCH), "--no-display-prompt"]
+                    if dev == "cpu":
+                        # -ngl 0 still allows CUDA op-offload; force pure CPU.
+                        cmd += ["-dev", "none"]
                     rc2, out2, err2 = run(cmd, stdin_devnull=True)
                     (outdir / f"{tag}_llama.txt").write_text(out2.strip("\n"), encoding="utf-8")
                     (outdir / f"{tag}_llama.err").write_text(err2, encoding="utf-8")
