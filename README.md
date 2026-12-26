@@ -37,7 +37,7 @@ inference-engine/
     tokenizer.cpp vocabulary + chat template (llama.cpp vocab code, see below)
     engine.cpp    sampler, KV cache, graph builders, scheduler, persistent graphs
     main.cpp      CLI: devices, info, generate/gen, bench, serve
-    serve.cpp     HTTP server: /health, /v1/models, /v1/completions, /v1/chat/completions
+    serve.cpp     HTTP server: /health, /v1/models, /v1/completions, /v1/chat/completions (SSE)
   tools/          gguf_dump.py, ref_logits.cpp (llama.cpp reference logits oracle)
   tests/          verify.py (greedy + logits checks vs llama.cpp), results/ (not committed)
   bench/          run_bench.py (nyala vs llama-bench), results/ (not committed)
@@ -137,7 +137,12 @@ Options:
 * `POST /v1/completions`: `{"prompt": "...", "max_tokens": 64, "temperature": 0.7, "top_p": 0.95, "seed": 1}`
 * `POST /v1/chat/completions`: `{"messages":[{"role":"user","content":"..."}], "max_tokens": 64}`
 
-`stream: true` is rejected with HTTP 400 (no streaming yet).
+`stream: true` is supported on both endpoints via server-sent events:
+`Content-Type: text/event-stream`, one `data: {chunk}` JSON object per token
+(`chat.completion.chunk` with `delta.content`, or `text_completion` with
+`text`), a final chunk with `finish_reason`, then `data: [DONE]`. Chat streams
+start with a chunk that carries `delta.role = "assistant"`. A failure after the
+headers are sent is reported as an error chunk followed by `[DONE]`.
 
 ## What the runtime does
 
@@ -228,8 +233,8 @@ last-prompt-token logits; latest run `tests/results/20261226_210810`:
   goal is an own BPE/SPM tokenizer + template engine (issues #13, #16).
 * CPU weights are copied into a buffer; mmap zero-copy is not implemented yet
   (issue #10).
-* No multi-sequence batching; `serve` handles one request at a time with no
-  streaming or auth.
+* No multi-sequence batching; `serve` handles one request at a time (SSE
+  streaming is supported, concurrent requests are not); no auth.
 * Only tested on this laptop; other hardware, OSes and GPUs are unverified.
 * Only `qwen3` and `granitemoe` architectures are implemented (`qwen4exp`,
   Gemma 4, etc. are not).

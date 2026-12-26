@@ -1,10 +1,11 @@
 // serve.cpp - minimal HTTP server with OpenAI-style endpoints for nyala.
 // Endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions.
-// One request is handled at a time; streams are not supported (responses are complete JSON).
+// One request is handled at a time. Completions support "stream": true via SSE.
 #include "nyala.h"
 
 #include <algorithm>
 #include <ctime>
+#include <functional>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -206,7 +207,10 @@ struct ServeState {
 struct Reply {
     int status = 200;
     std::string body;
+    bool streamed = false;  // response already written to the socket (SSE)
 };
+
+static bool send_all(SOCKET fd, const std::string& data);
 
 static std::string reason(int status) {
     switch (status) {
@@ -226,7 +230,9 @@ static Reply make_error(int status, const std::string& msg) {
     return r;
 }
 
-static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, int max_tokens, SamplerCfg samp, std::string& text, int& n_gen, std::string& finish, std::string& err) {
+static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, int max_tokens, SamplerCfg samp,
+                         const std::function<void(const std::string&)>& on_piece,
+                         std::string& text, int& n_gen, std::string& finish, std::string& err) {
     Engine& E = S.eng;
     E.reset();
     if ((int) prompt_tokens.size() + max_tokens > E.n_ctx) {
@@ -251,7 +257,9 @@ static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, i
             finish = "stop";
             break;
         }
-        text += S.tok.piece(next, false);
+        const std::string piece = S.tok.piece(next, false);
+        text += piece;
+        if (on_piece && !piece.empty()) on_piece(piece);
         history.push_back(next);
         n_gen++;
         if (n_gen >= max_tokens) break;
@@ -295,7 +303,7 @@ static SamplerCfg sampler_from(const JVal* req, int& max_tokens, bool& bad_numbe
     return samp;
 }
 
-static Reply handle_request(ServeState& S, const std::string& method, const std::string& path, const std::string& body) {
+static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method, const std::string& path, const std::string& body) {
     if (method == "GET" && path == "/health") return {200, "{\"status\":\"ok\"}"};
     if (method == "GET" && path == "/v1/models") {
         Reply r;
@@ -303,13 +311,14 @@ static Reply handle_request(ServeState& S, const std::string& method, const std:
         return r;
     }
     if (path != "/v1/completions" && path != "/v1/chat/completions") return make_error(404, "unknown endpoint: " + path);
-    if (method != "POST") return make_error(405, "use POST for " + path + " (streaming is not supported)");
+    if (method != "POST") return make_error(405, "use POST for " + path);
 
     JVal req;
     JParser p(body);
     if (!p.parse(req) || req.type != JVal::OBJ) return make_error(400, "request body is not valid JSON");
+    bool stream = false;
     if (const JVal* st = req.get("stream")) {
-        if (st->type == JVal::BOOL && st->b) return make_error(400, "stream=true is not supported; set stream=false");
+        if (st->type == JVal::BOOL) stream = st->b;
     }
 
     int max_tokens = 64;
@@ -346,17 +355,56 @@ static Reply handle_request(ServeState& S, const std::string& method, const std:
     }
     if (prompt_tokens.empty()) return make_error(400, "prompt produced no tokens");
 
+    const int pt = (int) prompt_tokens.size();
+    const long long created = (long long) time(nullptr);
+    const unsigned long long rid = (unsigned long long) now_ms();
     std::string text, finish, err;
     int n_gen = 0;
-    if (!run_generate(S, prompt_tokens, max_tokens, samp, text, n_gen, finish, err)) {
+
+    if (stream) {
+        // Server-sent events: one JSON chunk per token, then a finish chunk
+        // and [DONE]. Headers go out before generation starts; a failure after
+        // that is reported as an error chunk.
+        std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        if (!send_all(fd, hdr)) return {204, "", true};
+        auto chunk = [&](const std::string& piece, const char* finish_reason) {
+            std::string s = "data: {\"id\":\"nyala-" + std::to_string(rid) + "\",\"object\":\"" +
+                            (is_chat ? "chat.completion.chunk" : "text_completion") + "\",\"created\":" + std::to_string(created) +
+                            ",\"model\":\"" + json_escape(S.model_id) + "\",\"choices\":[{\"index\":0,";
+            if (is_chat) {
+                s += "\"delta\":{\"content\":\"" + json_escape(piece) + "\"}";
+            } else {
+                s += "\"text\":\"" + json_escape(piece) + "\"";
+            }
+            s += ",\"finish_reason\":";
+            s += finish_reason ? (std::string("\"") + finish_reason + "\"") : "null";
+            s += "}]}\n\n";
+            send_all(fd, s);
+        };
+        if (is_chat) {
+            // First chunk carries the assistant role, as OpenAI clients expect.
+            std::string s = "data: {\"id\":\"nyala-" + std::to_string(rid) + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                            ",\"model\":\"" + json_escape(S.model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
+            send_all(fd, s);
+        }
+        bool ok = run_generate(S, prompt_tokens, max_tokens, samp, [&](const std::string& piece) { chunk(piece, nullptr); }, text, n_gen, finish, err);
+        if (!ok) {
+            send_all(fd, "data: {\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}\n\n");
+        } else {
+            chunk("", finish.c_str());
+        }
+        send_all(fd, "data: [DONE]\n\n");
+        return {200, "", true};
+    }
+
+    if (!run_generate(S, prompt_tokens, max_tokens, samp, nullptr, text, n_gen, finish, err)) {
         return make_error(500, err);
     }
-    const int pt = (int) prompt_tokens.size();
     Reply r;
     std::string out;
     char head[256];
-    snprintf(head, sizeof(head), "{\"id\":\"nyala-%llu\",\"object\":\"%s\",\"created\":%lld,\"model\":\"%s\",", (unsigned long long) now_ms(), is_chat ? "chat.completion" : "text_completion",
-             (long long) time(nullptr), json_escape(S.model_id).c_str());
+    snprintf(head, sizeof(head), "{\"id\":\"nyala-%llu\",\"object\":\"%s\",\"created\":%lld,\"model\":\"%s\",", rid, is_chat ? "chat.completion" : "text_completion",
+             created, json_escape(S.model_id).c_str());
     out = head;
     if (is_chat) {
         out += "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(text) + "\"},\"finish_reason\":\"" + finish + "\"}],";
@@ -460,7 +508,7 @@ int serve_run(const ServeOptions& o) {
     }
     NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
                ggml_backend_dev_name(S.env.dev), S.eng.n_ctx, (int) S.eng.flash_attn);
-    NYALA_LOG("[serve] endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions (no streaming)");
+    NYALA_LOG("[serve] endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions (SSE when stream=true)");
 
     for (;;) {
         SOCKET c = accept(srv, nullptr, nullptr);
@@ -503,10 +551,10 @@ int serve_run(const ServeOptions& o) {
                 const std::string body = data.size() > body_start ? data.substr(body_start) : std::string();
                 const size_t q = path.find('?');
                 if (q != std::string::npos) path = path.substr(0, q);
-                rep = handle_request(S, method, path, body);
+                rep = handle_request(S, c, method, path, body);
             }
         }
-        send_reply(c, rep);
+        if (!rep.streamed) send_reply(c, rep);
         closesocket(c);
     }
 #else
