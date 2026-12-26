@@ -11,13 +11,13 @@ tensor/backend layer. It is not a wrapper around another engine.
 > The name matches the goal: capable models in a small memory budget.
 > See [docs/NAMING.md](docs/NAMING.md) for the name choice and checks.
 
-Status: `0.1.0-dev` (early development, private preview). Windows x64 build with
+Status: `0.2.0-dev` (early development, private preview). Windows x64 build with
 the project-local MinGW toolchain; tested on one laptop (RTX 4060 Laptop 8 GB,
 i7-13620H, 64 GB RAM). Other hardware is not tested yet.
 
 Roadmap: partial GPU offload and KV cache quantization are in (see below); next
 are an expert cache in VRAM, mmap zero-copy loading, a standalone tokenizer,
-more architectures, streaming and concurrent API. See the GitHub issues and
+more architectures, and a concurrent API. See the GitHub issues and
 milestones.
 
 ## Supported models
@@ -102,7 +102,7 @@ bash scripts/nyala.sh --device cuda --cpu-moe --kv-type q8_0 -c 4096 generate \
     -m models/granite-3.1-3b-a800m/granite-3.1-3b-a800m-instruct-Q4_K_M.gguf \
     -p "The capital of France is" -n 24 --temp 0
 
-# HTTP API (OpenAI-style, non-streaming)
+# HTTP API (OpenAI-style, SSE streaming with "stream": true)
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 serve \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
 ```

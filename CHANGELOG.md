@@ -1,0 +1,42 @@
+# Changelog
+
+## Unreleased (v0.2 development)
+
+### Added
+- Partial GPU offload: `-ngl/--n-gpu-layers N` places the last N layer units
+  on the GPU; `--n-cpu-moe N` / `--cpu-moe` keep routed expert tensors on CPU
+  while attention stays on GPU. Per-layer KV placement, separate GPU/CPU
+  weight and KV buffers, scheduler `op_offload=false`, auto context counts GPU
+  memory only, JSON reports GPU/CPU weights and KV (#9, PR #22).
+- Quantized KV cache: `--kv-type`, `--kv-k`, `--kv-v` with `f16` (default),
+  `q8_0` and `q4_0`; auto context and JSON account for the KV type (#8, PR #24).
+- HTTP server: SSE streaming for `/v1/completions` and `/v1/chat/completions`
+  with `"stream": true` (#6, PR #27).
+- Persistent CPU thread pool and `NYALA_PROFILE=1` timing hooks (#4, PR #21).
+- `ref_logits` accepts `REF_KV_T` / `REF_KV_K` / `REF_KV_V`.
+
+### Fixed
+- `serve -c 0` now auto-fits the context instead of falling back to 4096
+  (#7, PR #23).
+- Granite MoE prompt 1 logits now pass the strict check (KLD 0.026 -> 0.0037)
+  by matching llama.cpp's MoE graph order and using `ggml_swiglu_split`
+  (#14, PR #25).
+- Benchmark and correctness harnesses use a true CPU reference
+  (`llama-bench -dev none`, CPU-only device list in `ref_logits`); earlier
+  CPU prefill ratios were wrong because llama.cpp op-offloaded to CUDA
+  (#1, #2, PR #21).
+- `ref_logits` crashed for every `ngl` because writing `op_offload` used a
+  mismatched struct layout; CPU mode is now selected by device list.
+
+### Changed
+- README, DESIGN and RESULTS updated with corrected CPU numbers, run-to-run
+  noise, offload and KV quantization results (#20, PR #26).
+
+## 0.1.0
+
+- Initial nyala runtime on ggml: GGUF loader, Qwen3 dense and Granite MoE
+  graphs, F16 KV cache with padded buckets and `set_rows`, flash attention,
+  persistent decode/prefill graphs with CUDA graph replay, CPU_REPACK weights,
+  sampler, CLI (`devices`, `info`, `generate`, `bench`, `serve`), HTTP API,
+  verification and benchmark harnesses, pinned ABI headers, docs and name
+  research.

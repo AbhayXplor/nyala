@@ -76,4 +76,6 @@ xorshift-based generator seeded by `--seed`.
 
 `src/serve.cpp` implements a small Winsock HTTP/1.1 server with a tiny JSON
 parser. It loads the model once and resets the engine KV between requests.
-Requests are handled sequentially; streaming is not supported.
+Requests are handled sequentially. Completions support SSE streaming
+(`stream: true`): one JSON chunk per token, then a finish chunk and `[DONE]`.
+Errors after the stream headers are sent become an error chunk.
