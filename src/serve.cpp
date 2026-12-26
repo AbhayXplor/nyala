@@ -202,6 +202,10 @@ struct ServeState {
     Tokenizer tok;
     Engine eng;
     std::string model_id;
+    bool prefix_cache = true;
+    // Single-entry prefix cache: exact token sequence whose KV rows are valid.
+    bool kv_valid = false;
+    std::vector<int> kv_tokens;
 };
 
 struct Reply {
@@ -232,19 +236,37 @@ static Reply make_error(int status, const std::string& msg) {
 
 static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, int max_tokens, SamplerCfg samp,
                          const std::function<void(const std::string&)>& on_piece,
-                         std::string& text, int& n_gen, std::string& finish, std::string& err) {
+                         std::string& text, int& n_gen, int& cached_tokens, std::string& finish, std::string& err) {
     Engine& E = S.eng;
-    E.reset();
-    if ((int) prompt_tokens.size() + max_tokens > E.n_ctx) {
+    const int n_prompt = (int) prompt_tokens.size();
+    if (n_prompt + max_tokens > E.n_ctx) {
         err = "prompt (" + std::to_string(prompt_tokens.size()) + " tokens) + max_tokens (" + std::to_string(max_tokens) +
               ") exceeds context (" + std::to_string(E.n_ctx) + ")";
         return false;
     }
+    // Prefix reuse: longest common prefix with the tokens whose KV rows are live.
+    // Recompute the last two prompt tokens as a prefill batch so the suffix goes
+    // through the multi-token prefill graph (same path as an uncached request)
+    // and produces logits for the last position.
+    int reuse = 0;
+    if (S.prefix_cache && S.kv_valid) {
+        const int lim = std::min((int) S.kv_tokens.size(), n_prompt);
+        while (reuse < lim && S.kv_tokens[(size_t) reuse] == prompt_tokens[(size_t) reuse]) reuse++;
+        reuse = std::min(reuse, n_prompt >= 2 ? n_prompt - 2 : 0);
+        if (reuse < 0) reuse = 0;
+    }
+    cached_tokens = reuse;
+    E.reset();
+    E.n_past = reuse;  // KV rows [0, reuse) stay valid; later rows are masked out
     std::vector<float> logits;
-    for (int i = 0; i < (int) prompt_tokens.size(); i += E.n_batch) {
-        const int n = std::min(E.n_batch, (int) prompt_tokens.size() - i);
+    for (int i = reuse; i < n_prompt; i += E.n_batch) {
+        const int n = std::min(E.n_batch, n_prompt - i);
         std::vector<int> chunk(prompt_tokens.begin() + i, prompt_tokens.begin() + i + n);
-        if (!E.eval(chunk, logits, err)) return false;
+        if (!E.eval(chunk, logits, err)) {
+            S.kv_valid = false;
+            S.kv_tokens.clear();
+            return false;
+        }
     }
     uint64_t rng = samp.seed ? samp.seed : (uint64_t) time(nullptr) * 0x9e3779b97f4a7c15ull;
     std::vector<int> history = prompt_tokens;
@@ -264,8 +286,23 @@ static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, i
         n_gen++;
         if (n_gen >= max_tokens) break;
         if (E.n_past >= E.n_ctx) break;
-        if (!E.eval({next}, logits, err)) return false;
+        if (!E.eval({next}, logits, err)) {
+            S.kv_valid = false;
+            S.kv_tokens.clear();
+            return false;
+        }
         next = sample_token(logits.data(), (int) logits.size(), samp, history, rng);
+    }
+    // Tokens whose KV rows are live: history is prompt + generated tokens in
+    // order, and every eval wrote the token at position E.n_past, so the live
+    // KV sequence is exactly the first E.n_past tokens of history.
+    if (S.prefix_cache) {
+        const size_t live = std::min((size_t) E.n_past, history.size());
+        S.kv_tokens.assign(history.begin(), history.begin() + live);
+        S.kv_valid = true;
+    } else {
+        S.kv_valid = false;
+        S.kv_tokens.clear();
     }
     return true;
 }
@@ -360,6 +397,7 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
     const unsigned long long rid = (unsigned long long) now_ms();
     std::string text, finish, err;
     int n_gen = 0;
+    int cached_tokens = 0;
 
     if (stream) {
         // Server-sent events: one JSON chunk per token, then a finish chunk
@@ -387,7 +425,7 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
                             ",\"model\":\"" + json_escape(S.model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
             send_all(fd, s);
         }
-        bool ok = run_generate(S, prompt_tokens, max_tokens, samp, [&](const std::string& piece) { chunk(piece, nullptr); }, text, n_gen, finish, err);
+        bool ok = run_generate(S, prompt_tokens, max_tokens, samp, [&](const std::string& piece) { chunk(piece, nullptr); }, text, n_gen, cached_tokens, finish, err);
         if (!ok) {
             send_all(fd, "data: {\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}\n\n");
         } else {
@@ -397,9 +435,10 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
         return {200, "", true};
     }
 
-    if (!run_generate(S, prompt_tokens, max_tokens, samp, nullptr, text, n_gen, finish, err)) {
+    if (!run_generate(S, prompt_tokens, max_tokens, samp, nullptr, text, n_gen, cached_tokens, finish, err)) {
         return make_error(500, err);
     }
+    NYALA_LOG("[serve] %s prompt=%d cached=%d gen=%d finish=%s", is_chat ? "chat" : "completion", pt, cached_tokens, n_gen, finish.c_str());
     Reply r;
     std::string out;
     char head[256];
@@ -411,8 +450,9 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
     } else {
         out += "\"choices\":[{\"index\":0,\"text\":\"" + json_escape(text) + "\",\"finish_reason\":\"" + finish + "\"}],";
     }
-    char usage[256];
-    snprintf(usage, sizeof(usage), "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}", pt, n_gen, pt + n_gen);
+    char usage[384];
+    snprintf(usage, sizeof(usage), "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}", pt, n_gen,
+             pt + n_gen, cached_tokens);
     out += usage;
     r.body = std::move(out);
     return r;
@@ -463,6 +503,7 @@ int serve_run(const ServeOptions& o) {
     S.eng.kv_type_k = o.kv_type_k;
     S.eng.kv_type_v = o.kv_type_v;
     S.eng.kv_rot = o.kv_rot;
+    S.prefix_cache = o.prefix_cache;
     const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
     if (!S.eng.init(S.model, S.env, ctx, err)) {
         NYALA_LOG("error: %s", err.c_str());
@@ -509,7 +550,7 @@ int serve_run(const ServeOptions& o) {
     }
     NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
                ggml_backend_dev_name(S.env.dev), S.eng.n_ctx, (int) S.eng.flash_attn);
-    NYALA_LOG("[serve] endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions (SSE when stream=true)");
+    NYALA_LOG("[serve] endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions (SSE when stream=true), prefix_cache=%d", (int) S.prefix_cache);
 
     for (;;) {
         SOCKET c = accept(srv, nullptr, nullptr);

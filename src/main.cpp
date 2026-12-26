@@ -51,6 +51,7 @@ static void print_usage() {
         "  --kv-k T          K cache type (overrides --kv-type for K)\n"
         "  --kv-v T          V cache type (overrides --kv-type for V)\n"
         "  --kv-rot on|off   Hadamard rotation for quantized KV caches (default: on)\n"
+        "  --prefix-cache on|off  serve: reuse the KV cache across requests (default: on)\n"
         "  --logits-out FILE   dump last prompt logits (binary: u32 count + f32[n])\n"
         "  --bench-tokens N    synthetic prompt length for bench when -p is omitted (default: 256)\n"
         "  --port N          port for serve (default: 8080)\n"
@@ -78,6 +79,7 @@ struct Options {
     ggml_type kv_type_k = GGML_TYPE_F16;  // KV cache type (--kv-type / --kv-k / --kv-v)
     ggml_type kv_type_v = GGML_TYPE_F16;
     int kv_rot = 1;          // 1 = Hadamard rotation for quantized KV (auto), 0 = off
+    bool prefix_cache = true;  // serve: reuse KV rows for a shared prompt prefix
     int port = 8080;
     std::string host = "127.0.0.1";
     std::string logits_out;
@@ -182,6 +184,10 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--kv-rot");
             if (!v) return false;
             o.kv_rot = (strcmp(v, "off") == 0 || strcmp(v, "0") == 0 || strcmp(v, "false") == 0) ? 0 : 1;
+        } else if (a == "--prefix-cache") {
+            const char* v = need("--prefix-cache");
+            if (!v) return false;
+            o.prefix_cache = !(strcmp(v, "off") == 0 || strcmp(v, "0") == 0 || strcmp(v, "false") == 0);
         } else if (a == "--port") {
             const char* v = need("--port");
             if (!v) return false;
@@ -541,6 +547,7 @@ int main(int argc, char** argv) {
         so.kv_type_k = o.kv_type_k;
         so.kv_type_v = o.kv_type_v;
         so.kv_rot = o.kv_rot;
+        so.prefix_cache = o.prefix_cache;
         return serve_run(so);
     }
     if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {

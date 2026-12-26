@@ -294,6 +294,7 @@ struct ServeOptions {
     ggml_type kv_type_k = GGML_TYPE_F16;
     ggml_type kv_type_v = GGML_TYPE_F16;
     int kv_rot = 1;  // 1 = rotate quantized KV (auto), 0 = off
+    bool prefix_cache = true;  // reuse the KV cache across requests on a shared prefix
 };
 int serve_run(const ServeOptions& o);
 

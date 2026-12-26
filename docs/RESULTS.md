@@ -138,6 +138,33 @@ with overlapping run ranges; the F32 Hadamard matmuls are the likely cost.
 Granite MoE (head_dim 64) also loads and runs with q8_0 KV on CPU, CUDA, and
 split offload (`-ngl 10`).
 
+### 3c. Server KV prefix cache (issue #29)
+
+`tests/serve_prefix.py`, Qwen3-0.6B Q4_K_M, ctx 1024, greedy, `serve` with
+prefix cache on and off. "TTFT" is the wall time of a request with max_tokens=1
+on a 542-token prompt (HTTP round trip included).
+
+| device | check | cache off | cache on |
+|---|---|---:|---:|
+| CPU | 542-token prompt, 1 token | 807-898 ms | 27.3 ms (540 cached tokens) |
+| CPU | 401-token prompt, 8 tokens | 663-670 ms | 111 ms (399 cached tokens) |
+| CUDA | 542-token prompt, 1 token | 93.2 ms | 38.6 ms (540 cached tokens) |
+| CUDA | 401-token prompt, 8 tokens | 84 / 74 ms | 85 / 74 ms (noise) |
+
+Other checks (both devices): repeated prompt reports cached_tokens=3 of 5 and
+same text; multi-turn chat reuses 28 of 44 prompt tokens; a different prompt
+evicts the entry (next cached_tokens=0); long-prompt greedy text is identical
+with cache on and off; cache on/off chat texts are identical.
+
+Numerical note: a prefix-cached prefill reads prefix KV rows that were computed
+in an earlier, differently shaped batch. On CPU the K/V projection rows differ
+by 0-5 bytes of F16 (<= 0.0005), and logits differ from a cold prefill with KLD
+0.0055 (Qwen3 CPU) and 0.002-0.007 (Granite CUDA), argmax same. This can flip a
+near-tie greedy token on a short prompt (`country` vs `Republic` after 57-64
+matched characters); it is not caused by the cache logic (chunked prefill
+without cache shows the same diff). The last two prompt tokens are recomputed
+as a prefill batch; the cache is single-entry and is cleared on error/restart.
+
 ## 4. Correctness vs llama.cpp
 
 Method: `tests/verify.py` (greedy 24 tokens; last-prompt-token logits via
