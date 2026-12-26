@@ -153,20 +153,28 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     q = ggml_rope_ext(ctx, q, b.inp_pos, nullptr, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
     k = ggml_rope_ext(ctx, k, b.inp_pos, nullptr, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
 
-    ggml_tensor* k_cache = b.e->kv_k[(size_t) il];  // [n_embd_k, n_ctx_pad] F16
-    ggml_tensor* v_cache = b.e->kv_v[(size_t) il];  // [n_embd_v, n_ctx_pad] F16
+    ggml_tensor* k_cache = b.e->kv_k[(size_t) il];  // [n_embd_k, n_ctx_pad] F16/Q8_0/Q4_0
+    ggml_tensor* v_cache = b.e->kv_v[(size_t) il];  // [n_embd_v, n_ctx_pad] F16/Q8_0/Q4_0
 
     // Write the new K/V rows at positions given by the index input tensor.
+    // Quantized cache rows are built from F32 (required by CUDA set_rows and
+    // supported by the CPU path); F16 cache rows come from F16.
     ggml_tensor* k2d = ggml_view_2d(ctx, k, n_embd_k, n_tokens, k->nb[2], 0);  // [n_embd_k, n_tokens]
     ggml_tensor* v2d = ggml_view_2d(ctx, v, n_embd_v, n_tokens, v->nb[2], 0);
-    ggml_tensor* kf16 = ggml_cast(ctx, k2d, GGML_TYPE_F16);
-    ggml_tensor* vf16 = ggml_cast(ctx, v2d, GGML_TYPE_F16);
+    const ggml_type k_src_type = k_cache->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    const ggml_type v_src_type = v_cache->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    ggml_tensor* kf16 = ggml_cast(ctx, k2d, k_src_type);
+    ggml_tensor* vf16 = ggml_cast(ctx, v2d, v_src_type);
     ggml_build_forward_expand(b.gf, ggml_set_rows(ctx, k_cache, kf16, b.inp_k_idxs));
     ggml_build_forward_expand(b.gf, ggml_set_rows(ctx, v_cache, vf16, b.inp_k_idxs));
 
     // Views of the first n_kv (padded bucket) rows: [head_dim, kv_heads, n_kv] -> [head_dim, n_kv, kv_heads].
-    ggml_tensor* k3 = ggml_view_3d(ctx, k_cache, hd, n_kv_heads, n_kv, (size_t) hd * k_cache->nb[0], k_cache->nb[1], 0);
-    ggml_tensor* v3 = ggml_view_3d(ctx, v_cache, hdv, n_kv_heads, n_kv, (size_t) hdv * v_cache->nb[0], v_cache->nb[1], 0);
+    // For quantized cache types the per-head stride is the quantized row size
+    // (same layout llama.cpp uses), not head_dim * element size.
+    const size_t k_head_row = ggml_row_size(k_cache->type, hd);
+    const size_t v_head_row = ggml_row_size(v_cache->type, hdv);
+    ggml_tensor* k3 = ggml_view_3d(ctx, k_cache, hd, n_kv_heads, n_kv, k_head_row, k_cache->nb[1], 0);
+    ggml_tensor* v3 = ggml_view_3d(ctx, v_cache, hdv, n_kv_heads, n_kv, v_head_row, v_cache->nb[1], 0);
     ggml_tensor* kall = ggml_permute(ctx, k3, 0, 2, 1, 3);  // [hd, n_kv, kv_heads]
     ggml_tensor* vall = ggml_permute(ctx, v3, 0, 2, 1, 3);  // [hdv, n_kv, kv_heads]
 
@@ -352,7 +360,35 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
     const double t0 = now_ms();
     const int64_t n_embd_k = (int64_t) hp.kv_embd();
     const int64_t n_embd_v = (int64_t) hp.head_dim_v * hp.kv_heads();
-    const size_t per_layer = (size_t) (n_embd_k + n_embd_v) * (size_t) n_ctx_pad * 2ull;
+
+    // KV cache element types: F16 (default), Q8_0, Q4_0 or F32.
+    auto kv_type_ok = [](ggml_type t) {
+        return t == GGML_TYPE_F16 || t == GGML_TYPE_F32 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0;
+    };
+    if (!kv_type_ok(kv_type_k) || !kv_type_ok(kv_type_v)) {
+        err = "unsupported KV cache type (use f16, q8_0 or q4_0)";
+        return false;
+    }
+    const bool kv_quant = kv_type_k != kv_type_v || (kv_type_k != GGML_TYPE_F16 && kv_type_k != GGML_TYPE_F32);
+    if (kv_quant) {
+        if (!flash_attn) {
+            err = "quantized KV cache needs flash attention (do not pass --flash-attn 0)";
+            return false;
+        }
+        const uint32_t blck = ggml_blck_size(kv_type_k);
+        if ((blck > 1 && (n_embd_k % blck != 0 || hp.head_dim_v % blck != 0)) ||
+            (ggml_blck_size(kv_type_v) > 1 && n_embd_v % ggml_blck_size(kv_type_v) != 0)) {
+            err = "quantized KV cache needs kv width divisible by the type block size";
+            return false;
+        }
+        if (env.gpu && kv_type_k != kv_type_v) {
+            err = "CUDA flash attention needs the same K and V cache type";
+            return false;
+        }
+    }
+    const size_t k_bytes = (size_t) ggml_row_size(kv_type_k, n_embd_k) * (size_t) n_ctx_pad;
+    const size_t v_bytes = (size_t) ggml_row_size(kv_type_v, n_embd_v) * (size_t) n_ctx_pad;
+    const size_t per_layer = k_bytes + v_bytes;
     kv_bytes = per_layer * hp.n_layer;
 
     // KV cache placement follows the layer's weights: GPU-resident layers keep
@@ -388,8 +424,8 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
     kv_k.reserve(hp.n_layer);
     kv_v.reserve(hp.n_layer);
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
-        ggml_tensor* k = ggml_new_tensor_2d(kv_ctx, GGML_TYPE_F16, n_embd_k, n_ctx_pad);
-        ggml_tensor* v = ggml_new_tensor_2d(kv_ctx, GGML_TYPE_F16, n_embd_v, n_ctx_pad);
+        ggml_tensor* k = ggml_new_tensor_2d(kv_ctx, kv_type_k, n_embd_k, n_ctx_pad);
+        ggml_tensor* v = ggml_new_tensor_2d(kv_ctx, kv_type_v, n_embd_v, n_ctx_pad);
         ggml_format_name(k, "kv_k.%u", il);
         ggml_format_name(v, "kv_v.%u", il);
         kv_k.push_back(k);
@@ -418,23 +454,23 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
     size_t goff = 0, coff = 0;
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         const bool on_gpu = gpu_layer && il < model->layer_dev.size() && model->layer_dev[(size_t) il] == 1;
-        if (on_gpu) {
-            for (ggml_tensor* t : {kv_k[(size_t) il], kv_v[(size_t) il]}) {
+        const size_t szs[2] = {k_bytes, v_bytes};
+        const ggml_tensor* ts[2] = {kv_k[(size_t) il], kv_v[(size_t) il]};
+        for (int ti = 0; ti < 2; ++ti) {
+            if (on_gpu) {
                 goff = (goff + gpu_align - 1) / gpu_align * gpu_align;
-                if (ggml_backend_tensor_alloc(kv_buf, t, gbase + goff) != GGML_STATUS_SUCCESS) {
+                if (ggml_backend_tensor_alloc(kv_buf, (ggml_tensor*) ts[ti], gbase + goff) != GGML_STATUS_SUCCESS) {
                     err = "KV cache tensor allocation failed (GPU)";
                     return false;
                 }
-                goff += per_layer / 2;
-            }
-        } else {
-            for (ggml_tensor* t : {kv_k[(size_t) il], kv_v[(size_t) il]}) {
+                goff += szs[ti];
+            } else {
                 coff = (coff + cpu_align - 1) / cpu_align * cpu_align;
-                if (ggml_backend_tensor_alloc(kv_buf_cpu, t, cbase + coff) != GGML_STATUS_SUCCESS) {
+                if (ggml_backend_tensor_alloc(kv_buf_cpu, (ggml_tensor*) ts[ti], cbase + coff) != GGML_STATUS_SUCCESS) {
                     err = "KV cache tensor allocation failed (CPU)";
                     return false;
                 }
-                coff += per_layer / 2;
+                coff += szs[ti];
             }
         }
     }
