@@ -1,0 +1,555 @@
+// main.cpp - nyala command line interface.
+#include "nyala.h"
+
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+using namespace nyala;
+
+static void quiet_log(ggml_log_level, const char*, void*) {}
+
+static void print_usage() {
+    printf(
+        "nyala %s - experimental ggml-based inference runtime\n"
+        "\n"
+        "usage: nyala [global options] <command> [options]\n"
+        "\n"
+        "commands:\n"
+        "  devices                       list ggml backend devices\n"
+        "  info    -m MODEL.gguf         show GGUF metadata and tensor statistics\n"
+        "  generate -m MODEL.gguf -p PROMPT [-n N]   generate text (alias: gen)\n"
+        "  bench   -m MODEL.gguf [--bench-tokens N]  measure prefill/decode speed (synthetic tokens when -p is omitted)\n"
+        "  serve   -m MODEL.gguf [--port 8080] [--host 127.0.0.1]  OpenAI-style HTTP API\n"
+        "\n"
+        "global options:\n"
+        "  --ggml-dir DIR    directory with ggml runtime DLLs (default: runtime/ggml)\n"
+        "  --device DEV      auto | cpu | cuda | <name substring>  (default: auto)\n"
+        "  -t, --threads N   CPU threads (default: 6)\n"
+        "  -c, --ctx N       KV cache context size; 0 = auto-fit to free device memory (default: 4096)\n"
+        "  -b, --batch N     prefill batch size (default: 128)\n"
+        "  -m, --model PATH  GGUF model file (first shard for split models)\n"
+        "  -p, --prompt TEXT prompt text\n"
+        "  -n, --n-predict N number of tokens to generate (default: 64)\n"
+        "  --chat            wrap the prompt with the model chat template\n"
+        "  --system TEXT     system message for --chat\n"
+        "  --temp F          sampling temperature, 0 = greedy (default: 0)\n"
+        "  --top-k K         top-k sampling (default: 40)\n"
+        "  --top-p P         top-p sampling (default: 0.95)\n"
+        "  --seed N          sampling seed\n"
+        "  --repeat-penalty F  repeat penalty (default: 1.0)\n"
+        "  --flash-attn on|off  flash attention (default: on)\n"
+        "  --logits-out FILE   dump last prompt logits (binary: u32 count + f32[n])\n"
+        "  --bench-tokens N    synthetic prompt length for bench when -p is omitted (default: 256)\n"
+        "  --port N          port for serve (default: 8080)\n"
+        "  --json            machine-readable stats for bench\n",
+        version());
+}
+
+struct Options {
+    std::string cmd;
+    std::string ggml_dir;
+    std::string device = "auto";
+    std::string model;
+    std::string prompt;
+    std::string system;
+    int threads = 6;
+    int ctx = 4096;
+    int batch = 128;
+    int n_predict = 64;
+    int bench_tokens = 256;  // synthetic prompt length for `bench` when no -p is given
+    bool chat = false;
+    bool json = false;
+    int flash_attn = 1;      // 1 = flash attention, 0 = manual softmax attention
+    int port = 8080;
+    std::string host = "127.0.0.1";
+    std::string logits_out;
+    SamplerCfg samp;
+};
+
+static bool parse_args(int argc, char** argv, Options& o) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto need = [&](const char* name) -> const char* {
+            if (i + 1 >= argc) {
+                NYALA_LOG("error: option %s needs a value", name);
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (a == "--ggml-dir") {
+            const char* v = need("--ggml-dir");
+            if (!v) return false;
+            o.ggml_dir = v;
+        } else if (a == "--device" || a == "-d") {
+            const char* v = need("--device");
+            if (!v) return false;
+            o.device = v;
+        } else if (a == "-t" || a == "--threads") {
+            const char* v = need("--threads");
+            if (!v) return false;
+            o.threads = atoi(v);
+        } else if (a == "-c" || a == "--ctx") {
+            const char* v = need("--ctx");
+            if (!v) return false;
+            o.ctx = atoi(v);
+        } else if (a == "-b" || a == "--batch") {
+            const char* v = need("--batch");
+            if (!v) return false;
+            o.batch = atoi(v);
+        } else if (a == "-m" || a == "--model") {
+            const char* v = need("--model");
+            if (!v) return false;
+            o.model = v;
+        } else if (a == "-p" || a == "--prompt") {
+            const char* v = need("--prompt");
+            if (!v) return false;
+            o.prompt = v;
+        } else if (a == "-n" || a == "--n-predict" || a == "--n") {
+            const char* v = need("--n-predict");
+            if (!v) return false;
+            o.n_predict = atoi(v);
+        } else if (a == "--chat") {
+            o.chat = true;
+        } else if (a == "--system") {
+            const char* v = need("--system");
+            if (!v) return false;
+            o.system = v;
+        } else if (a == "--temp" || a == "--temperature") {
+            const char* v = need("--temp");
+            if (!v) return false;
+            o.samp.temp = (float) atof(v);
+        } else if (a == "--top-k") {
+            const char* v = need("--top-k");
+            if (!v) return false;
+            o.samp.top_k = atoi(v);
+        } else if (a == "--top-p") {
+            const char* v = need("--top-p");
+            if (!v) return false;
+            o.samp.top_p = (float) atof(v);
+        } else if (a == "--seed") {
+            const char* v = need("--seed");
+            if (!v) return false;
+            o.samp.seed = (uint64_t) strtoull(v, nullptr, 10);
+        } else if (a == "--repeat-penalty") {
+            const char* v = need("--repeat-penalty");
+            if (!v) return false;
+            o.samp.repeat_penalty = (float) atof(v);
+        } else if (a == "--flash-attn" || a == "--fa") {
+            const char* v = need("--flash-attn");
+            if (!v) return false;
+            o.flash_attn = (strcmp(v, "0") == 0 || strcmp(v, "off") == 0) ? 0 : 1;
+        } else if (a == "--port") {
+            const char* v = need("--port");
+            if (!v) return false;
+            o.port = atoi(v);
+        } else if (a == "--host") {
+            const char* v = need("--host");
+            if (!v) return false;
+            o.host = v;
+        } else if (a == "--bench-tokens") {
+            const char* v = need("--bench-tokens");
+            if (!v) return false;
+            o.bench_tokens = atoi(v);
+        } else if (a == "--json") {
+            o.json = true;
+        } else if (a == "--logits-out") {
+            const char* v = need("--logits-out");
+            if (!v) return false;
+            o.logits_out = v;
+        } else if (a == "-h" || a == "--help" || a == "help") {
+            o.cmd = "help";
+            return true;
+        } else if (a == "--version") {
+            o.cmd = "version";
+            return true;
+        } else if (a[0] == '-') {
+            NYALA_LOG("error: unknown option: %s", a.c_str());
+            return false;
+        } else if (o.cmd.empty()) {
+            o.cmd = a;
+        } else {
+            NYALA_LOG("error: unexpected argument: %s", a.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+static const char* dev_type_name(int t) {
+    switch (t) {
+        case GGML_BACKEND_DEVICE_TYPE_CPU: return "CPU";
+        case GGML_BACKEND_DEVICE_TYPE_GPU: return "GPU";
+        case GGML_BACKEND_DEVICE_TYPE_IGPU: return "IGPU";
+        case GGML_BACKEND_DEVICE_TYPE_ACCEL: return "ACCEL";
+        case GGML_BACKEND_DEVICE_TYPE_META: return "META";
+        default: return "?";
+    }
+}
+
+static int cmd_devices(const Options& o) {
+    GgmlEnv env;
+    std::string err;
+    if (!env_init(env, o.ggml_dir, "auto", o.threads, err)) {
+        NYALA_LOG("error: %s", err.c_str());
+        return 1;
+    }
+    const auto devs = env_list_devices();
+    printf("ggml dir: %s\n", o.ggml_dir.c_str());
+    for (size_t i = 0; i < devs.size(); ++i) {
+        const auto& d = devs[i];
+        printf("[%zu] name=%-12s type=%-5s free=%.0f MiB total=%.0f MiB async=%d host_buffer=%d mmap=%d  %s\n", i, d.name.c_str(), dev_type_name(d.type),
+               d.free_mem / 1048576.0, d.total_mem / 1048576.0, (int) d.async, (int) d.host_buffer, (int) d.mmap_support, d.desc.c_str());
+    }
+    env_free(env);
+    return 0;
+}
+
+static void print_kv(const gguf_context* g, const std::string& key) {
+    const int64_t id = gguf_find_key(g, key.c_str());
+    if (id < 0) return;
+    const gguf_type t = gguf_get_kv_type(g, id);
+    switch (t) {
+        case GGUF_TYPE_STRING: printf("  %s = %s\n", key.c_str(), gguf_get_val_str(g, id)); break;
+        case GGUF_TYPE_UINT32: printf("  %s = %u\n", key.c_str(), gguf_get_val_u32(g, id)); break;
+        case GGUF_TYPE_INT32: printf("  %s = %d\n", key.c_str(), gguf_get_val_i32(g, id)); break;
+        case GGUF_TYPE_FLOAT32: printf("  %s = %g\n", key.c_str(), gguf_get_val_f32(g, id)); break;
+        case GGUF_TYPE_BOOL: printf("  %s = %s\n", key.c_str(), gguf_get_val_bool(g, id) ? "true" : "false"); break;
+        case GGUF_TYPE_UINT64: printf("  %s = %llu\n", key.c_str(), (unsigned long long) gguf_get_val_u64(g, id)); break;
+        case GGUF_TYPE_ARRAY: printf("  %s = [array of %zu]\n", key.c_str(), gguf_get_arr_n(g, id)); break;
+        default: printf("  %s = <%s>\n", key.c_str(), gguf_type_name(t)); break;
+    }
+}
+
+static int cmd_info(const Options& o) {
+    if (o.model.empty()) {
+        NYALA_LOG("error: info needs -m MODEL.gguf");
+        return 1;
+    }
+    const auto shards = gguf_discover_shards(o.model);
+    ggml_context* mctx = nullptr;
+    gguf_context* g = gguf_init_from_file(shards[0].c_str(), {true, &mctx});
+    if (!g) {
+        NYALA_LOG("error: cannot open GGUF: %s", o.model.c_str());
+        return 1;
+    }
+    const std::string arch = gguf_find_key(g, "general.architecture") >= 0 ? gguf_get_val_str(g, gguf_find_key(g, "general.architecture")) : "";
+    size_t total = 0;
+    std::string err;
+    gguf_total_tensor_bytes(shards, total, err);
+    printf("file: %s\n", o.model.c_str());
+    printf("shards: %zu\n", shards.size());
+    printf("size: %.2f GiB (tensor data %.2f GiB)\n", total / 1073741824.0, total / 1073741824.0);
+    print_kv(g, "general.architecture");
+    print_kv(g, "general.name");
+    print_kv(g, "general.license");
+    const std::string a = arch + ".";
+    for (const char* k : {"block_count", "embedding_length", "feed_forward_length", "attention.head_count", "attention.head_count_kv", "attention.key_length", "attention.value_length",
+                          "attention.layer_norm_rms_epsilon", "rope.freq_base", "rope.dimension_count", "context_length", "expert_count", "expert_used_count", "expert_feed_forward_length",
+                          "attention.scale", "embedding_scale", "residual_scale", "logit_scale"}) {
+        print_kv(g, a + k);
+    }
+    printf("  n_tensors = %lld\n", (long long) gguf_get_n_tensors(g));
+    print_kv(g, "tokenizer.ggml.model");
+    print_kv(g, "tokenizer.ggml.pre");
+    print_kv(g, "tokenizer.ggml.eos_token_id");
+    gguf_free(g);
+    if (mctx) ggml_free(mctx);
+    return 0;
+}
+
+struct Loaded {
+    GgmlEnv env;
+    Model model;
+    Tokenizer tok;
+    Engine eng;
+    std::string err;
+    double load_ms = 0.0;
+    double kv_alloc_ms = 0.0;
+};
+
+// Try to load everything on one device string. On failure, all resources are released.
+static bool load_everything(Loaded& L, const Options& o, const std::string& device) {
+    const double t0 = now_ms();
+    if (!env_init(L.env, o.ggml_dir, device, o.threads, L.err)) return false;
+    if (!model_load(L.model, L.env, o.model, L.err)) {
+        env_free(L.env);
+        return false;
+    }
+    if (!L.tok.load(o.model, L.err)) {
+        model_free(L.model);
+        env_free(L.env);
+        return false;
+    }
+    L.eng.n_batch = o.batch;
+    L.eng.flash_attn = (o.flash_attn != 0);
+    int ctx = o.ctx;
+    if (ctx <= 0) {
+        // Auto-fit: use the largest KV cache (multiple of 256 tokens) that fits in
+        // the free device memory, keeping 256 MiB of headroom for compute buffers.
+        const HParams& hp = L.model.hp;
+        size_t free_mem = 0, total_mem = 0;
+        ggml_backend_dev_memory(L.env.dev, &free_mem, &total_mem);
+        const size_t kv_per_tok = 2ull * ((size_t) hp.kv_embd() + (size_t) hp.head_dim_v * hp.kv_heads()) * 2ull * hp.n_layer;
+        const size_t headroom = 256ull << 20;
+        const size_t used = L.model.buffer_bytes + headroom;
+        const size_t avail = free_mem > used ? free_mem - used : 0;
+        int auto_ctx = kv_per_tok ? (int) (avail / kv_per_tok) : 4096;
+        auto_ctx = (auto_ctx / 256) * 256;
+        if (auto_ctx < 256) auto_ctx = 256;
+        if (hp.n_ctx_train > 0 && (uint32_t) auto_ctx > hp.n_ctx_train) auto_ctx = (int) (hp.n_ctx_train / 256 * 256);
+        if (auto_ctx > 32768) auto_ctx = 32768;
+        ctx = auto_ctx;
+        NYALA_LOG("[mem] -c auto: context=%d (free=%.0f MiB, weights=%.0f MiB, kv/token=%.0f KiB)", ctx, free_mem / 1048576.0, L.model.buffer_bytes / 1048576.0, kv_per_tok / 1024.0);
+    }
+    if (!L.eng.init(L.model, L.env, ctx, L.err)) {
+        L.tok.free();
+        model_free(L.model);
+        env_free(L.env);
+        return false;
+    }
+    L.load_ms = now_ms() - t0;
+    L.kv_alloc_ms = L.eng.kv_alloc_ms;
+    return true;
+}
+
+static void free_everything(Loaded& L) {
+    L.eng.free();
+    L.tok.free();
+    model_free(L.model);
+    env_free(L.env);
+}
+
+static bool build_prompt(const Options& o, const Tokenizer& tok, std::string& out) {
+    if (!o.chat) {
+        out = o.prompt;
+        return true;
+    }
+    std::vector<std::pair<std::string, std::string>> msgs;
+    if (!o.system.empty()) msgs.push_back({"system", o.system});
+    msgs.push_back({"user", o.prompt});
+    out = tok.apply_chat(msgs, true);
+    return !out.empty();
+}
+
+static void print_mem_line(const Loaded& L) {
+    size_t free_mem = 0, total_mem = 0;
+    ggml_backend_dev_memory(L.env.dev, &free_mem, &total_mem);
+    NYALA_LOG("[mem] device=%s free=%.0f MiB total=%.0f MiB weights=%.0f MiB kv=%.0f MiB", ggml_backend_dev_name(L.env.dev),
+               free_mem / 1048576.0, total_mem / 1048576.0, L.model.weight_bytes / 1048576.0, L.eng.kv_bytes / 1048576.0);
+}
+
+static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
+    const Model& m = L.model;
+    std::vector<int> prompt_tokens;
+    {
+        std::string prompt_text;
+        if (!build_prompt(o, L.tok, prompt_text)) {
+            NYALA_LOG("error: failed to build prompt (empty chat template output?)");
+            return 1;
+        }
+        prompt_tokens = L.tok.encode(prompt_text, !o.chat, true);
+    }
+    if (prompt_tokens.empty()) {
+        if (!bench_mode) {
+            NYALA_LOG("error: prompt produced no tokens");
+            return 1;
+        }
+        // Synthetic prompt for benchmarking (same idea as llama-bench): pseudo-random token ids.
+        prompt_tokens.resize((size_t) std::max(1, o.bench_tokens));
+        uint64_t s = 0x9e3779b97f4a7c15ull;
+        for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            prompt_tokens[i] = (int) ((s >> 33) % (uint64_t) L.tok.n_vocab);
+        }
+    }
+    if ((int) prompt_tokens.size() + o.n_predict > L.eng.n_ctx) {
+        NYALA_LOG("error: prompt (%zu tokens) + n_predict (%d) exceeds context (%d); raise -c", prompt_tokens.size(), o.n_predict, L.eng.n_ctx);
+        return 1;
+    }
+
+    RunStats st;
+    st.load_ms = L.load_ms;
+    st.kv_alloc_ms = L.kv_alloc_ms;
+    st.n_prompt = (int) prompt_tokens.size();
+
+    std::vector<float> logits;
+    std::string err;
+    if (bench_mode) {
+        // Warm-up with a prefill chunk of the same shape as the first measured chunk:
+        // initializes kernels and builds/reserves the prefill graph before timing.
+        std::vector<float> warm_logits;
+        const int wn = std::min((int) prompt_tokens.size(), L.eng.n_batch);
+        std::vector<int> warm(prompt_tokens.begin(), prompt_tokens.begin() + wn);
+        if (!L.eng.eval(warm, warm_logits, err)) {
+            NYALA_LOG("warning: warm-up eval failed: %s", err.c_str());
+        }
+        L.eng.reset();
+    }
+    const double tp0 = now_ms();
+    for (int i = 0; i < (int) prompt_tokens.size(); i += L.eng.n_batch) {
+        const int n = std::min(L.eng.n_batch, (int) prompt_tokens.size() - i);
+        std::vector<int> chunk(prompt_tokens.begin() + i, prompt_tokens.begin() + i + n);
+        if (!L.eng.eval(chunk, logits, err)) {
+            NYALA_LOG("error: prefill eval failed: %s", err.c_str());
+            return 1;
+        }
+    }
+    st.prefill_ms = now_ms() - tp0;
+    st.ttft_ms = st.prefill_ms;
+
+    if (!o.logits_out.empty()) {
+        FILE* f = fopen(o.logits_out.c_str(), "wb");
+        if (f) {
+            const uint32_t nv = (uint32_t) logits.size();
+            fwrite(&nv, sizeof(nv), 1, f);
+            fwrite(logits.data(), sizeof(float), logits.size(), f);
+            fclose(f);
+            NYALA_LOG("[logits] wrote %u floats to %s", nv, o.logits_out.c_str());
+        } else {
+            NYALA_LOG("warning: cannot write logits to %s", o.logits_out.c_str());
+        }
+    }
+
+    uint64_t rng = o.samp.seed;
+    std::vector<int> history = prompt_tokens;
+    int next = sample_token(logits.data(), (int) logits.size(), o.samp, history, rng);
+
+    int generated = 0;
+    int decode_seen = 0;
+    std::string output;
+    while (generated < o.n_predict) {
+        if (L.tok.is_eog(next)) break;
+        output += L.tok.piece(next, false);
+        if (!bench_mode) {
+            fputs(L.tok.piece(next, false).c_str(), stdout);
+            fflush(stdout);
+        }
+        history.push_back(next);
+        generated++;
+        if (generated >= o.n_predict) break;
+        if (L.eng.n_past >= L.eng.n_ctx) break;
+        const double td = now_ms();
+        if (!L.eng.eval({next}, logits, err)) {
+            NYALA_LOG("error: decode eval failed: %s", err.c_str());
+            break;
+        }
+        const double dt = now_ms() - td;
+        // In bench mode the first decode step builds/captures the decode graph; do not time it.
+        if (!bench_mode || decode_seen >= 1) {
+            st.decode_ms += dt;
+            st.decode_steps++;
+        }
+        decode_seen++;
+        next = sample_token(logits.data(), (int) logits.size(), o.samp, history, rng);
+    }
+    st.n_gen = generated;
+    if (!bench_mode) {
+        fputs("\n", stdout);
+        fflush(stdout);
+    }
+
+    size_t free_mem = 0, total_mem = 0;
+    ggml_backend_dev_memory(L.env.dev, &free_mem, &total_mem);
+    if (o.json) {
+        printf("{\"arch\":\"%s\",\"device\":\"%s\",\"prompt_tokens\":%d,\"gen_tokens\":%d,\"decode_steps\":%d,\"flash_attn\":%d,\"load_ms\":%.1f,\"kv_alloc_ms\":%.1f,\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,"
+               "\"decode_ms\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"weights_mib\":%.1f,\"kv_mib\":%.1f,\"device_free_mib\":%.1f,\"device_total_mib\":%.1f,\"context\":%d}\n",
+               m.hp.arch_str.c_str(), ggml_backend_dev_name(L.env.dev), st.n_prompt, st.n_gen, st.decode_steps, (int) L.eng.flash_attn, st.load_ms, st.kv_alloc_ms, st.prefill_ms, st.prefill_tps(), st.decode_ms,
+               st.decode_tps(), st.ttft_ms, m.weight_bytes / 1048576.0, L.eng.kv_bytes / 1048576.0, free_mem / 1048576.0, total_mem / 1048576.0, L.eng.n_ctx);
+    } else {
+        NYALA_LOG("[stats] arch=%s device=%s fa=%d prompt=%d gen=%d | load=%.0f ms kv_alloc=%.0f ms | prefill=%.1f tok/s (%.0f ms) | decode=%.1f tok/s (%.1f ms) | ttft=%.0f ms",
+                   m.hp.arch_str.c_str(), ggml_backend_dev_name(L.env.dev), (int) L.eng.flash_attn, st.n_prompt, st.n_gen, st.load_ms, st.kv_alloc_ms, st.prefill_tps(), st.prefill_ms,
+                   st.decode_tps(), st.decode_ms, st.ttft_ms);
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+    ggml_time_init();
+    // Silence loader/repack messages from the prebuilt ggml runtime unless asked.
+    if (!getenv("NYALA_GGML_LOG")) ggml_log_set(quiet_log, nullptr);
+
+    Options o;
+    if (!parse_args(argc, argv, o)) return 2;
+    if (o.ggml_dir.empty()) o.ggml_dir = default_ggml_dir(argv[0]);
+
+    if (o.cmd.empty() || o.cmd == "help") {
+        print_usage();
+        return o.cmd.empty() ? 2 : 0;
+    }
+    if (o.cmd == "version") {
+        printf("nyala %s\n", version());
+        return 0;
+    }
+    if (o.cmd == "devices") return cmd_devices(o);
+    if (o.cmd == "info") return cmd_info(o);
+
+    if (o.cmd == "serve") {
+        if (o.model.empty()) {
+            NYALA_LOG("error: serve needs -m MODEL.gguf");
+            return 2;
+        }
+        ServeOptions so;
+        so.ggml_dir = o.ggml_dir;
+        so.device = o.device;
+        so.model = o.model;
+        so.host = o.host;
+        so.port = o.port;
+        so.threads = o.threads;
+        so.ctx = o.ctx > 0 ? o.ctx : 4096;
+        so.batch = o.batch;
+        so.flash_attn = (o.flash_attn != 0);
+        return serve_run(so);
+    }
+    if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {
+        NYALA_LOG("error: unknown command '%s'", o.cmd.c_str());
+        print_usage();
+        return 2;
+    }
+    if (o.model.empty()) {
+        NYALA_LOG("error: -m MODEL.gguf is required");
+        return 2;
+    }
+    if (o.prompt.empty() && o.cmd != "bench") {
+        NYALA_LOG("error: -p PROMPT is required");
+        return 2;
+    }
+
+    const bool bench_mode = o.cmd == "bench";
+    if (bench_mode && o.samp.temp <= 0.0f) o.samp.temp = 0.0f;  // greedy by default for benchmarks
+
+    Loaded L;
+    const bool is_auto = (o.device == "auto");
+    if (!load_everything(L, o, o.device)) {
+        if (is_auto) {
+            NYALA_LOG("auto device failed (%s); retrying on CPU", L.err.c_str());
+            if (!load_everything(L, o, "cpu")) {
+                NYALA_LOG("error: %s", L.err.c_str());
+                return 1;
+            }
+        } else {
+            NYALA_LOG("error: %s", L.err.c_str());
+            return 1;
+        }
+    }
+
+    if (!bench_mode) NYALA_LOG("[load] %s | %s | device=%s", model_summary(L.model).c_str(), version(), ggml_backend_dev_name(L.env.dev));
+    if (!bench_mode) print_mem_line(L);
+
+    int rc = 0;
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+    rc = run_generation(L, o, bench_mode);
+
+    free_everything(L);
+    return rc;
+}

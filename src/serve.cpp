@@ -1,0 +1,515 @@
+// serve.cpp - minimal HTTP server with OpenAI-style endpoints for nyala.
+// Endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions.
+// One request is handled at a time; streams are not supported (responses are complete JSON).
+#include "nyala.h"
+
+#include <algorithm>
+#include <ctime>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
+namespace nyala {
+
+// ---------------------------------------------------------------------------
+// Tiny JSON value + parser (objects, arrays, strings, numbers, bool, null)
+// ---------------------------------------------------------------------------
+struct JVal {
+    enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } type = NUL;
+    bool b = false;
+    double n = 0.0;
+    std::string s;
+    std::vector<JVal> arr;
+    std::vector<std::pair<std::string, JVal>> obj;
+
+    const JVal* get(const char* key) const {
+        if (type != OBJ) return nullptr;
+        for (const auto& kv : obj)
+            if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+};
+
+struct JParser {
+    const std::string& s;
+    size_t i = 0;
+    explicit JParser(const std::string& src) : s(src) {}
+
+    void ws() {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+    }
+    bool parse_string(std::string& out) {
+        if (i >= s.size() || s[i] != '"') return false;
+        ++i;
+        while (i < s.size()) {
+            char c = s[i++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (i >= s.size()) return false;
+                char e = s[i++];
+                switch (e) {
+                    case 'n': out += '\n'; break;
+                    case 't': out += '\t'; break;
+                    case 'r': out += '\r'; break;
+                    case 'b': out += '\b'; break;
+                    case 'f': out += '\f'; break;
+                    case 'u': {
+                        if (i + 4 > s.size()) return false;
+                        unsigned cp = (unsigned) strtoul(s.substr(i, 4).c_str(), nullptr, 16);
+                        i += 4;
+                        // encode BMP code point as UTF-8 (no surrogate pairs)
+                        if (cp < 0x80) {
+                            out += (char) cp;
+                        } else if (cp < 0x800) {
+                            out += (char) (0xC0 | (cp >> 6));
+                            out += (char) (0x80 | (cp & 0x3F));
+                        } else {
+                            out += (char) (0xE0 | (cp >> 12));
+                            out += (char) (0x80 | ((cp >> 6) & 0x3F));
+                            out += (char) (0x80 | (cp & 0x3F));
+                        }
+                        break;
+                    }
+                    default: out += e; break;
+                }
+            } else {
+                out += c;
+            }
+        }
+        return false;
+    }
+    bool parse(JVal& v) {
+        ws();
+        if (i >= s.size()) return false;
+        char c = s[i];
+        if (c == '{') {
+            ++i;
+            v.type = JVal::OBJ;
+            ws();
+            if (i < s.size() && s[i] == '}') {
+                ++i;
+                return true;
+            }
+            while (true) {
+                ws();
+                std::string key;
+                if (!parse_string(key)) return false;
+                ws();
+                if (i >= s.size() || s[i] != ':') return false;
+                ++i;
+                JVal child;
+                if (!parse(child)) return false;
+                v.obj.emplace_back(std::move(key), std::move(child));
+                ws();
+                if (i < s.size() && s[i] == ',') {
+                    ++i;
+                    continue;
+                }
+                if (i < s.size() && s[i] == '}') {
+                    ++i;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++i;
+            v.type = JVal::ARR;
+            ws();
+            if (i < s.size() && s[i] == ']') {
+                ++i;
+                return true;
+            }
+            while (true) {
+                JVal child;
+                if (!parse(child)) return false;
+                v.arr.push_back(std::move(child));
+                ws();
+                if (i < s.size() && s[i] == ',') {
+                    ++i;
+                    continue;
+                }
+                if (i < s.size() && s[i] == ']') {
+                    ++i;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '"') {
+            v.type = JVal::STR;
+            return parse_string(v.s);
+        }
+        if (s.compare(i, 4, "true") == 0) {
+            i += 4;
+            v.type = JVal::BOOL;
+            v.b = true;
+            return true;
+        }
+        if (s.compare(i, 5, "false") == 0) {
+            i += 5;
+            v.type = JVal::BOOL;
+            return true;
+        }
+        if (s.compare(i, 4, "null") == 0) {
+            i += 4;
+            v.type = JVal::NUL;
+            return true;
+        }
+        char* end = nullptr;
+        const double num = strtod(s.c_str() + i, &end);
+        if (end == s.c_str() + i) return false;
+        i = (size_t) (end - s.c_str());
+        v.type = JVal::NUM;
+        v.n = num;
+        return true;
+    }
+};
+
+static std::string json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 16);
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += (char) c;
+                }
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Serving state
+// ---------------------------------------------------------------------------
+struct ServeState {
+    GgmlEnv env;
+    Model model;
+    Tokenizer tok;
+    Engine eng;
+    std::string model_id;
+};
+
+struct Reply {
+    int status = 200;
+    std::string body;
+};
+
+static std::string reason(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 500: return "Internal Server Error";
+        default: return "Error";
+    }
+}
+
+static Reply make_error(int status, const std::string& msg) {
+    Reply r;
+    r.status = status;
+    r.body = "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"invalid_request_error\"}}";
+    return r;
+}
+
+static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, int max_tokens, SamplerCfg samp, std::string& text, int& n_gen, std::string& finish, std::string& err) {
+    Engine& E = S.eng;
+    E.reset();
+    if ((int) prompt_tokens.size() + max_tokens > E.n_ctx) {
+        err = "prompt (" + std::to_string(prompt_tokens.size()) + " tokens) + max_tokens (" + std::to_string(max_tokens) +
+              ") exceeds context (" + std::to_string(E.n_ctx) + ")";
+        return false;
+    }
+    std::vector<float> logits;
+    for (int i = 0; i < (int) prompt_tokens.size(); i += E.n_batch) {
+        const int n = std::min(E.n_batch, (int) prompt_tokens.size() - i);
+        std::vector<int> chunk(prompt_tokens.begin() + i, prompt_tokens.begin() + i + n);
+        if (!E.eval(chunk, logits, err)) return false;
+    }
+    uint64_t rng = samp.seed ? samp.seed : (uint64_t) time(nullptr) * 0x9e3779b97f4a7c15ull;
+    std::vector<int> history = prompt_tokens;
+    int next = sample_token(logits.data(), (int) logits.size(), samp, history, rng);
+    text.clear();
+    n_gen = 0;
+    finish = "length";
+    while (n_gen < max_tokens) {
+        if (S.tok.is_eog(next)) {
+            finish = "stop";
+            break;
+        }
+        text += S.tok.piece(next, false);
+        history.push_back(next);
+        n_gen++;
+        if (n_gen >= max_tokens) break;
+        if (E.n_past >= E.n_ctx) break;
+        if (!E.eval({next}, logits, err)) return false;
+        next = sample_token(logits.data(), (int) logits.size(), samp, history, rng);
+    }
+    return true;
+}
+
+static SamplerCfg sampler_from(const JVal* req, int& max_tokens, bool& bad_numbers) {
+    SamplerCfg samp;
+    samp.temp = 0.7f;
+    max_tokens = 64;
+    bad_numbers = false;
+    if (!req || req->type != JVal::OBJ) return samp;
+    if (const JVal* v = req->get("max_tokens")) {
+        if (v->type == JVal::NUM) max_tokens = (int) v->n;
+    } else if (const JVal* v2 = req->get("max_completion_tokens")) {
+        if (v2->type == JVal::NUM) max_tokens = (int) v2->n;
+    }
+    if (const JVal* v = req->get("temperature")) {
+        if (v->type == JVal::NUM) samp.temp = (float) v->n;
+    }
+    if (const JVal* v = req->get("top_p")) {
+        if (v->type == JVal::NUM) samp.top_p = (float) v->n;
+    }
+    if (const JVal* v = req->get("top_k")) {
+        if (v->type == JVal::NUM) samp.top_k = (int) v->n;
+    }
+    if (const JVal* v = req->get("seed")) {
+        if (v->type == JVal::NUM) samp.seed = (uint64_t) v->n;
+    }
+    if (const JVal* v = req->get("repeat_penalty")) {
+        if (v->type == JVal::NUM) samp.repeat_penalty = (float) v->n;
+    }
+    if (max_tokens < 1) max_tokens = 1;
+    if (max_tokens > 8192) max_tokens = 8192;
+    if (samp.temp < 0.0f) samp.temp = 0.0f;
+    if (samp.top_p <= 0.0f || samp.top_p > 1.0f) samp.top_p = 0.95f;
+    return samp;
+}
+
+static Reply handle_request(ServeState& S, const std::string& method, const std::string& path, const std::string& body) {
+    if (method == "GET" && path == "/health") return {200, "{\"status\":\"ok\"}"};
+    if (method == "GET" && path == "/v1/models") {
+        Reply r;
+        r.body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(S.model_id) + "\",\"object\":\"model\",\"owned_by\":\"nyala\"}]}";
+        return r;
+    }
+    if (path != "/v1/completions" && path != "/v1/chat/completions") return make_error(404, "unknown endpoint: " + path);
+    if (method != "POST") return make_error(405, "use POST for " + path + " (streaming is not supported)");
+
+    JVal req;
+    JParser p(body);
+    if (!p.parse(req) || req.type != JVal::OBJ) return make_error(400, "request body is not valid JSON");
+    if (const JVal* st = req.get("stream")) {
+        if (st->type == JVal::BOOL && st->b) return make_error(400, "stream=true is not supported; set stream=false");
+    }
+
+    int max_tokens = 64;
+    bool bad = false;
+    SamplerCfg samp = sampler_from(&req, max_tokens, bad);
+
+    std::vector<int> prompt_tokens;
+    const bool is_chat = (path == "/v1/chat/completions");
+    if (is_chat) {
+        const JVal* msgs = req.get("messages");
+        if (!msgs || msgs->type != JVal::ARR || msgs->arr.empty()) return make_error(400, "messages must be a non-empty array");
+        std::vector<std::pair<std::string, std::string>> conv;
+        for (const auto& m : msgs->arr) {
+            const JVal* role = m.get("role");
+            const JVal* content = m.get("content");
+            if (!role || role->type != JVal::STR || !content || content->type != JVal::STR) return make_error(400, "each message needs string role and content");
+            conv.emplace_back(role->s, content->s);
+        }
+        const std::string text = S.tok.apply_chat(conv, true);
+        if (text.empty()) return make_error(400, "failed to apply the model chat template");
+        prompt_tokens = S.tok.encode(text, false, true);
+    } else {
+        const JVal* pr = req.get("prompt");
+        if (!pr) return make_error(400, "prompt is required");
+        std::string prompt;
+        if (pr->type == JVal::STR) {
+            prompt = pr->s;
+        } else if (pr->type == JVal::ARR && !pr->arr.empty() && pr->arr[0].type == JVal::STR) {
+            prompt = pr->arr[0].s;
+        } else {
+            return make_error(400, "prompt must be a string or an array of strings");
+        }
+        prompt_tokens = S.tok.encode(prompt, true, true);
+    }
+    if (prompt_tokens.empty()) return make_error(400, "prompt produced no tokens");
+
+    std::string text, finish, err;
+    int n_gen = 0;
+    if (!run_generate(S, prompt_tokens, max_tokens, samp, text, n_gen, finish, err)) {
+        return make_error(500, err);
+    }
+    const int pt = (int) prompt_tokens.size();
+    Reply r;
+    std::string out;
+    char head[256];
+    snprintf(head, sizeof(head), "{\"id\":\"nyala-%llu\",\"object\":\"%s\",\"created\":%lld,\"model\":\"%s\",", (unsigned long long) now_ms(), is_chat ? "chat.completion" : "text_completion",
+             (long long) time(nullptr), json_escape(S.model_id).c_str());
+    out = head;
+    if (is_chat) {
+        out += "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(text) + "\"},\"finish_reason\":\"" + finish + "\"}],";
+    } else {
+        out += "\"choices\":[{\"index\":0,\"text\":\"" + json_escape(text) + "\",\"finish_reason\":\"" + finish + "\"}],";
+    }
+    char usage[256];
+    snprintf(usage, sizeof(usage), "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}", pt, n_gen, pt + n_gen);
+    out += usage;
+    r.body = std::move(out);
+    return r;
+}
+
+static bool send_all(SOCKET fd, const std::string& data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        const int n = send(fd, data.data() + off, (int) std::min<size_t>(data.size() - off, 1 << 20), 0);
+        if (n <= 0) return false;
+        off += (size_t) n;
+    }
+    return true;
+}
+
+static void send_reply(SOCKET fd, const Reply& r) {
+    std::string out = "HTTP/1.1 " + std::to_string(r.status) + " " + reason(r.status) + "\r\n";
+    out += "Content-Type: application/json\r\n";
+    out += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
+    out += "Access-Control-Allow-Origin: *\r\n";
+    out += "Connection: close\r\n\r\n";
+    out += r.body;
+    send_all(fd, out);
+}
+
+int serve_run(const ServeOptions& o) {
+    ServeState S;
+    std::string err;
+    if (!env_init(S.env, o.ggml_dir, o.device, o.threads, err)) {
+        NYALA_LOG("error: %s", err.c_str());
+        return 1;
+    }
+    if (!model_load(S.model, S.env, o.model, err)) {
+        NYALA_LOG("error: %s", err.c_str());
+        env_free(S.env);
+        return 1;
+    }
+    if (!S.tok.load(o.model, err)) {
+        NYALA_LOG("error: %s", err.c_str());
+        model_free(S.model);
+        env_free(S.env);
+        return 1;
+    }
+    S.eng.n_batch = o.batch > 0 ? o.batch : 256;
+    S.eng.flash_attn = o.flash_attn;
+    if (!S.eng.init(S.model, S.env, o.ctx > 0 ? o.ctx : 4096, err)) {
+        NYALA_LOG("error: %s", err.c_str());
+        S.tok.free();
+        model_free(S.model);
+        env_free(S.env);
+        return 1;
+    }
+    {
+        std::string id = o.model;
+        for (char& c : id)
+            if (c == '\\') c = '/';
+        const size_t sl = id.find_last_of('/');
+        S.model_id = sl == std::string::npos ? id : id.substr(sl + 1);
+    }
+
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        NYALA_LOG("error: WSAStartup failed");
+        return 1;
+    }
+    SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (srv == INVALID_SOCKET) {
+        NYALA_LOG("error: socket() failed");
+        return 1;
+    }
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*) &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((u_short) o.port);
+    if (inet_pton(AF_INET, o.host.c_str(), &addr.sin_addr) != 1) {
+        NYALA_LOG("error: invalid --host address: %s", o.host.c_str());
+        closesocket(srv);
+        WSACleanup();
+        return 1;
+    }
+    if (bind(srv, (sockaddr*) &addr, sizeof(addr)) != 0 || listen(srv, 8) != 0) {
+        NYALA_LOG("error: cannot listen on %s:%d (port in use?)", o.host.c_str(), o.port);
+        closesocket(srv);
+        WSACleanup();
+        return 1;
+    }
+    NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
+               ggml_backend_dev_name(S.env.dev), S.eng.n_ctx, (int) S.eng.flash_attn);
+    NYALA_LOG("[serve] endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions (no streaming)");
+
+    for (;;) {
+        SOCKET c = accept(srv, nullptr, nullptr);
+        if (c == INVALID_SOCKET) continue;
+        DWORD timeout_ms = 120000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*) &timeout_ms, sizeof(timeout_ms));
+
+        std::string data;
+        char buf[8192];
+        size_t hdr_end = std::string::npos;
+        while (data.size() < (16u << 20)) {
+            const int n = recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            data.append(buf, (size_t) n);
+            hdr_end = data.find("\r\n\r\n");
+            if (hdr_end != std::string::npos) {
+                const size_t clpos = data.substr(0, hdr_end).find("Content-Length:");
+                size_t need = 0;
+                if (clpos != std::string::npos) {
+                    need = (size_t) strtoull(data.c_str() + clpos + 15, nullptr, 10);
+                }
+                if (data.size() >= hdr_end + 4 + need) break;
+            }
+        }
+        Reply rep;
+        if (hdr_end == std::string::npos) {
+            rep = make_error(400, "incomplete HTTP request");
+        } else {
+            const std::string head = data.substr(0, hdr_end);
+            const size_t le = head.find("\r\n");
+            const std::string line = head.substr(0, le == std::string::npos ? head.size() : le);
+            const size_t sp1 = line.find(' ');
+            const size_t sp2 = sp1 == std::string::npos ? std::string::npos : line.find(' ', sp1 + 1);
+            const std::string method = sp1 == std::string::npos ? "" : line.substr(0, sp1);
+            std::string path = sp2 == std::string::npos ? "" : line.substr(sp1 + 1, sp2 - sp1 - 1);
+            if (method == "OPTIONS") {
+                rep.status = 204;
+            } else {
+                const size_t body_start = hdr_end + 4;
+                const std::string body = data.size() > body_start ? data.substr(body_start) : std::string();
+                const size_t q = path.find('?');
+                if (q != std::string::npos) path = path.substr(0, q);
+                rep = handle_request(S, method, path, body);
+            }
+        }
+        send_reply(c, rep);
+        closesocket(c);
+    }
+#else
+    (void) o;
+    NYALA_LOG("error: serve is only implemented for Windows in this build");
+    return 1;
+#endif
+    return 0;
+}
+
+}  // namespace nyala

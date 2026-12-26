@@ -1,0 +1,96 @@
+// ref_logits.cpp - reference helper: dump last-position logits using llama.cpp (oracle for tests).
+// Links the prebuilt llama.dll / ggml runtime only; not part of the nyala engine.
+#include "llama.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+int main(int argc, char** argv) {
+    if (argc < 5) {
+        fprintf(stderr, "usage: ref_logits MODEL.gguf PROMPT NGL OUT.bin [CTX] [THREADS]\n");
+        return 1;
+    }
+    const char* model_path = argv[1];
+    const std::string prompt = argv[2];
+    const int ngl = atoi(argv[3]);
+    const char* out_path = argv[4];
+    const int n_ctx = argc > 5 ? atoi(argv[5]) : 1024;
+    const int n_threads = argc > 6 ? atoi(argv[6]) : 6;
+
+    if (!getenv("REF_LOG")) llama_log_set([](ggml_log_level, const char*, void*) {}, nullptr);
+    llama_backend_init();
+    ggml_backend_load_all_from_path(getenv("NYALA_GGML_DIR") ? getenv("NYALA_GGML_DIR") : "runtime/ggml");
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = ngl;
+    llama_model* model = llama_model_load_from_file(model_path, mp);
+    if (!model) {
+        fprintf(stderr, "failed to load model\n");
+        return 1;
+    }
+    const llama_vocab* vocab = llama_model_get_vocab(model);
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = (uint32_t) n_ctx;
+    cp.n_batch = 64;
+    cp.n_ubatch = 64;
+    cp.n_threads = n_threads;
+    cp.n_threads_batch = n_threads;
+    if (const char* fa = getenv("REF_FA")) {
+        cp.flash_attn_type = atoi(fa) ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    }
+    llama_context* ctx = llama_init_from_model(model, cp);
+    if (!ctx) {
+        fprintf(stderr, "failed to create context\n");
+        return 1;
+    }
+
+    int n = -llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(), nullptr, 0, true, true);
+    if (n < 0) n = -n;
+    std::vector<llama_token> tokens((size_t) n);
+    int rc = llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(), tokens.data(), n, true, true);
+    if (rc < 0) {
+        fprintf(stderr, "tokenize failed\n");
+        return 1;
+    }
+    tokens.resize((size_t) rc);
+
+    llama_batch batch = llama_batch_init((int32_t) tokens.size(), 0, 1);
+    batch.n_tokens = (int32_t) tokens.size();
+    for (int i = 0; i < (int) tokens.size(); ++i) {
+        batch.token[i] = tokens[(size_t) i];
+        batch.pos[i] = i;
+        batch.n_seq_id[i] = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i] = (i == (int) tokens.size() - 1) ? 1 : 0;
+    }
+    if (llama_decode(ctx, batch) != 0) {
+        fprintf(stderr, "llama_decode failed\n");
+        return 1;
+    }
+    const float* logits = llama_get_logits_ith(ctx, -1);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    if (!logits) {
+        fprintf(stderr, "no logits\n");
+        return 1;
+    }
+    FILE* f = fopen(out_path, "wb");
+    if (!f) {
+        fprintf(stderr, "cannot write %s\n", out_path);
+        return 1;
+    }
+    uint32_t nv = (uint32_t) n_vocab;
+    fwrite(&nv, sizeof(nv), 1, f);
+    fwrite(logits, sizeof(float), (size_t) n_vocab, f);
+    fclose(f);
+    fprintf(stderr, "wrote %d logits to %s (%zu tokens)\n", n_vocab, out_path, tokens.size());
+
+    llama_batch_free(batch);
+    llama_free(ctx);
+    llama_model_free(model);
+    llama_backend_free();
+    return 0;
+}

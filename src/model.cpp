@@ -1,0 +1,574 @@
+// model.cpp - GGUF loading (single or multi-shard), hyper-parameters and validation.
+#include "nyala.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <map>
+#include <memory>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+namespace nyala {
+
+const char* version() { return "0.1.0-dev"; }
+
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+const char* arch_name(Arch a) {
+    switch (a) {
+        case Arch::QWEN3: return "qwen3";
+        case Arch::GRANITE_MOE: return "granitemoe";
+        default: return "unknown";
+    }
+}
+
+static bool file_exists(const std::string& p) {
+    FILE* f = fopen(p.c_str(), "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+static size_t align_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
+
+std::vector<std::string> gguf_discover_shards(const std::string& path) {
+    const size_t pos = path.rfind("-of-");
+    if (pos != std::string::npos && pos >= 5 && path.size() > pos + 4 + 10 && path.compare(path.size() - 5, 5, ".gguf") == 0) {
+        bool digits_ok = true;
+        for (size_t i = pos - 5; i < pos; ++i) {
+            if (!isdigit((unsigned char) path[i])) digits_ok = false;
+        }
+        if (digits_ok) {
+            const std::string prefix = path.substr(0, pos - 5);
+            const std::string tail = path.substr(pos + 4);  // e.g. "00002.gguf"
+            const int total = atoi(tail.c_str());
+            if (total > 1 && total < 10000) {
+                std::vector<std::string> cand;
+                bool ok = true;
+                for (int i = 1; i <= total; ++i) {
+                    char buf[32];
+                    snprintf(buf, sizeof(buf), "-%05d-of-%s", i, tail.c_str());
+                    const std::string p = prefix + buf;
+                    if (!file_exists(p)) {
+                        ok = false;
+                        break;
+                    }
+                    cand.push_back(p);
+                }
+                if (ok) return cand;
+            }
+        }
+    }
+    return {path};
+}
+
+struct KeyReader {
+    const gguf_context* g;
+    int64_t find(const char* k) const { return gguf_find_key(g, k); }
+    bool has(const char* k) const { return find(k) >= 0; }
+    uint64_t integer(int64_t id) const {
+        switch (gguf_get_kv_type(g, id)) {
+            case GGUF_TYPE_UINT8:  return gguf_get_val_u8(g, id);
+            case GGUF_TYPE_INT8:   return (uint64_t) gguf_get_val_i8(g, id);
+            case GGUF_TYPE_UINT16: return gguf_get_val_u16(g, id);
+            case GGUF_TYPE_INT16:  return (uint64_t) gguf_get_val_i16(g, id);
+            case GGUF_TYPE_UINT32: return gguf_get_val_u32(g, id);
+            case GGUF_TYPE_INT32:  return (uint64_t) gguf_get_val_i32(g, id);
+            case GGUF_TYPE_UINT64: return gguf_get_val_u64(g, id);
+            case GGUF_TYPE_INT64:  return (uint64_t) gguf_get_val_i64(g, id);
+            default: return 0;
+        }
+    }
+    uint32_t u32(const char* k, uint32_t def) const {
+        const int64_t id = find(k);
+        return id >= 0 ? (uint32_t) integer(id) : def;
+    }
+    float f32(const char* k, float def) const {
+        const int64_t id = find(k);
+        if (id < 0) return def;
+        const gguf_type t = gguf_get_kv_type(g, id);
+        if (t == GGUF_TYPE_FLOAT32) return gguf_get_val_f32(g, id);
+        if (t == GGUF_TYPE_FLOAT64) return (float) gguf_get_val_f64(g, id);
+        return (float) integer(id);
+    }
+    std::string str(const char* k, const char* def = "") const {
+        const int64_t id = find(k);
+        if (id < 0 || gguf_get_kv_type(g, id) != GGUF_TYPE_STRING) return def;
+        return gguf_get_val_str(g, id);
+    }
+};
+
+bool gguf_total_tensor_bytes(const std::vector<std::string>& shards, size_t& total, std::string& err) {
+    total = 0;
+    for (const auto& sp : shards) {
+        ggml_context* mctx = nullptr;
+        gguf_context* g = gguf_init_from_file(sp.c_str(), {true, &mctx});
+        if (!g) {
+            err = "cannot open GGUF: " + sp;
+            return false;
+        }
+        const int64_t nt = gguf_get_n_tensors(g);
+        for (int64_t i = 0; i < nt; ++i) total += gguf_get_tensor_size(g, i);
+        gguf_free(g);
+        if (mctx) ggml_free(mctx);
+    }
+    return true;
+}
+
+ggml_tensor* Model::get(const std::string& name) const {
+    auto it = w.find(name);
+    return it == w.end() ? nullptr : it->second;
+}
+
+ggml_tensor* Model::require(const std::string& name) const {
+    ggml_tensor* t = get(name);
+    if (!t) {
+        NYALA_LOG("fatal: required tensor missing: %s", name.c_str());
+        abort();
+    }
+    return t;
+}
+
+ggml_tensor* Model::blk(int il, const char* suffix) const {
+    return get("blk." + std::to_string(il) + "." + suffix);
+}
+
+static std::string blk_name(int il, const char* suffix) {
+    return "blk." + std::to_string(il) + "." + suffix;
+}
+
+bool model_validate(const Model& m, std::string& err) {
+    const HParams& hp = m.hp;
+    auto need = [&](const std::string& name, int64_t ne0, int64_t ne1, int64_t ne2) -> bool {
+        ggml_tensor* t = m.get(name);
+        if (!t) {
+            err = "missing tensor: " + name;
+            return false;
+        }
+        if ((ne0 >= 0 && t->ne[0] != ne0) || (ne1 >= 0 && t->ne[1] != ne1) || (ne2 >= 0 && t->ne[2] != ne2)) {
+            char buf[320];
+            snprintf(buf, sizeof(buf), "tensor %s has ne=[%lld,%lld,%lld], expected [%lld,%lld,%lld]", name.c_str(),
+                     (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) ne0, (long long) ne1, (long long) ne2);
+            err = buf;
+            return false;
+        }
+        return true;
+    };
+    auto need_blk = [&](int il, const char* suffix, int64_t ne0, int64_t ne1, int64_t ne2) -> bool {
+        return need(blk_name(il, suffix), ne0, ne1, ne2);
+    };
+
+    if (!need("token_embd.weight", hp.n_embd, hp.n_vocab, -1)) return false;
+    if (!need("output_norm.weight", hp.n_embd, -1, -1)) return false;
+    if (m.get("output.weight") && !need("output.weight", hp.n_embd, hp.n_vocab, -1)) return false;
+
+    const int64_t qdim = (int64_t) hp.n_head * hp.head_dim;
+    const int64_t kdim = (int64_t) hp.kv_heads() * hp.head_dim;
+    const int64_t vdim = (int64_t) hp.kv_heads() * hp.head_dim_v;
+
+    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        const int i = (int) il;
+        if (!need_blk(i, "attn_norm.weight", hp.n_embd, -1, -1)) return false;
+        if (!need_blk(i, "attn_q.weight", hp.n_embd, qdim, -1)) return false;
+        if (!need_blk(i, "attn_k.weight", hp.n_embd, kdim, -1)) return false;
+        if (!need_blk(i, "attn_v.weight", hp.n_embd, vdim, -1)) return false;
+        if (!need_blk(i, "attn_output.weight", qdim, hp.n_embd, -1)) return false;
+        if (!need_blk(i, "ffn_norm.weight", hp.n_embd, -1, -1)) return false;
+        if (hp.arch == Arch::QWEN3) {
+            if (!need_blk(i, "attn_q_norm.weight", hp.head_dim, -1, -1)) return false;
+            if (!need_blk(i, "attn_k_norm.weight", hp.head_dim, -1, -1)) return false;
+            if (!need_blk(i, "ffn_gate.weight", hp.n_embd, hp.n_ff, -1)) return false;
+            if (!need_blk(i, "ffn_up.weight", hp.n_embd, hp.n_ff, -1)) return false;
+            if (!need_blk(i, "ffn_down.weight", hp.n_ff, hp.n_embd, -1)) return false;
+        } else if (hp.arch == Arch::GRANITE_MOE) {
+            if (!need_blk(i, "ffn_gate_inp.weight", hp.n_embd, hp.n_expert, -1)) return false;
+            if (!need_blk(i, "ffn_gate_exps.weight", hp.n_embd, hp.n_ff_exp, hp.n_expert)) return false;
+            if (!need_blk(i, "ffn_up_exps.weight", hp.n_embd, hp.n_ff_exp, hp.n_expert)) return false;
+            if (!need_blk(i, "ffn_down_exps.weight", hp.n_ff_exp, hp.n_embd, hp.n_expert)) return false;
+        }
+    }
+    return true;
+}
+
+std::string model_summary(const Model& m) {
+    const HParams& hp = m.hp;
+    std::string s;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "arch=%s layers=%u embd=%u ff=%u heads=%u kv_heads=%u head_dim=%u/%u rope=%s(freq=%.0f) ctx_train=%u experts=%u(top-%u, ff=%u) vocab=%u", hp.arch_str.c_str(),
+             hp.n_layer, hp.n_embd, hp.n_ff, hp.n_head, hp.kv_heads(), hp.head_dim, hp.head_dim_v,
+             hp.rope_type == GGML_ROPE_TYPE_NEOX ? "neox" : "norm", hp.rope_freq_base, hp.n_ctx_train, hp.n_expert, hp.n_expert_used, hp.n_ff_exp, hp.n_vocab);
+    s += buf;
+    if (hp.embedding_scale != 0.0f || hp.residual_scale != 0.0f || hp.logit_scale != 0.0f) {
+        snprintf(buf, sizeof(buf), " scales[embd=%.3f resid=%.3f logit=%.3f]", hp.embedding_scale, hp.residual_scale, hp.logit_scale);
+        s += buf;
+    }
+    std::map<std::string, int> mix;
+    for (const auto& kv : m.w) mix[ggml_type_name(kv.second->type)]++;
+    s += " quant{";
+    bool first = true;
+    for (const auto& kv : mix) {
+        if (!first) s += ",";
+        first = false;
+        s += kv.first + ":" + std::to_string(kv.second);
+    }
+    s += "}";
+    return s;
+}
+
+bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& err) {
+    const double t0 = now_ms();
+    m.env = &env;
+    m.path = path;
+
+    const std::vector<std::string> shard_paths = gguf_discover_shards(path);
+
+    struct ShardFile {
+        std::string path;
+        gguf_context* g = nullptr;
+        ggml_context* mctx = nullptr;
+    };
+    std::vector<ShardFile> shards;
+    auto cleanup = [&](bool free_weights) {
+        for (auto& sh : shards) {
+            if (sh.g) gguf_free(sh.g);
+            if (sh.mctx) ggml_free(sh.mctx);
+            sh.g = nullptr;
+            sh.mctx = nullptr;
+        }
+        if (free_weights) {
+            if (m.wbuf) ggml_backend_buffer_free(m.wbuf);
+            if (m.wbuf_repack) ggml_backend_buffer_free(m.wbuf_repack);
+            if (m.wctx) ggml_free(m.wctx);
+            m.wbuf = nullptr;
+            m.wbuf_repack = nullptr;
+            m.wctx = nullptr;
+        }
+    };
+
+    for (const auto& sp : shard_paths) {
+        ShardFile sh;
+        sh.path = sp;
+        gguf_init_params ip{true, &sh.mctx};
+        sh.g = gguf_init_from_file(sp.c_str(), ip);
+        if (!sh.g) {
+            err = "cannot open GGUF: " + sp;
+            cleanup(false);
+            return false;
+        }
+        shards.push_back(sh);
+    }
+
+    const KeyReader kr{shards[0].g};
+    HParams& hp = m.hp;
+    hp.arch_str = kr.str("general.architecture");
+    if (hp.arch_str == "qwen3") {
+        hp.arch = Arch::QWEN3;
+    } else if (hp.arch_str == "granitemoe") {
+        hp.arch = Arch::GRANITE_MOE;
+    } else {
+        err = "unsupported architecture '" + hp.arch_str + "'";
+        cleanup(false);
+        return false;
+    }
+
+    const std::string A = hp.arch_str + ".";
+    auto key = [&](const char* suffix) { return A + suffix; };
+
+    hp.n_layer = kr.u32(key("block_count").c_str(), 0);
+    hp.n_embd = kr.u32(key("embedding_length").c_str(), 0);
+    hp.n_ff = kr.u32(key("feed_forward_length").c_str(), 0);
+    hp.n_head = kr.u32(key("attention.head_count").c_str(), 0);
+    hp.n_head_kv = kr.u32(key("attention.head_count_kv").c_str(), hp.n_head);
+    hp.n_ctx_train = kr.u32(key("context_length").c_str(), 0);
+    hp.rms_eps = kr.f32(key("attention.layer_norm_rms_epsilon").c_str(), 1e-6f);
+    hp.rope_freq_base = kr.f32(key("rope.freq_base").c_str(), 10000.0f);
+    hp.rope_freq_scale = 1.0f;
+    hp.head_dim = kr.u32(key("attention.key_length").c_str(), hp.n_head ? hp.n_embd / hp.n_head : 0);
+    hp.head_dim_v = kr.u32(key("attention.value_length").c_str(), hp.head_dim);
+    hp.n_rot = kr.u32(key("rope.dimension_count").c_str(), hp.head_dim);
+
+    if (hp.arch == Arch::QWEN3) {
+        hp.rope_type = GGML_ROPE_TYPE_NEOX;
+    } else if (hp.arch == Arch::GRANITE_MOE) {
+        hp.rope_type = GGML_ROPE_TYPE_NORMAL;
+        hp.n_expert = kr.u32(key("expert_count").c_str(), 0);
+        hp.n_expert_used = kr.u32(key("expert_used_count").c_str(), 0);
+        hp.n_ff_exp = kr.u32(key("expert_feed_forward_length").c_str(), hp.n_ff);
+        hp.n_ff_shexp = kr.u32(key("expert_shared_feed_forward_length").c_str(), 0);
+        hp.attn_scale = kr.f32(key("attention.scale").c_str(), 0.0f);
+        hp.embedding_scale = kr.f32(key("embedding_scale").c_str(), 0.0f);
+        hp.residual_scale = kr.f32(key("residual_scale").c_str(), 0.0f);
+        hp.logit_scale = kr.f32(key("logit_scale").c_str(), 0.0f);
+    }
+
+    if (hp.n_layer == 0 || hp.n_embd == 0 || hp.n_head == 0 || hp.head_dim == 0 || hp.head_dim_v == 0) {
+        err = "incomplete hyper-parameters in GGUF metadata";
+        cleanup(false);
+        return false;
+    }
+
+    struct Spec {
+        std::string name;
+        ggml_type type;
+        int64_t ne[4];
+        size_t off;
+        size_t size;
+        int shard;
+        size_t buf_off;
+        bool repack = false;  // stored in CPU_REPACK buffer (CPU runs only)
+    };
+    std::vector<Spec> specs;
+    for (int si = 0; si < (int) shards.size(); ++si) {
+        gguf_context* g = shards[si].g;
+        const int64_t nt = gguf_get_n_tensors(g);
+        for (int64_t i = 0; i < nt; ++i) {
+            Spec s;
+            s.name = gguf_get_tensor_name(g, i);
+            s.type = gguf_get_tensor_type(g, i);
+            const int64_t* ne = gguf_get_tensor_ne(g, i);
+            for (int d = 0; d < 4; ++d) s.ne[d] = ne[d];
+            s.off = gguf_get_tensor_offset(g, i);
+            s.size = gguf_get_tensor_size(g, i);
+            s.shard = si;
+            s.buf_off = 0;
+            specs.push_back(std::move(s));
+        }
+    }
+
+    for (const auto& s : specs) {
+        if (s.name == "token_embd.weight") hp.n_vocab = (uint32_t) s.ne[1];
+    }
+    if (hp.n_vocab == 0) {
+        err = "token_embd.weight not found in GGUF";
+        cleanup(false);
+        return false;
+    }
+
+    // On the CPU backend, quantized matmul weights can live in the backend's
+    // CPU_REPACK extra buffer type. The backend repacks them on upload and then
+    // uses its interleaved matmul kernels, which are much faster for prefill.
+    ggml_backend_buffer_type_t repack_buft = nullptr;
+    if (!env.gpu) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(env.dev);
+        auto get_extra = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+        if (get_extra) {
+            for (ggml_backend_buffer_type_t* p = get_extra(env.dev); p && *p; ++p) {
+                const char* nm = ggml_backend_buft_name(*p);
+                if (nm && strcmp(nm, "CPU_REPACK") == 0) {
+                    repack_buft = *p;
+                    break;
+                }
+            }
+        }
+    }
+    auto can_repack = [&](const Spec& s) -> bool {
+        if (!repack_buft) return false;
+        const bool is_exps = s.name.find("_exps.weight") != std::string::npos;
+        const bool is_weight = s.name.size() > 7 && s.name.compare(s.name.size() - 7, 7, ".weight") == 0;
+        if (!is_weight || s.name == "token_embd.weight") return false;  // token_embd is also used via GET_ROWS
+        if (s.type == GGML_TYPE_F32 || s.type == GGML_TYPE_F16) return false;
+        const int nd = s.ne[2] > 1 ? 3 : 2;
+        if (is_exps ? nd != 3 : nd != 2) return false;
+        ggml_context* ctx = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
+        if (!ctx) return false;
+        ggml_tensor* w = ggml_new_tensor(ctx, s.type, 4, s.ne);
+        ggml_tensor* op = nullptr;
+        if (is_exps) {
+            const int k = (int) std::min<uint32_t>(hp.n_expert_used ? hp.n_expert_used : 8u, (uint32_t) s.ne[2]);
+            ggml_tensor* b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, s.ne[0], k, 4);
+            ggml_tensor* ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, 4);
+            op = ggml_mul_mat_id(ctx, w, b, ids);
+        } else {
+            ggml_tensor* b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s.ne[0], 4);
+            op = ggml_mul_mat(ctx, w, b);
+        }
+        ggml_backend_buffer_t dummy = ggml_backend_buft_alloc_buffer(repack_buft, 0);
+        w->buffer = dummy;
+        const bool ok = ggml_backend_dev_supports_op(env.dev, op);
+        if (dummy) ggml_backend_buffer_free(dummy);
+        w->buffer = nullptr;
+        ggml_free(ctx);
+        return ok;
+    };
+
+    // Allocate the weight buffers on the chosen backend device.
+    const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(env.buft), 64);
+    const size_t ralign = repack_buft ? std::max<size_t>(ggml_backend_buft_get_alignment(repack_buft), 64) : 64;
+    size_t cur = 0, rcur = 0, wbytes = 0;
+    for (auto& s : specs) {
+        s.repack = can_repack(s);
+        wbytes += s.size;
+        if (s.repack) {
+            rcur = align_up(rcur, ralign);
+            s.buf_off = rcur;
+            rcur += s.size;
+        } else {
+            cur = align_up(cur, align);
+            s.buf_off = cur;
+            cur += s.size;
+        }
+    }
+    const size_t total = align_up(cur > 0 ? cur : align, align);
+    const size_t rtotal = rcur > 0 ? align_up(rcur, ralign) : 0;
+    m.weight_bytes = wbytes;
+    m.buffer_bytes = total + rtotal;
+    m.repack_bytes = rtotal;
+
+    size_t dev_free = 0, dev_total = 0;
+    ggml_backend_dev_memory(env.dev, &dev_free, &dev_total);
+    if (env.gpu && dev_free > 0 && total + (64ull << 20) > dev_free) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "not enough device memory for weights: need %.0f MiB, free %.0f MiB", total / 1048576.0, dev_free / 1048576.0);
+        err = buf;
+        cleanup(false);
+        return false;
+    }
+
+    m.wbuf = ggml_backend_buft_alloc_buffer(env.buft, total);
+    if (!m.wbuf) {
+        err = "failed to allocate weight buffer (" + std::to_string(total >> 20) + " MiB) on " + ggml_backend_dev_name(env.dev);
+        cleanup(false);
+        return false;
+    }
+    if (rtotal > 0) {
+        m.wbuf_repack = ggml_backend_buft_alloc_buffer(repack_buft, rtotal);
+        if (!m.wbuf_repack) {
+            err = "failed to allocate CPU repack weight buffer (" + std::to_string(rtotal >> 20) + " MiB)";
+            cleanup(false);
+            return false;
+        }
+    }
+
+    ggml_init_params wp{ggml_tensor_overhead() * (specs.size() + 64) + (8u << 20), nullptr, true};
+    m.wctx = ggml_init(wp);
+    if (!m.wctx) {
+        err = "ggml_init failed for weight metadata";
+        cleanup(true);
+        return false;
+    }
+
+    uint8_t* base = (uint8_t*) ggml_backend_buffer_get_base(m.wbuf);
+    uint8_t* rbase = m.wbuf_repack ? (uint8_t*) ggml_backend_buffer_get_base(m.wbuf_repack) : nullptr;
+    for (const auto& s : specs) {
+        ggml_tensor* t = ggml_new_tensor(m.wctx, s.type, 4, s.ne);
+        ggml_set_name(t, s.name.c_str());
+        ggml_backend_buffer_t b = s.repack ? m.wbuf_repack : m.wbuf;
+        uint8_t* bp = s.repack ? rbase : base;
+        if (ggml_backend_tensor_alloc(b, t, bp + s.buf_off) != GGML_STATUS_SUCCESS) {
+            err = "backend tensor allocation failed: " + s.name;
+            cleanup(true);
+            return false;
+        }
+        m.w[s.name] = t;
+    }
+    ggml_backend_buffer_set_usage(m.wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (m.wbuf_repack) ggml_backend_buffer_set_usage(m.wbuf_repack, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    if (!model_validate(m, err)) {
+        cleanup(true);
+        return false;
+    }
+
+    // Copy tensor data into the buffer.
+    const double tc0 = now_ms();
+    size_t loaded = 0;
+    for (int si = 0; si < (int) shards.size(); ++si) {
+        ShardFile& sh = shards[si];
+        const size_t data_off = gguf_get_data_offset(sh.g);
+        std::vector<const Spec*> list;
+        for (const auto& s : specs) {
+            if (s.shard == si) list.push_back(&s);
+        }
+#ifdef _WIN32
+        HANDLE hf = CreateFileA(sh.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            err = "cannot open shard file: " + sh.path;
+            cleanup(true);
+            return false;
+        }
+        LARGE_INTEGER fsz{};
+        GetFileSizeEx(hf, &fsz);
+        HANDLE hm = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        const uint8_t* map = hm ? (const uint8_t*) MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0) : nullptr;
+        if (!hm || !map) {
+            if (hm) CloseHandle(hm);
+            CloseHandle(hf);
+            err = "cannot map shard file: " + sh.path;
+            cleanup(true);
+            return false;
+        }
+        for (const Spec* s : list) {
+            const size_t abs = data_off + s->off;
+            if (abs + s->size > (size_t) fsz.QuadPart) {
+                UnmapViewOfFile(map);
+                CloseHandle(hm);
+                CloseHandle(hf);
+                err = "tensor data out of bounds: " + s->name;
+                cleanup(true);
+                return false;
+            }
+            ggml_backend_tensor_set(m.w[s->name], map + abs, 0, s->size);
+            loaded++;
+        }
+        UnmapViewOfFile(map);
+        CloseHandle(hm);
+        CloseHandle(hf);
+#else
+        FILE* f = fopen(sh.path.c_str(), "rb");
+        if (!f) {
+            err = "cannot open shard file: " + sh.path;
+            cleanup(true);
+            return false;
+        }
+        std::vector<uint8_t> chunk(8u << 20);
+        for (const Spec* s : list) {
+            ggml_tensor* t = m.w[s->name];
+            size_t done = 0;
+            const uint64_t abs = (uint64_t) data_off + s->off;
+            while (done < s->size) {
+                const size_t n = std::min(chunk.size(), s->size - done);
+                if (_fseeki64(f, (int64_t)(abs + done), SEEK_SET) != 0 || fread(chunk.data(), 1, n, f) != n) {
+                    fclose(f);
+                    err = "read failed: " + s->name;
+                    cleanup(true);
+                    return false;
+                }
+                ggml_backend_tensor_set(t, chunk.data(), done, n);
+                done += n;
+            }
+            loaded++;
+        }
+        fclose(f);
+#endif
+    }
+    m.load_copy_ms = now_ms() - tc0;
+    cleanup(false);  // free GGUF metadata, keep weight buffer/context
+
+    m.load_ms = now_ms() - t0;
+    (void) loaded;
+    return true;
+}
+
+void model_free(Model& m) {
+    if (m.wbuf) {
+        ggml_backend_buffer_free(m.wbuf);
+        m.wbuf = nullptr;
+    }
+    if (m.wbuf_repack) {
+        ggml_backend_buffer_free(m.wbuf_repack);
+        m.wbuf_repack = nullptr;
+    }
+    if (m.wctx) {
+        ggml_free(m.wctx);
+        m.wctx = nullptr;
+    }
+    m.w.clear();
+}
+
+}  // namespace nyala

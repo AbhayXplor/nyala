@@ -1,0 +1,253 @@
+// nyala.h - core declarations for the nyala inference runtime.
+// Part of the nyala project. MIT licensed (see LICENSE).
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "gguf.h"
+#include "llama.h"  // reused only for the vocabulary/tokenizer and chat templates
+
+namespace nyala {
+
+const char* version();
+
+double now_ms();
+
+#define NYALA_LOG(...)                  \
+    do {                                 \
+        fprintf(stderr, __VA_ARGS__);    \
+        fprintf(stderr, "\n");           \
+        fflush(stderr);                  \
+    } while (0)
+
+// ---------------------------------------------------------------------------
+// Backend environment (ggml backends loaded from dynamic libraries)
+// ---------------------------------------------------------------------------
+struct DeviceInfo {
+    std::string name;
+    std::string desc;
+    int type = 0;
+    size_t free_mem = 0;
+    size_t total_mem = 0;
+    bool async = false;
+    bool host_buffer = false;
+    bool mmap_support = false;
+};
+
+struct GgmlEnv {
+    std::string ggml_dir;
+    ggml_backend_dev_t dev = nullptr;
+    ggml_backend_t backend = nullptr;      // main compute backend (GPU when available/chosen)
+    ggml_backend_t cpu_backend = nullptr;  // fallback backend for the scheduler (may equal backend)
+    ggml_backend_buffer_type_t buft = nullptr;
+    bool gpu = false;
+    int n_threads = 8;
+};
+
+std::string default_ggml_dir(const char* argv0);
+std::vector<DeviceInfo> env_list_devices();
+bool env_init(GgmlEnv& env, const std::string& dir, const std::string& device, int n_threads, std::string& err);
+void env_free(GgmlEnv& env);
+
+// ---------------------------------------------------------------------------
+// Model: GGUF loading + hyper-parameters
+// ---------------------------------------------------------------------------
+enum class Arch {
+    UNKNOWN,
+    QWEN3,       // qwen3: dense transformer (RMSNorm, GQA, QK-norm, RoPE, SwiGLU)
+    GRANITE_MOE, // granitemoe: MoE transformer with residual/embedding/logit scales
+};
+
+const char* arch_name(Arch a);
+
+struct HParams {
+    Arch arch = Arch::UNKNOWN;
+    std::string arch_str;
+    uint32_t n_layer = 0;
+    uint32_t n_embd = 0;
+    uint32_t n_ff = 0;
+    uint32_t n_head = 0;
+    uint32_t n_head_kv = 0;
+    uint32_t n_vocab = 0;
+    uint32_t head_dim = 0;     // Q/K head size
+    uint32_t head_dim_v = 0;   // V head size
+    uint32_t n_ctx_train = 0;
+    uint32_t n_expert = 0;
+    uint32_t n_expert_used = 0;
+    uint32_t n_ff_exp = 0;
+    uint32_t n_ff_shexp = 0;
+    uint32_t n_rot = 0;
+    int rope_type = GGML_ROPE_TYPE_NORMAL;
+    float rms_eps = 1e-5f;
+    float rope_freq_base = 10000.0f;
+    float rope_freq_scale = 1.0f;
+    float attn_scale = 0.0f;       // 0 => 1/sqrt(head_dim)
+    float embedding_scale = 0.0f;  // 0 => none
+    float residual_scale = 0.0f;   // 0 => none
+    float logit_scale = 0.0f;      // 0 => none (else divide logits by this)
+
+    uint32_t kv_heads() const { return n_head_kv ? n_head_kv : n_head; }
+    uint32_t kv_embd() const { return kv_heads() * head_dim_v; }
+    float kq_scale() const {
+        return attn_scale != 0.0f ? attn_scale : 1.0f / std::sqrt((float) head_dim);
+    }
+};
+
+struct Model {
+    GgmlEnv* env = nullptr;
+    HParams hp;
+    std::string path;  // first shard
+    ggml_context* wctx = nullptr;
+    ggml_backend_buffer_t wbuf = nullptr;         // main weight buffer (device buffer type)
+    ggml_backend_buffer_t wbuf_repack = nullptr;  // CPU only: weights in CPU_REPACK layout
+    std::unordered_map<std::string, ggml_tensor*> w;
+    size_t weight_bytes = 0;
+    size_t buffer_bytes = 0;
+    size_t repack_bytes = 0;
+    double load_ms = 0.0;
+    double load_copy_ms = 0.0;
+
+    ggml_tensor* get(const std::string& name) const;
+    ggml_tensor* require(const std::string& name) const;
+    ggml_tensor* blk(int il, const char* suffix) const;
+};
+
+std::vector<std::string> gguf_discover_shards(const std::string& path);
+bool gguf_total_tensor_bytes(const std::vector<std::string>& shards, size_t& total, std::string& err);
+bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& err);
+void model_free(Model& m);
+bool model_validate(const Model& m, std::string& err);
+std::string model_summary(const Model& m);
+
+// ---------------------------------------------------------------------------
+// Tokenizer: wraps the llama.cpp vocabulary code (reused component) for now.
+// ---------------------------------------------------------------------------
+struct Tokenizer {
+    llama_model* lmodel = nullptr;
+    const llama_vocab* vocab = nullptr;
+    std::string chat_template;
+    int n_vocab = 0;
+
+    bool load(const std::string& gguf_path, std::string& err);
+    void free();
+    std::vector<int> encode(const std::string& text, bool add_special, bool parse_special = true) const;
+    std::string piece(int tok, bool special = false) const;
+    bool is_eog(int tok) const;
+    int bos() const;
+    int eos() const;
+    std::string apply_chat(const std::vector<std::pair<std::string, std::string>>& msgs, bool add_assistant = true) const;
+};
+
+// ---------------------------------------------------------------------------
+// Sampling
+// ---------------------------------------------------------------------------
+struct SamplerCfg {
+    float temp = 0.0f;  // 0 => greedy
+    int top_k = 40;
+    float top_p = 0.95f;
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    float repeat_penalty = 1.0f;
+    int repeat_last_n = 64;
+};
+
+int sample_token(const float* logits, int n_vocab, const SamplerCfg& cfg, const std::vector<int>& history, uint64_t& rng_state);
+
+// ---------------------------------------------------------------------------
+// Engine: KV cache + scheduler + graph execution
+// ---------------------------------------------------------------------------
+struct RunStats {
+    int n_prompt = 0;
+    int n_gen = 0;
+    int decode_steps = 0;  // timed decode steps (bench excludes the warm-up step)
+    double load_ms = 0.0;
+    double kv_alloc_ms = 0.0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    double ttft_ms = 0.0;
+    double peak_vram_mb = 0.0;
+
+    double prefill_tps() const { return prefill_ms > 0.0 ? n_prompt / (prefill_ms / 1000.0) : 0.0; }
+    double decode_tps() const {
+        const int steps = decode_steps > 0 ? decode_steps : (n_gen > 1 ? n_gen - 1 : 0);
+        return decode_ms > 0.0 ? steps / (decode_ms / 1000.0) : 0.0;
+    }
+};
+
+struct Engine {
+    Model* model = nullptr;
+    GgmlEnv* env = nullptr;
+    int n_ctx = 0;
+    int n_batch = 128;
+    int n_past = 0;
+    bool flash_attn = true;  // ggml_flash_attn_ext path (auto-enabled by default); false = manual softmax attention
+
+    // KV cache: per layer, 2D [kv_embd, n_ctx_pad] in F16 (K and V).
+    // Row j of a cache holds the concatenated heads for token position j.
+    int n_ctx_pad = 0;  // n_ctx rounded up to kv_pad (graph bucket size)
+    ggml_context* kv_ctx = nullptr;
+    ggml_backend_buffer_t kv_buf = nullptr;
+    std::vector<ggml_tensor*> kv_k;
+    std::vector<ggml_tensor*> kv_v;
+    size_t kv_bytes = 0;
+
+    ggml_backend_sched_t sched = nullptr;
+    double kv_alloc_ms = 0.0;
+
+    // Prefill graph, reused while (n_tokens, bucket) stay the same.
+    ggml_context* gctx = nullptr;
+    ggml_cgraph* pgraph = nullptr;
+    int p_n_tokens = 0;
+    int p_bucket = 0;
+    ggml_tensor* p_inp_ids = nullptr;
+    ggml_tensor* p_inp_pos = nullptr;
+    ggml_tensor* p_k_idxs = nullptr;
+    ggml_tensor* p_mask = nullptr;
+    ggml_tensor* p_logits = nullptr;
+    // Persistent single-token decode graph, reused across steps so that the
+    // backend can capture/replay it (CUDA graph). Rebuilt only when the KV
+    // bucket (padded n_kv) changes.
+    ggml_context* dctx = nullptr;
+    ggml_cgraph* dgraph = nullptr;
+    int d_bucket = 0;
+    ggml_tensor* d_inp_ids = nullptr;
+    ggml_tensor* d_inp_pos = nullptr;
+    ggml_tensor* d_k_idxs = nullptr;
+    ggml_tensor* d_mask = nullptr;
+    ggml_tensor* d_logits = nullptr;
+    static constexpr int graph_max_nodes = 8192;
+    static constexpr int kv_pad = 256;  // n_kv granularity; keeps graph shapes stable
+
+    bool init(Model& m, GgmlEnv& env, int n_ctx, std::string& err);
+    void free();
+    void reset() { n_past = 0; }
+    // Evaluates `tokens` at positions [n_past, n_past+n). Returns logits of the last token.
+    bool eval(const std::vector<int>& tokens, std::vector<float>& logits_last, std::string& err);
+};
+
+// ---------------------------------------------------------------------------
+// HTTP API server (serve command). Implemented in serve.cpp (Windows/Winsock).
+// ---------------------------------------------------------------------------
+struct ServeOptions {
+    std::string ggml_dir;
+    std::string device = "auto";
+    std::string model;
+    std::string host = "127.0.0.1";
+    int port = 8080;
+    int threads = 6;
+    int ctx = 4096;
+    int batch = 256;
+    bool flash_attn = true;
+};
+int serve_run(const ServeOptions& o);
+
+}  // namespace nyala
