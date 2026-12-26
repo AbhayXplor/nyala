@@ -397,6 +397,8 @@ int serve_run(const ServeOptions& o) {
         NYALA_LOG("error: %s", err.c_str());
         return 1;
     }
+    S.model.n_gpu_layers = o.n_gpu_layers;
+    S.model.n_cpu_moe = o.n_cpu_moe;
     if (!model_load(S.model, S.env, o.model, err)) {
         NYALA_LOG("error: %s", err.c_str());
         env_free(S.env);

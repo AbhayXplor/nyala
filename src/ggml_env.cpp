@@ -163,6 +163,8 @@ bool env_init(GgmlEnv& env, const std::string& dir, const std::string& device, i
 
     env.dev = chosen;
     env.gpu = ggml_backend_dev_type(chosen) != GGML_BACKEND_DEVICE_TYPE_CPU;
+    env.cpu_dev = cpu;
+    env.cpu_buft = cpu ? ggml_backend_dev_buffer_type(cpu) : nullptr;
     env.backend = ggml_backend_dev_init(chosen, nullptr);
     if (!env.backend) {
         err = std::string("failed to initialise backend device: ") + ggml_backend_dev_name(chosen);
@@ -180,7 +182,10 @@ bool env_init(GgmlEnv& env, const std::string& dir, const std::string& device, i
 
     if (env.gpu && cpu) {
         env.cpu_backend = ggml_backend_dev_init(cpu, nullptr);
-        if (env.cpu_backend) set_threads_for(cpu, env.cpu_backend, env.n_threads);
+        if (env.cpu_backend) {
+            set_threads_for(cpu, env.cpu_backend, env.n_threads);
+            attach_cpu_threadpool(cpu, env.cpu_backend, env, env.n_threads);
+        }
     }
     if (!env.gpu) env.cpu_backend = env.backend;
     return true;

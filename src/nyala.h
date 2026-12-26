@@ -49,6 +49,8 @@ struct GgmlEnv {
     ggml_backend_dev_t dev = nullptr;
     ggml_backend_t backend = nullptr;      // main compute backend (GPU when available/chosen)
     ggml_backend_t cpu_backend = nullptr;  // fallback backend for the scheduler (may equal backend)
+    ggml_backend_dev_t cpu_dev = nullptr;  // CPU device (always present)
+    ggml_backend_buffer_type_t cpu_buft = nullptr;
     ggml_backend_buffer_type_t buft = nullptr;
     bool gpu = false;
     int n_threads = 8;
@@ -112,12 +114,23 @@ struct Model {
     HParams hp;
     std::string path;  // first shard
     ggml_context* wctx = nullptr;
-    ggml_backend_buffer_t wbuf = nullptr;         // main weight buffer (device buffer type)
-    ggml_backend_buffer_t wbuf_repack = nullptr;  // CPU only: weights in CPU_REPACK layout
+    ggml_backend_buffer_t wbuf = nullptr;         // GPU weights (GPU mode) or all CPU weights (CPU mode)
+    ggml_backend_buffer_t wbuf_cpu = nullptr;     // CPU weights in GPU mode (partial offload)
+    ggml_backend_buffer_t wbuf_repack = nullptr;  // CPU: weights in CPU_REPACK layout
     std::unordered_map<std::string, ggml_tensor*> w;
     size_t weight_bytes = 0;
     size_t buffer_bytes = 0;
     size_t repack_bytes = 0;
+    size_t gpu_bytes = 0;  // weights placed on the GPU device
+    size_t cpu_bytes = 0;  // weights placed on the CPU (incl. repacked)
+
+    // Partial offload controls (set before model_load).
+    int n_gpu_layers = -1;  // -1 = all layer units (blocks + output head); 0 = CPU only
+    int n_cpu_moe = 0;      // first N layers keep routed expert tensors on CPU
+    int n_cpu_moe_eff = 0;  // effective value after clamping
+    int gpu_layers_eff = 0; // effective number of GPU layer units
+    std::vector<int> layer_dev;  // per layer: 1 = GPU weights, 0 = CPU weights
+    int head_dev = 0;            // output head / output_norm device (1 = GPU)
     double load_ms = 0.0;
     double load_copy_ms = 0.0;
 
@@ -199,10 +212,13 @@ struct Engine {
     // Row j of a cache holds the concatenated heads for token position j.
     int n_ctx_pad = 0;  // n_ctx rounded up to kv_pad (graph bucket size)
     ggml_context* kv_ctx = nullptr;
-    ggml_backend_buffer_t kv_buf = nullptr;
+    ggml_backend_buffer_t kv_buf = nullptr;      // KV for GPU-resident layers
+    ggml_backend_buffer_t kv_buf_cpu = nullptr;  // KV for CPU-resident layers
     std::vector<ggml_tensor*> kv_k;
     std::vector<ggml_tensor*> kv_v;
     size_t kv_bytes = 0;
+    size_t kv_gpu_bytes = 0;
+    size_t kv_cpu_bytes = 0;
 
     ggml_backend_sched_t sched = nullptr;
     double kv_alloc_ms = 0.0;
@@ -251,6 +267,8 @@ struct ServeOptions {
     int ctx = 4096;
     int batch = 256;
     bool flash_attn = true;
+    int n_gpu_layers = -1;
+    int n_cpu_moe = 0;
 };
 int serve_run(const ServeOptions& o);
 
