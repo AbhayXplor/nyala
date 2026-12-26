@@ -32,7 +32,7 @@ static void print_usage() {
         "  --device DEV      auto | cpu | cuda | <name substring>  (default: auto)\n"
         "  -t, --threads N   CPU threads (default: 6)\n"
         "  -c, --ctx N       KV cache context size; 0 = auto-fit to free device memory (default: 4096)\n"
-        "  -b, --batch N     prefill batch size (default: 128)\n"
+        "  -b, --batch N     prefill batch size (default: 256)\n"
         "  -ngl, --n-gpu-layers N  layer units on GPU: last N blocks plus the output head; -1 = all (default)\n"
         "  --n-cpu-moe N     keep routed expert tensors of the first N layers on CPU (partial offload)\n"
         "  --cpu-moe         keep all routed expert tensors on CPU (same as --n-cpu-moe 999)\n"
@@ -70,7 +70,7 @@ struct Options {
     std::string system;
     int threads = 6;
     int ctx = 4096;
-    int batch = 128;
+    int batch = 256;
     int n_gpu_layers = -1;   // -1 = all layer units (blocks + head) on GPU when a GPU is used
     int n_cpu_moe = 0;       // first N layers: routed expert weights stay on CPU
     int n_predict = 64;

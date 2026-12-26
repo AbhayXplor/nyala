@@ -44,6 +44,9 @@
   mismatched struct layout; CPU mode is now selected by device list.
 
 ### Changed
+- Default prefill batch `-b` raised from 128 to 256: CUDA pp256 prefill rises
+  from 9.2k to 12.5k tok/s on Qwen3-0.6B Q4 and from 4.4k to 6.5k on Granite,
+  CPU is flat, and CUDA prefill is flat above 256.
 - README, DESIGN and RESULTS updated with corrected CPU numbers, run-to-run
   noise, offload and KV quantization results (#20, PR #26).
 

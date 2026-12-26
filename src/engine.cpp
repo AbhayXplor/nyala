@@ -409,7 +409,7 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
 
     n_ctx = ctx_size > 0 ? ctx_size : 4096;
     if (hp.n_ctx_train > 0 && (uint32_t) n_ctx > hp.n_ctx_train) n_ctx = (int) hp.n_ctx_train;
-    if (n_batch <= 0) n_batch = 128;
+    if (n_batch <= 0) n_batch = 256;
     if (n_batch > n_ctx) n_batch = n_ctx;
     n_past = 0;
     n_ctx_pad = pad_up(n_ctx, kv_pad);

@@ -122,7 +122,7 @@ Options:
 | `--device auto\|cpu\|cuda` | backend device (`auto` falls back to CPU) |
 | `-t N` | CPU threads (default 6) |
 | `-c N` | KV cache context size; `0` = auto-fit to free device memory (multiple of 256, max 32768) |
-| `-b N` | prefill batch size (default 128) |
+| `-b N` | prefill batch size (default 256; CUDA prefill on Qwen3-0.6B Q4 rises from 6.97k tok/s at 64 and 9.21k at 128 to 12.46k at 256, then stays flat; CPU is flat across 64-1024) |
 | `-n N` | tokens to generate (default 64) |
 | `--temp`, `--top-k`, `--top-p`, `--seed`, `--repeat-penalty` | sampling |
 | `--chat`, `--system TEXT` | apply the model chat template |
