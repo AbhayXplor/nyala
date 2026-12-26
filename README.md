@@ -15,9 +15,10 @@ Status: `0.1.0-dev` (early development, private preview). Windows x64 build with
 the project-local MinGW toolchain; tested on one laptop (RTX 4060 Laptop 8 GB,
 i7-13620H, 64 GB RAM). Other hardware is not tested yet.
 
-Roadmap: faster CPU prefill, partial GPU offload and MoE expert offload, KV cache
-quantization, a standalone tokenizer, more architectures, streaming API.
-See the GitHub issues and milestones.
+Roadmap: partial GPU offload and KV cache quantization are in (see below); next
+are an expert cache in VRAM, mmap zero-copy loading, a standalone tokenizer,
+more architectures, streaming and concurrent API. See the GitHub issues and
+milestones.
 
 ## Supported models
 
@@ -64,7 +65,9 @@ Local dependencies (not in git; see [CONTRIBUTING.md](CONTRIBUTING.md)):
 * `toolchain/w64devkit/` - w64devkit MinGW-w64 toolchain.
 * `runtime/ggml/` - prebuilt ggml/llama DLLs and import libraries from the
   `b13656-mix-68a3149` runtime bundle.
-* `reference/llama_b13656_mix/` - ABI headers of that exact tag (committed).
+* `reference/llama_b13656_mix/` - pinned ABI headers (committed); they match the
+  runtime layout up to `llama_context_params.moe_cache_size`, the runtime has
+  extra fields after that point.
 * `models/` - test GGUF files (never committed).
 
 Tests and benchmarks also call the prebuilt `llama-bench.exe` and
@@ -94,6 +97,11 @@ bash scripts/nyala.sh --device cuda generate -m models/qwen3-0.6b/Qwen3-0.6B-Q4_
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 bench \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf -n 64 --json
 
+# partial offload and quantized KV on a small GPU
+bash scripts/nyala.sh --device cuda --cpu-moe --kv-type q8_0 -c 4096 generate \
+    -m models/granite-3.1-3b-a800m/granite-3.1-3b-a800m-instruct-Q4_K_M.gguf \
+    -p "The capital of France is" -n 24 --temp 0
+
 # HTTP API (OpenAI-style, non-streaming)
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 serve \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
@@ -110,7 +118,10 @@ Options:
 | `-n N` | tokens to generate (default 64) |
 | `--temp`, `--top-k`, `--top-p`, `--seed`, `--repeat-penalty` | sampling |
 | `--chat`, `--system TEXT` | apply the model chat template |
+| `-ngl, --n-gpu-layers N` | layer units on GPU: last N blocks plus the output head; `-1` = all, `0` = CPU (default `-1`) |
+| `--n-cpu-moe N`, `--cpu-moe` | keep routed experts of the first N layers (or all layers) on CPU; attention and shared experts stay on GPU |
 | `--flash-attn on\|off` | flash attention (`ggml_flash_attn_ext`) or manual softmax attention (default on) |
+| `--kv-type T`, `--kv-k T`, `--kv-v T` | KV cache type `f16` (default), `q8_0` or `q4_0`; `--kv-type` sets both sides |
 | `--logits-out FILE` | dump last-prompt-token logits (u32 count + f32[n]) |
 | `--bench-tokens N` | synthetic prompt length for `bench` when `-p` is omitted (default 256) |
 | `--json` | machine-readable stats |
@@ -133,11 +144,21 @@ Options:
 * **GGUF loading:** parses metadata for `qwen3` and `granitemoe`, discovers split
   shards, validates tensor shapes, maps shard files and copies weights into one
   backend buffer (or GPU buffer + CPU buffer).
-* **KV cache:** per layer, 2D `[kv_embd, n_ctx_pad]` in F16, where `n_ctx_pad` is
-  `n_ctx` rounded up to 256. The batch writes rows with `ggml_set_rows` using an
-  index input tensor; attention reads a view padded to 256-token buckets.
-* **Scheduling:** all compute runs through `ggml_backend_sched`. With one backend,
-  all nodes stay on that device (verified with `NYALA_DEBUG=1`).
+* **KV cache:** per layer, 2D `[kv_embd, n_ctx_pad]` in F16, Q8_0 or Q4_0
+  (`--kv-type`), where `n_ctx_pad` is `n_ctx` rounded up to 256. The batch
+  writes rows with `ggml_set_rows` using an index input tensor; attention reads
+  a view padded to 256-token buckets. q8_0 halves and q4_0 quarters KV memory;
+  quantized KV needs flash attention (q8_0 is the recommended type, q4_0 can
+  change outputs).
+* **Partial offload:** weights are placed per tensor. `-ngl` puts the last N
+  layer units on GPU (blocks plus the output head; token embeddings stay on
+  CPU), and `--n-cpu-moe` keeps routed expert tensors of the first N layers on
+  CPU so attention stays on GPU. Each layer's KV cache lives on the device of
+  its weights. The scheduler runs with `op_offload=false`, so host weights are
+  never copied to VRAM behind the memory budget.
+* **Scheduling:** compute runs through `ggml_backend_sched` over the chosen
+  device and (when split) the CPU backend; with one backend all nodes stay on
+  that device (verified with `NYALA_DEBUG=1`).
 * **Persistent graphs:** a single-token decode graph is built once per KV bucket
   and reused across steps, so the CUDA backend captures and replays it as a CUDA
   graph. A prefill graph is reused while `(n_tokens, bucket)` stays the same.
@@ -155,45 +176,60 @@ Options:
 Full tables and raw files: [docs/RESULTS.md](docs/RESULTS.md), `bench/results/`,
 `tests/results/`.
 
-Benchmark (`pp=256`, `tg=64`, threads 6, median of 3, flash attention on):
+Benchmark (`pp=256`, `tg=64`, threads 6, median of 3, flash attention on;
+llama-bench CPU runs with `-dev none`, a real pure-CPU reference):
 
 | model | device | nyala pp tok/s | llama.cpp pp | nyala tg tok/s | llama.cpp tg |
 |---|---|---:|---:|---:|---:|
-| qwen3-0.6b Q4_K_M | CUDA | 16094 | 16722 | 330 | 385 |
-| qwen3-0.6b Q8_0 | CUDA | 18614 | 20764 | 249 | 285 |
-| granite-3.1-3b-a800m Q4_K_M | CUDA | 6992 | 7622 | 243 | 262 |
-| qwen3-0.6b Q4_K_M | CPU | 650 | 3365 | 80 | 96 |
-| qwen3-0.6b Q8_0 | CPU | 267 | 2228 | 57 | 67 |
-| granite-3.1-3b-a800m Q4_K_M | CPU | 169 | 743 | 54 | 63 |
+| qwen3-0.6b Q4_K_M | CPU | 783 | 792 | 86 | 104 |
+| qwen3-0.6b Q8_0 | CPU | 324 | 320 | 65 | 73 |
+| granite-3.1-3b-a800m Q4_K_M | CPU | 199 | 193 | 58 | 70 |
+| qwen3-0.6b Q4_K_M | CUDA | 10568-16094 | 16104-16722 | 292-330 | 385 |
+| qwen3-0.6b Q8_0 | CUDA | 10798-18614 | 18970-20764 | 214-249 | 281-285 |
+| granite-3.1-3b-a800m Q4_K_M | CUDA | 5447-6992 | 7049-7622 | 218-243 | 260-262 |
 
-* CUDA: prefill 0.90-0.96x and decode 0.86-0.93x of llama.cpp.
-* CPU: decode 0.83-0.86x of llama-bench. Prefill is the weak point: 0.12-0.23x
-  of llama-bench, about 0.45x of real `llama-completion` prompt processing on the
-  same 182-token text prompt (624 vs 1402 tok/s).
+* CPU: prefill 0.99-1.03x and decode 0.82-0.89x of llama.cpp.
+* CUDA: prefill 0.66-0.96x and decode 0.76-0.86x of llama.cpp across the runs
+  kept. This laptop has large run-to-run noise (±10-20% or more, and worse when
+  other apps are busy), so treat small differences as noise.
+
+Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
+* Partial offload: `-ngl 14` moves Qwen3 to 117 MiB GPU + 256 MiB CPU weights
+  (1074 / 126 tok/s pp/tg vs 11175 / 211 all-GPU); `--cpu-moe` moves Granite
+  from 1863 MiB to 119 MiB GPU weights (270 / 72 tok/s, still faster than the
+  pure CPU run 199 / 58). VRAM is saved; speed drops as layers move to CPU.
+* KV quantization: q8_0 cuts Qwen3 KV at ctx 1024 from 112 to 60 MiB with the
+  same greedy text and KLD 0.012 vs llama.cpp (q8_0 also there); q4_0 cuts it to
+  32 MiB but changed the argmax in our test, so q8_0 is the safe choice.
 
 Correctness against llama.cpp (`tests/verify.py`, 24 greedy tokens and
-last-prompt-token logits):
+last-prompt-token logits; latest run `tests/results/20261226_210810`:
+5 PASS, 5 INFO, 0 FAIL):
 
-* CUDA logits match llama.cpp closely for Qwen3 Q4_K_M (`maxdiff 0.0011`,
-  `KLD ~ 0`) and Q8_0 (`KLD 0.000003`), with identical greedy text in every
-  Qwen3 case.
-* Granite MoE prompt 1 matches (`KLD 0.000001`, identical text). Granite MoE
-  prompt 2 has identical greedy text and argmax but `KLD 0.026` -> recorded as
-  a failed strict check (likely a near-tie expert routing flip; open item).
-* CPU logits differ more from llama.cpp CPU (`KLD 0.0001-0.10`) because
-  quantized CPU kernels amplify small numeric differences; CPU greedy text can
-  therefore differ from CUDA/llama.cpp after several tokens.
+* CPU logits are bit-identical to llama.cpp (`maxdiff 0.00000`, `KLD 0`) for
+  Qwen3 Q4/Q8 and Granite MoE on both prompts; greedy text is exact.
+* CUDA logits are close to llama.cpp: Qwen3 Q4 `KLD 0.0010/0.000013`, Qwen3 Q8
+  `KLD 0.000003`, Granite MoE `KLD 0.0022/0.0037`, all argmax same. 4 of 5 CUDA
+  greedy texts are exact; Qwen3 Q4 prompt 0 differs at a near tie after 64 chars
+  ("country of France" vs "country.").
+* Granite MoE prompt 1 earlier failed (KLD 0.026). Matching llama.cpp's graph
+  order (`up` before `gate`, routing weights expanded first, `swiglu_split`)
+  fixed it (KLD 0.0037).
 
 ## Known limits and next steps
 
-* CPU prefill throughput needs work (main gap; CUDA is close to llama.cpp).
-* Investigate the Granite MoE prompt-2 logit/KLD mismatch.
+* Measurements are noisy on this laptop; CUDA prefill gap vs llama.cpp is not
+  yet shown to be a stable trend. Remaining CUDA work is tracked in issue #5.
+* Dense partial offload saves VRAM but loses speed; an expert cache in VRAM
+  (issue #12) and an auto-fit planner (issue #11) are the next memory features.
+* Quantized KV needs flash attention, and CUDA needs matching K/V types; q4_0
+  KV can change outputs (use q8_0).
 * Tokenizer and chat template still come from `llama.dll` vocabulary code; the
-  goal is an own BPE/SPM tokenizer + template engine.
-* No partial GPU offload (`--n-gpu-layers`) yet: a model must fit fully on the
-  chosen device. This is the next memory feature, needed for larger models on 8 GB.
-* No multi-sequence batching, no KV quantization, no weight mmap zero-copy yet.
-* `serve`: sequential requests, no streaming, no auth; OpenAI-compatible subset.
+  goal is an own BPE/SPM tokenizer + template engine (issues #13, #16).
+* CPU weights are copied into a buffer; mmap zero-copy is not implemented yet
+  (issue #10).
+* No multi-sequence batching; `serve` handles one request at a time with no
+  streaming or auth.
 * Only tested on this laptop; other hardware, OSes and GPUs are unverified.
 * Only `qwen3` and `granitemoe` architectures are implemented (`qwen4exp`,
   Gemma 4, etc. are not).
