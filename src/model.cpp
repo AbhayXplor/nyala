@@ -243,9 +243,11 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         }
         if (free_weights) {
             if (m.wbuf) ggml_backend_buffer_free(m.wbuf);
+            if (m.wbuf_cpu) ggml_backend_buffer_free(m.wbuf_cpu);
             if (m.wbuf_repack) ggml_backend_buffer_free(m.wbuf_repack);
             if (m.wctx) ggml_free(m.wctx);
             m.wbuf = nullptr;
+            m.wbuf_cpu = nullptr;
             m.wbuf_repack = nullptr;
             m.wctx = nullptr;
         }
@@ -313,6 +315,23 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         return false;
     }
 
+    // ----- device placement (partial offload) -----
+    m.layer_dev.assign(hp.n_layer, 0);
+    m.head_dev = 0;
+    m.gpu_layers_eff = 0;
+    m.n_cpu_moe_eff = 0;
+    if (env.gpu) {
+        const int units = (int) hp.n_layer + 1;  // blocks + output head
+        const int ngl = m.n_gpu_layers < 0 ? units : std::min(m.n_gpu_layers, units);
+        m.gpu_layers_eff = ngl;
+        const int first_gpu = units - ngl;
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            m.layer_dev[il] = ((int) il >= first_gpu) ? 1 : 0;
+        }
+        m.head_dev = ((int) hp.n_layer >= first_gpu) ? 1 : 0;
+        m.n_cpu_moe_eff = std::min(m.n_cpu_moe < 0 ? (int) hp.n_layer : m.n_cpu_moe, (int) hp.n_layer);
+    }
+
     struct Spec {
         std::string name;
         ggml_type type;
@@ -322,6 +341,7 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         int shard;
         size_t buf_off;
         bool repack = false;  // stored in CPU_REPACK buffer (CPU runs only)
+        int dev = 0;          // 0 = CPU, 1 = GPU
     };
     std::vector<Spec> specs;
     for (int si = 0; si < (int) shards.size(); ++si) {
@@ -367,8 +387,29 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
             }
         }
     }
+    // Decide the device for every tensor:
+    //  * token embeddings stay on CPU (also matches llama.cpp);
+    //  * block tensors follow their layer device;
+    //  * routed expert tensors (*_exps.weight) of the first --n-cpu-moe layers
+    //    stay on CPU even when their layer's attention is on the GPU;
+    //  * output head and output_norm follow the head device.
+    auto tensor_dev = [&](const Spec& s) -> int {
+        if (!env.gpu) return 0;
+        if (s.name == "token_embd.weight") return 0;
+        if (s.name == "output.weight" || s.name == "output_norm.weight") return m.head_dev;
+        if (s.name.rfind("blk.", 0) == 0) {
+            const int il = atoi(s.name.c_str() + 4);
+            if (il >= 0 && il < (int) hp.n_layer) {
+                const bool is_exps = s.name.find("_exps.weight") != std::string::npos;
+                if (is_exps && il < m.n_cpu_moe_eff) return 0;
+                return m.layer_dev[(size_t) il];
+            }
+        }
+        return 0;
+    };
+
     auto can_repack = [&](const Spec& s) -> bool {
-        if (!repack_buft) return false;
+        if (!repack_buft || s.dev != 0) return false;
         const bool is_exps = s.name.find("_exps.weight") != std::string::npos;
         const bool is_weight = s.name.size() > 7 && s.name.compare(s.name.size() - 7, 7, ".weight") == 0;
         if (!is_weight || s.name == "token_embd.weight") return false;  // token_embd is also used via GET_ROWS
@@ -397,44 +438,69 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         return ok;
     };
 
-    // Allocate the weight buffers on the chosen backend device.
+    // Allocate the weight buffers on the chosen backend devices.
+    ggml_backend_buffer_type_t cpu_buft = env.gpu ? env.cpu_buft : env.buft;
     const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(env.buft), 64);
+    const size_t calign = cpu_buft ? std::max<size_t>(ggml_backend_buft_get_alignment(cpu_buft), 64) : 64;
     const size_t ralign = repack_buft ? std::max<size_t>(ggml_backend_buft_get_alignment(repack_buft), 64) : 64;
-    size_t cur = 0, rcur = 0, wbytes = 0;
+    size_t gcur = 0, ccur = 0, rcur = 0, wbytes = 0, gbytes = 0, cbytes = 0;
     for (auto& s : specs) {
+        s.dev = tensor_dev(s);
         s.repack = can_repack(s);
         wbytes += s.size;
-        if (s.repack) {
+        if (s.dev == 1) {
+            gcur = align_up(gcur, align);
+            s.buf_off = gcur;
+            gcur += s.size;
+            gbytes += s.size;
+        } else if (s.repack) {
             rcur = align_up(rcur, ralign);
             s.buf_off = rcur;
             rcur += s.size;
+            cbytes += s.size;
         } else {
-            cur = align_up(cur, align);
-            s.buf_off = cur;
-            cur += s.size;
+            ccur = align_up(ccur, calign);
+            s.buf_off = ccur;
+            ccur += s.size;
+            cbytes += s.size;
         }
     }
-    const size_t total = align_up(cur > 0 ? cur : align, align);
+    const size_t gtotal = gcur > 0 ? align_up(gcur, align) : 0;
+    const size_t ctotal = ccur > 0 ? align_up(ccur, calign) : 0;
     const size_t rtotal = rcur > 0 ? align_up(rcur, ralign) : 0;
     m.weight_bytes = wbytes;
-    m.buffer_bytes = total + rtotal;
+    m.gpu_bytes = gbytes;
+    m.cpu_bytes = cbytes;
+    m.buffer_bytes = gtotal + ctotal + rtotal;
     m.repack_bytes = rtotal;
 
     size_t dev_free = 0, dev_total = 0;
     ggml_backend_dev_memory(env.dev, &dev_free, &dev_total);
-    if (env.gpu && dev_free > 0 && total + (64ull << 20) > dev_free) {
+    if (env.gpu && dev_free > 0 && gtotal + (64ull << 20) > dev_free) {
         char buf[256];
-        snprintf(buf, sizeof(buf), "not enough device memory for weights: need %.0f MiB, free %.0f MiB", total / 1048576.0, dev_free / 1048576.0);
+        snprintf(buf, sizeof(buf), "not enough device memory for weights: need %.0f MiB, free %.0f MiB (lower --n-gpu-layers or use --device cpu)", gtotal / 1048576.0, dev_free / 1048576.0);
         err = buf;
         cleanup(false);
         return false;
     }
 
-    m.wbuf = ggml_backend_buft_alloc_buffer(env.buft, total);
-    if (!m.wbuf) {
-        err = "failed to allocate weight buffer (" + std::to_string(total >> 20) + " MiB) on " + ggml_backend_dev_name(env.dev);
-        cleanup(false);
-        return false;
+    ggml_backend_buffer_type_t main_buft = env.gpu ? env.buft : cpu_buft;
+    const size_t main_total = env.gpu ? gtotal : ctotal;
+    if (main_total > 0) {
+        m.wbuf = ggml_backend_buft_alloc_buffer(main_buft, main_total);
+        if (!m.wbuf) {
+            err = "failed to allocate weight buffer (" + std::to_string(main_total >> 20) + " MiB) on " + ggml_backend_dev_name(env.dev);
+            cleanup(false);
+            return false;
+        }
+    }
+    if (env.gpu && ctotal > 0) {
+        m.wbuf_cpu = ggml_backend_buft_alloc_buffer(cpu_buft, ctotal);
+        if (!m.wbuf_cpu) {
+            err = "failed to allocate CPU weight buffer (" + std::to_string(ctotal >> 20) + " MiB)";
+            cleanup(false);
+            return false;
+        }
     }
     if (rtotal > 0) {
         m.wbuf_repack = ggml_backend_buft_alloc_buffer(repack_buft, rtotal);
@@ -453,13 +519,23 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         return false;
     }
 
-    uint8_t* base = (uint8_t*) ggml_backend_buffer_get_base(m.wbuf);
+    uint8_t* base = m.wbuf ? (uint8_t*) ggml_backend_buffer_get_base(m.wbuf) : nullptr;
+    uint8_t* cbase = m.wbuf_cpu ? (uint8_t*) ggml_backend_buffer_get_base(m.wbuf_cpu) : nullptr;
     uint8_t* rbase = m.wbuf_repack ? (uint8_t*) ggml_backend_buffer_get_base(m.wbuf_repack) : nullptr;
     for (const auto& s : specs) {
         ggml_tensor* t = ggml_new_tensor(m.wctx, s.type, 4, s.ne);
         ggml_set_name(t, s.name.c_str());
-        ggml_backend_buffer_t b = s.repack ? m.wbuf_repack : m.wbuf;
-        uint8_t* bp = s.repack ? rbase : base;
+        ggml_backend_buffer_t b;
+        uint8_t* bp;
+        if (s.dev == 1) {
+            b = m.wbuf; bp = base;
+        } else if (s.repack) {
+            b = m.wbuf_repack; bp = rbase;
+        } else if (env.gpu) {
+            b = m.wbuf_cpu; bp = cbase;
+        } else {
+            b = m.wbuf; bp = base;
+        }
         if (ggml_backend_tensor_alloc(b, t, bp + s.buf_off) != GGML_STATUS_SUCCESS) {
             err = "backend tensor allocation failed: " + s.name;
             cleanup(true);
@@ -467,7 +543,8 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         }
         m.w[s.name] = t;
     }
-    ggml_backend_buffer_set_usage(m.wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (m.wbuf) ggml_backend_buffer_set_usage(m.wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (m.wbuf_cpu) ggml_backend_buffer_set_usage(m.wbuf_cpu, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     if (m.wbuf_repack) ggml_backend_buffer_set_usage(m.wbuf_repack, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     if (!model_validate(m, err)) {
@@ -559,6 +636,10 @@ void model_free(Model& m) {
     if (m.wbuf) {
         ggml_backend_buffer_free(m.wbuf);
         m.wbuf = nullptr;
+    }
+    if (m.wbuf_cpu) {
+        ggml_backend_buffer_free(m.wbuf_cpu);
+        m.wbuf_cpu = nullptr;
     }
     if (m.wbuf_repack) {
         ggml_backend_buffer_free(m.wbuf_repack);

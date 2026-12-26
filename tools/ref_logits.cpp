@@ -26,6 +26,21 @@ int main(int argc, char** argv) {
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
+    // For ngl == 0, restrict the model to the CPU device. With an empty device
+    // list llama.cpp would still load CUDA and use op-offload for host weights
+    // (op_offload in llama_context_params cannot be set from these headers:
+    // the prebuilt runtime has extra fields there, so writing it corrupts the struct).
+    static ggml_backend_dev_t cpu_only[2] = {nullptr, nullptr};
+    if (ngl == 0) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                cpu_only[0] = d;
+                mp.devices = cpu_only;
+                break;
+            }
+        }
+    }
     llama_model* model = llama_model_load_from_file(model_path, mp);
     if (!model) {
         fprintf(stderr, "failed to load model\n");
@@ -39,9 +54,6 @@ int main(int argc, char** argv) {
     cp.n_ubatch = 64;
     cp.n_threads = n_threads;
     cp.n_threads_batch = n_threads;
-    // With ngl == 0, make sure host-weight matmuls are not offloaded to the GPU
-    // (llama.cpp op-offload would otherwise use CUDA for "CPU" reference runs).
-    cp.op_offload = (ngl != 0);
     if (const char* fa = getenv("REF_FA")) {
         cp.flash_attn_type = atoi(fa) ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }

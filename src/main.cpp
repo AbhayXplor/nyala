@@ -33,6 +33,9 @@ static void print_usage() {
         "  -t, --threads N   CPU threads (default: 6)\n"
         "  -c, --ctx N       KV cache context size; 0 = auto-fit to free device memory (default: 4096)\n"
         "  -b, --batch N     prefill batch size (default: 128)\n"
+        "  -ngl, --n-gpu-layers N  layer units on GPU: last N blocks plus the output head; -1 = all (default)\n"
+        "  --n-cpu-moe N     keep routed expert tensors of the first N layers on CPU (partial offload)\n"
+        "  --cpu-moe         keep all routed expert tensors on CPU (same as --n-cpu-moe 999)\n"
         "  -m, --model PATH  GGUF model file (first shard for split models)\n"
         "  -p, --prompt TEXT prompt text\n"
         "  -n, --n-predict N number of tokens to generate (default: 64)\n"
@@ -61,6 +64,8 @@ struct Options {
     int threads = 6;
     int ctx = 4096;
     int batch = 128;
+    int n_gpu_layers = -1;   // -1 = all layer units (blocks + head) on GPU when a GPU is used
+    int n_cpu_moe = 0;       // first N layers: routed expert weights stay on CPU
     int n_predict = 64;
     int bench_tokens = 256;  // synthetic prompt length for `bench` when no -p is given
     bool chat = false;
@@ -102,6 +107,16 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--batch");
             if (!v) return false;
             o.batch = atoi(v);
+        } else if (a == "-ngl" || a == "--n-gpu-layers" || a == "--gpu-layers") {
+            const char* v = need("--n-gpu-layers");
+            if (!v) return false;
+            o.n_gpu_layers = atoi(v);
+        } else if (a == "--n-cpu-moe" || a == "-ncmoe") {
+            const char* v = need("--n-cpu-moe");
+            if (!v) return false;
+            o.n_cpu_moe = atoi(v);
+        } else if (a == "--cpu-moe" || a == "-cmoe") {
+            o.n_cpu_moe = 9999;
         } else if (a == "-m" || a == "--model") {
             const char* v = need("--model");
             if (!v) return false;
@@ -277,6 +292,8 @@ struct Loaded {
 static bool load_everything(Loaded& L, const Options& o, const std::string& device) {
     const double t0 = now_ms();
     if (!env_init(L.env, o.ggml_dir, device, o.threads, L.err)) return false;
+    L.model.n_gpu_layers = o.n_gpu_layers;
+    L.model.n_cpu_moe = o.n_cpu_moe;
     if (!model_load(L.model, L.env, o.model, L.err)) {
         env_free(L.env);
         return false;
@@ -295,9 +312,15 @@ static bool load_everything(Loaded& L, const Options& o, const std::string& devi
         const HParams& hp = L.model.hp;
         size_t free_mem = 0, total_mem = 0;
         ggml_backend_dev_memory(L.env.dev, &free_mem, &total_mem);
-        const size_t kv_per_tok = 2ull * ((size_t) hp.kv_embd() + (size_t) hp.head_dim_v * hp.kv_heads()) * 2ull * hp.n_layer;
+        size_t kv_per_tok = 2ull * ((size_t) hp.kv_embd() + (size_t) hp.head_dim_v * hp.kv_heads()) * 2ull * hp.n_layer;
+        size_t used_gpu = L.model.gpu_bytes;
+        if (L.env.gpu) {
+            size_t gpu_layers = 0;
+            for (int d : L.model.layer_dev) if (d == 1) gpu_layers++;
+            kv_per_tok = kv_per_tok / hp.n_layer * gpu_layers;
+        }
         const size_t headroom = 256ull << 20;
-        const size_t used = L.model.buffer_bytes + headroom;
+        const size_t used = used_gpu + headroom;
         const size_t avail = free_mem > used ? free_mem - used : 0;
         int auto_ctx = kv_per_tok ? (int) (avail / kv_per_tok) : 4096;
         auto_ctx = (auto_ctx / 256) * 256;
@@ -305,7 +328,7 @@ static bool load_everything(Loaded& L, const Options& o, const std::string& devi
         if (hp.n_ctx_train > 0 && (uint32_t) auto_ctx > hp.n_ctx_train) auto_ctx = (int) (hp.n_ctx_train / 256 * 256);
         if (auto_ctx > 32768) auto_ctx = 32768;
         ctx = auto_ctx;
-        NYALA_LOG("[mem] -c auto: context=%d (free=%.0f MiB, weights=%.0f MiB, kv/token=%.0f KiB)", ctx, free_mem / 1048576.0, L.model.buffer_bytes / 1048576.0, kv_per_tok / 1024.0);
+        NYALA_LOG("[mem] -c auto: context=%d (free=%.0f MiB, gpu weights=%.0f MiB, gpu kv/token=%.0f KiB)", ctx, free_mem / 1048576.0, used_gpu / 1048576.0, kv_per_tok / 1024.0);
     }
     if (!L.eng.init(L.model, L.env, ctx, L.err)) {
         L.tok.free();
@@ -340,8 +363,9 @@ static bool build_prompt(const Options& o, const Tokenizer& tok, std::string& ou
 static void print_mem_line(const Loaded& L) {
     size_t free_mem = 0, total_mem = 0;
     ggml_backend_dev_memory(L.env.dev, &free_mem, &total_mem);
-    NYALA_LOG("[mem] device=%s free=%.0f MiB total=%.0f MiB weights=%.0f MiB kv=%.0f MiB", ggml_backend_dev_name(L.env.dev),
-               free_mem / 1048576.0, total_mem / 1048576.0, L.model.weight_bytes / 1048576.0, L.eng.kv_bytes / 1048576.0);
+    NYALA_LOG("[mem] device=%s free=%.0f MiB total=%.0f MiB gpu_weights=%.0f MiB cpu_weights=%.0f MiB kv_gpu=%.0f MiB kv_cpu=%.0f MiB", ggml_backend_dev_name(L.env.dev),
+               free_mem / 1048576.0, total_mem / 1048576.0, L.model.gpu_bytes / 1048576.0, L.model.cpu_bytes / 1048576.0,
+               L.eng.kv_gpu_bytes / 1048576.0, L.eng.kv_cpu_bytes / 1048576.0);
 }
 
 static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
@@ -458,9 +482,10 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
     ggml_backend_dev_memory(L.env.dev, &free_mem, &total_mem);
     if (o.json) {
         printf("{\"arch\":\"%s\",\"device\":\"%s\",\"prompt_tokens\":%d,\"gen_tokens\":%d,\"decode_steps\":%d,\"flash_attn\":%d,\"load_ms\":%.1f,\"kv_alloc_ms\":%.1f,\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,"
-               "\"decode_ms\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"weights_mib\":%.1f,\"kv_mib\":%.1f,\"device_free_mib\":%.1f,\"device_total_mib\":%.1f,\"context\":%d}\n",
+               "\"decode_ms\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"weights_mib\":%.1f,\"kv_mib\":%.1f,\"gpu_layers\":%d,\"n_cpu_moe\":%d,\"gpu_weights_mib\":%.1f,\"cpu_weights_mib\":%.1f,\"kv_gpu_mib\":%.1f,\"kv_cpu_mib\":%.1f,\"device_free_mib\":%.1f,\"device_total_mib\":%.1f,\"context\":%d}\n",
                m.hp.arch_str.c_str(), ggml_backend_dev_name(L.env.dev), st.n_prompt, st.n_gen, st.decode_steps, (int) L.eng.flash_attn, st.load_ms, st.kv_alloc_ms, st.prefill_ms, st.prefill_tps(), st.decode_ms,
-               st.decode_tps(), st.ttft_ms, m.weight_bytes / 1048576.0, L.eng.kv_bytes / 1048576.0, free_mem / 1048576.0, total_mem / 1048576.0, L.eng.n_ctx);
+               st.decode_tps(), st.ttft_ms, m.weight_bytes / 1048576.0, L.eng.kv_bytes / 1048576.0, m.gpu_layers_eff, m.n_cpu_moe_eff, m.gpu_bytes / 1048576.0, m.cpu_bytes / 1048576.0,
+               L.eng.kv_gpu_bytes / 1048576.0, L.eng.kv_cpu_bytes / 1048576.0, free_mem / 1048576.0, total_mem / 1048576.0, L.eng.n_ctx);
     } else {
         NYALA_LOG("[stats] arch=%s device=%s fa=%d prompt=%d gen=%d | load=%.0f ms kv_alloc=%.0f ms | prefill=%.1f tok/s (%.0f ms) | decode=%.1f tok/s (%.1f ms) | ttft=%.0f ms",
                    m.hp.arch_str.c_str(), ggml_backend_dev_name(L.env.dev), (int) L.eng.flash_attn, st.n_prompt, st.n_gen, st.load_ms, st.kv_alloc_ms, st.prefill_tps(), st.prefill_ms,
@@ -507,6 +532,8 @@ int main(int argc, char** argv) {
         so.ctx = o.ctx > 0 ? o.ctx : 4096;
         so.batch = o.batch;
         so.flash_attn = (o.flash_attn != 0);
+        so.n_gpu_layers = o.n_gpu_layers;
+        so.n_cpu_moe = o.n_cpu_moe;
         return serve_run(so);
     }
     if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {

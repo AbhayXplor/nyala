@@ -352,14 +352,30 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
     const double t0 = now_ms();
     const int64_t n_embd_k = (int64_t) hp.kv_embd();
     const int64_t n_embd_v = (int64_t) hp.head_dim_v * hp.kv_heads();
-    kv_bytes = (size_t) (n_embd_k + n_embd_v) * (size_t) n_ctx_pad * 2ull * hp.n_layer;
+    const size_t per_layer = (size_t) (n_embd_k + n_embd_v) * (size_t) n_ctx_pad * 2ull;
+    kv_bytes = per_layer * hp.n_layer;
+
+    // KV cache placement follows the layer's weights: GPU-resident layers keep
+    // their KV on the GPU, CPU-resident layers keep their KV in host memory
+    // (needed for partial offload; llama.cpp does the same).
+    const bool gpu_layer = env.gpu && model && !model->layer_dev.empty();
+    size_t gpu_kv_raw = 0, cpu_kv_raw = 0;
+    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        const bool on_gpu = gpu_layer && il < model->layer_dev.size() && model->layer_dev[(size_t) il] == 1;
+        if (on_gpu) gpu_kv_raw += per_layer;
+        else cpu_kv_raw += per_layer;
+    }
+    const size_t gpu_align = env.gpu ? std::max<size_t>(ggml_backend_buft_get_alignment(env.buft), 64) : 64;
+    const size_t cpu_align = (env.gpu && env.cpu_buft) ? std::max<size_t>(ggml_backend_buft_get_alignment(env.cpu_buft), 64) : 64;
+    kv_gpu_bytes = gpu_kv_raw ? (gpu_kv_raw + gpu_align - 1) / gpu_align * gpu_align : 0;
+    kv_cpu_bytes = cpu_kv_raw ? (cpu_kv_raw + cpu_align - 1) / cpu_align * cpu_align : 0;
 
     size_t free_mem = 0, total_mem = 0;
     ggml_backend_dev_memory(env.dev, &free_mem, &total_mem);
-    if (free_mem > 0 && kv_bytes + (64ull << 20) > free_mem) {
+    if (env.gpu && free_mem > 0 && kv_gpu_bytes + (64ull << 20) > free_mem) {
         char buf[256];
-        snprintf(buf, sizeof(buf), "not enough device memory for KV cache: need %.0f MiB, free %.0f MiB (reduce --ctx or use --device cpu)",
-                 kv_bytes / 1048576.0, free_mem / 1048576.0);
+        snprintf(buf, sizeof(buf), "not enough device memory for KV cache: need %.0f MiB, free %.0f MiB (reduce --ctx, lower --n-gpu-layers or use --device cpu)",
+                 kv_gpu_bytes / 1048576.0, free_mem / 1048576.0);
         err = buf;
         return false;
     }
@@ -379,17 +395,57 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
         kv_k.push_back(k);
         kv_v.push_back(v);
     }
-    kv_buf = ggml_backend_alloc_ctx_tensors(kv_ctx, env.backend);
-    if (!kv_buf) {
-        err = "failed to allocate KV cache buffer";
-        return false;
+
+    // Allocate KV in the buffer of the device that owns each layer.
+    ggml_backend_buffer_type_t gpu_kv_buft = env.gpu ? env.buft : nullptr;
+    ggml_backend_buffer_type_t cpu_kv_buft = env.gpu ? env.cpu_buft : env.buft;
+    if (kv_gpu_bytes > 0) {
+        kv_buf = ggml_backend_buft_alloc_buffer(gpu_kv_buft, kv_gpu_bytes);
+        if (!kv_buf) {
+            err = "failed to allocate GPU KV cache buffer";
+            return false;
+        }
+    }
+    if (kv_cpu_bytes > 0) {
+        kv_buf_cpu = ggml_backend_buft_alloc_buffer(cpu_kv_buft, kv_cpu_bytes);
+        if (!kv_buf_cpu) {
+            err = "failed to allocate CPU KV cache buffer";
+            return false;
+        }
+    }
+    uint8_t* gbase = kv_buf ? (uint8_t*) ggml_backend_buffer_get_base(kv_buf) : nullptr;
+    uint8_t* cbase = kv_buf_cpu ? (uint8_t*) ggml_backend_buffer_get_base(kv_buf_cpu) : nullptr;
+    size_t goff = 0, coff = 0;
+    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        const bool on_gpu = gpu_layer && il < model->layer_dev.size() && model->layer_dev[(size_t) il] == 1;
+        if (on_gpu) {
+            for (ggml_tensor* t : {kv_k[(size_t) il], kv_v[(size_t) il]}) {
+                goff = (goff + gpu_align - 1) / gpu_align * gpu_align;
+                if (ggml_backend_tensor_alloc(kv_buf, t, gbase + goff) != GGML_STATUS_SUCCESS) {
+                    err = "KV cache tensor allocation failed (GPU)";
+                    return false;
+                }
+                goff += per_layer / 2;
+            }
+        } else {
+            for (ggml_tensor* t : {kv_k[(size_t) il], kv_v[(size_t) il]}) {
+                coff = (coff + cpu_align - 1) / cpu_align * cpu_align;
+                if (ggml_backend_tensor_alloc(kv_buf_cpu, t, cbase + coff) != GGML_STATUS_SUCCESS) {
+                    err = "KV cache tensor allocation failed (CPU)";
+                    return false;
+                }
+                coff += per_layer / 2;
+            }
+        }
     }
 
     ggml_backend_t bes[2];
     int nb = 0;
     bes[nb++] = env.backend;
     if (env.cpu_backend && env.cpu_backend != env.backend) bes[nb++] = env.cpu_backend;
-    sched = ggml_backend_sched_new(bes, nullptr, nb, (size_t) graph_max_nodes, false, true);
+    // op_offload=false: we place weights ourselves; do not let the scheduler copy
+    // host weights to the GPU behind our back (would break the memory budget).
+    sched = ggml_backend_sched_new(bes, nullptr, nb, (size_t) graph_max_nodes, false, false);
     if (!sched) {
         err = "failed to create ggml backend scheduler";
         return false;
@@ -423,6 +479,10 @@ void Engine::free() {
     if (kv_buf) {
         ggml_backend_buffer_free(kv_buf);
         kv_buf = nullptr;
+    }
+    if (kv_buf_cpu) {
+        ggml_backend_buffer_free(kv_buf_cpu);
+        kv_buf_cpu = nullptr;
     }
     if (kv_ctx) {
         ggml_free(kv_ctx);
