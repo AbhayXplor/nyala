@@ -102,6 +102,14 @@ bash scripts/nyala.sh --device cuda --cpu-moe --kv-type q8_0 -c 4096 generate \
     -m models/granite-3.1-3b-a800m/granite-3.1-3b-a800m-instruct-Q4_K_M.gguf \
     -p "The capital of France is" -n 24 --temp 0
 
+# let the planner choose GPU layers, experts, KV type and context
+bash scripts/nyala.sh --device cuda --fit generate \
+    -m models/granite-3.1-3b-a800m/granite-3.1-3b-a800m-instruct-Q4_K_M.gguf \
+    -p "The capital of France is" -n 24 --temp 0
+# or cap the budget (testing, small GPUs): plan for a 1200 MiB card
+bash scripts/nyala.sh --device cuda --fit --max-vram-mib 1200 bench \
+    -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --json
+
 # HTTP API (OpenAI-style, SSE streaming with "stream": true)
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 serve \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
@@ -124,6 +132,7 @@ Options:
 | `--kv-type T`, `--kv-k T`, `--kv-v T` | KV cache type `f16` (default), `q8_0` or `q4_0`; `--kv-type` sets both sides |
 | `--kv-rot on\|off` | orthogonal Hadamard rotation for quantized KV caches (default `on`; applies only when KV is quantized) |
 | `--prefix-cache on\|off` | `serve`: reuse KV rows for the common prefix of consecutive requests (default `on`) |
+| `--fit`, `--max-vram-mib N` | auto-fit GPU layers, routed experts, KV type and context to device memory; `--max-vram-mib` caps the budget for testing |
 | `--logits-out FILE` | dump last-prompt-token logits (u32 count + f32[n]) |
 | `--bench-tokens N` | synthetic prompt length for `bench` when `-p` is omitted (default 256) |
 | `--json` | machine-readable stats |
@@ -190,6 +199,15 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
 * **CPU weight repacking:** on CPU, quantized matmul weights are allocated in the
   backend's `CPU_REPACK` extra buffer type (`q4_K_8x8` etc.), which the CPU backend
   uses for faster matmuls.
+* **Auto-fit planner (`--fit`):** reads the GGUF metadata and tensor directory
+  without loading weights, sums per-layer dense and routed-expert bytes, and
+  picks GPU layer units, `--n-cpu-moe`, KV type and context to fit
+  `min(free device memory, --max-vram-mib)` minus a 512 MiB margin. It keeps
+  more GPU layers first, prefers the requested KV type (q8_0 only if needed,
+  q4_0 as a last resort), then fewer experts on CPU; `-c 0` grows the context
+  into spare memory. The chosen plan is logged as `[fit] ...` and used by
+  `generate`, `bench` and `serve`. With `--device auto`, a model that does not
+  fit falls back to CPU.
 * **Memory guard:** load fails with a clear message if weights or KV cache do not
   fit in free device memory; `-c 0` auto-fits the KV size to free memory.
 * **Sampling:** greedy or temperature / top-k / top-p / repeat penalty.
@@ -230,6 +248,15 @@ Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
   CPU, 201.7 vs 201.8 CUDA). q4_0 KV stays lossy for both nyala and llama.cpp
   (llama q4_0 itself: KLD 3.9 CPU / 5.9 CUDA vs f16); rotation moved nyala
   closer to llama q4_0 on CUDA (KLD 0.82 -> 0.25).
+* Auto-fit planner (`tests/auto_fit.py`, 512 MiB margin, ctx 4096): on the
+  8 GB laptop GPU, Qwen3-0.6B plans full GPU f16 (estimated 251 + 448 MiB, used
+  250.9 + 448 MiB); a `--max-vram-mib 800` cap (288 MiB allowed) gives 17/29
+  layer units with q8_0 KV (estimated 143 + 136, used 143.4 + 136 MiB);
+  Granite plans full GPU f16 (1863 + 256); a 1200 MiB cap gives 33/33 units
+  with 27/32 expert layers on CPU (411 + 256); a 900 MiB cap gives all experts
+  on CPU (119 + 256). Estimates track actual allocation within ~1 MiB. A
+  100 MiB cap fails cleanly on `--device cuda` and falls back to CPU on
+  `--device auto`; `serve --fit` starts with the planned placement.
 * Server prefix cache (`tests/serve_prefix.py`): on CPU, a 542-token prompt
   drops from 807 ms cold to 27 ms cached (about 30x faster to first token, 540
   cached tokens); a 401-token prompt with 8 generated tokens drops from 663 to
@@ -258,7 +285,10 @@ last-prompt-token logits; latest run `tests/results/20261226_210810`:
 * Measurements are noisy on this laptop; CUDA prefill gap vs llama.cpp is not
   yet shown to be a stable trend. Remaining CUDA work is tracked in issue #5.
 * Dense partial offload saves VRAM but loses speed; an expert cache in VRAM
-  (issue #12) and an auto-fit planner (issue #11) are the next memory features.
+  (issue #12) is the next memory feature. The auto-fit planner reserves a fixed
+  512 MiB margin instead of modeling compute buffers exactly, and trusts the
+  device's reported free memory (WDDM can report stale numbers while other apps
+  hold VRAM).
 * Quantized KV needs flash attention, and CUDA needs matching K/V types; q4_0
   KV remains lossy even with rotation and can change outputs (use q8_0).
 * Tokenizer and chat template still come from `llama.dll` vocabulary code; the
@@ -280,6 +310,7 @@ last-prompt-token logits; latest run `tests/results/20261226_210810`:
 cd inference-engine
 python tests/verify.py              # correctness vs llama.cpp, writes tests/results/<stamp>/
 python tests/serve_prefix.py cuda   # server prefix cache check (cuda or cpu)
+python tests/auto_fit.py            # auto-fit planner checks against real plans
 python bench/run_bench.py           # nyala vs llama-bench, writes bench/results/<stamp>/
 ```
 

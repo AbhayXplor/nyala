@@ -3,6 +3,12 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Auto-fit planner `--fit` (and `--max-vram-mib` budget cap): scans the GGUF
+  tensor directory without loading weights, estimates dense and expert bytes
+  plus KV bytes per token, and chooses GPU layer units, `--n-cpu-moe`, KV type
+  and context (grows ctx when `-c 0`). Logs `[fit] ...`, applies to generate,
+  bench and serve, falls back to CPU under `--device auto`, and adds
+  `tests/auto_fit.py` (#11).
 - Server KV prefix cache: `serve` keeps the live token sequence of the last
   request, reuses the longest common prefix with the next prompt, prefills only
   the suffix, reports `usage.prompt_tokens_details.cached_tokens` and logs
