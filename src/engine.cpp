@@ -202,7 +202,9 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     return out;
 }
 
-static ggml_tensor* build_moe(ggml_context* ctx, const Model& m, int il, ggml_tensor* x, uint32_t n_expert, uint32_t n_expert_used) {
+static ggml_tensor* build_moe(BuildCtx& b, int il, ggml_tensor* x, uint32_t n_expert, uint32_t n_expert_used) {
+    ggml_context* ctx = b.ctx;
+    const Model& m = *b.m;
     const int64_t n_embd = x->ne[0];
     const int64_t n_tokens = x->ne[1];
 
@@ -217,11 +219,14 @@ static ggml_tensor* build_moe(ggml_context* ctx, const Model& m, int il, ggml_te
     wsum = ggml_clamp(ctx, wsum, 6.103515625e-5f, INFINITY);
     weights = ggml_div(ctx, weights, wsum);
     weights = ggml_reshape_3d(ctx, weights, 1, n_expert_used, n_tokens);
+    // Compute the routing weights before the expert matmuls (same order as
+    // llama.cpp so the CUDA top-k-MoE fusion sees the same graph shape).
+    ggml_build_forward_expand(b.gf, weights);
 
     ggml_tensor* cur3 = ggml_reshape_3d(ctx, x, n_embd, 1, n_tokens);
-    ggml_tensor* gate = ggml_mul_mat_id(ctx, m.blk(il, "ffn_gate_exps.weight"), cur3, sel);  // [n_ff, k, n_tokens]
     ggml_tensor* up = ggml_mul_mat_id(ctx, m.blk(il, "ffn_up_exps.weight"), cur3, sel);      // [n_ff, k, n_tokens]
-    ggml_tensor* h = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+    ggml_tensor* gate = ggml_mul_mat_id(ctx, m.blk(il, "ffn_gate_exps.weight"), cur3, sel);  // [n_ff, k, n_tokens]
+    ggml_tensor* h = ggml_swiglu_split(ctx, gate, up);
     ggml_tensor* experts = ggml_mul_mat_id(ctx, m.blk(il, "ffn_down_exps.weight"), h, sel);  // [n_embd, k, n_tokens]
     experts = ggml_mul(ctx, experts, weights);
 
@@ -246,7 +251,7 @@ static ggml_tensor* build_layer_qwen3(BuildCtx& b, int il, ggml_tensor* cur) {
     x = rms_w(ctx, ffn_inp, m.blk(il, "ffn_norm.weight"), hp.rms_eps);
     ggml_tensor* gate = ggml_mul_mat(ctx, m.blk(il, "ffn_gate.weight"), x);
     ggml_tensor* up = ggml_mul_mat(ctx, m.blk(il, "ffn_up.weight"), x);
-    ggml_tensor* h = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+    ggml_tensor* h = ggml_swiglu_split(ctx, gate, up);
     ggml_tensor* down = ggml_mul_mat(ctx, m.blk(il, "ffn_down.weight"), h);
     return ggml_add(ctx, down, ffn_inp);
 }
@@ -263,12 +268,12 @@ static ggml_tensor* build_layer_granite_moe(BuildCtx& b, int il, ggml_tensor* cu
     ggml_tensor* ffn_inp = ggml_add(ctx, attn, inpSA);
 
     x = rms_w(ctx, ffn_inp, m.blk(il, "ffn_norm.weight"), hp.rms_eps);
-    ggml_tensor* moe = build_moe(ctx, m, il, x, hp.n_expert, hp.n_expert_used);
+    ggml_tensor* moe = build_moe(b, il, x, hp.n_expert, hp.n_expert_used);
     if (hp.n_ff_shexp > 0) {
         // Granite MoE shared expert (dense SwiGLU) - optional, used by larger Granite MoE variants.
         ggml_tensor* sg = ggml_mul_mat(ctx, m.blk(il, "ffn_gate_shexp.weight"), x);
         ggml_tensor* su = ggml_mul_mat(ctx, m.blk(il, "ffn_up_shexp.weight"), x);
-        ggml_tensor* sh = ggml_mul(ctx, ggml_silu(ctx, sg), su);
+        ggml_tensor* sh = ggml_swiglu_split(ctx, sg, su);
         ggml_tensor* sd = ggml_mul_mat(ctx, m.blk(il, "ffn_down_shexp.weight"), sh);
         moe = ggml_add(ctx, moe, sd);
     }
