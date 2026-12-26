@@ -144,7 +144,9 @@ bool gguf_total_tensor_bytes(const std::vector<std::string>& shards, size_t& tot
 bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& err);
 void model_free(Model& m);
 // Largest KV context (multiple of 256, max 32768) that fits in free device memory.
-int model_auto_ctx(const Model& m, const GgmlEnv& env);
+int model_auto_ctx(const Model& m, const GgmlEnv& env, ggml_type kv_type_k = GGML_TYPE_F16, ggml_type kv_type_v = GGML_TYPE_F16);
+// Parse a KV cache type name (f16, q8_0, q4_0). Returns false for unsupported names.
+bool kv_type_from_name(const std::string& s, ggml_type& out);
 bool model_validate(const Model& m, std::string& err);
 std::string model_summary(const Model& m);
 
@@ -210,7 +212,10 @@ struct Engine {
     int n_past = 0;
     bool flash_attn = true;  // ggml_flash_attn_ext path (auto-enabled by default); false = manual softmax attention
 
-    // KV cache: per layer, 2D [kv_embd, n_ctx_pad] in F16 (K and V).
+    // KV cache: per layer, 2D [kv_embd, n_ctx_pad] in kv_type_k / kv_type_v (F16, Q8_0 or Q4_0).
+    // Set before init(); defaults are F16.
+    ggml_type kv_type_k = GGML_TYPE_F16;
+    ggml_type kv_type_v = GGML_TYPE_F16;
     // Row j of a cache holds the concatenated heads for token position j.
     int n_ctx_pad = 0;  // n_ctx rounded up to kv_pad (graph bucket size)
     ggml_context* kv_ctx = nullptr;
@@ -271,6 +276,8 @@ struct ServeOptions {
     bool flash_attn = true;
     int n_gpu_layers = -1;
     int n_cpu_moe = 0;
+    ggml_type kv_type_k = GGML_TYPE_F16;
+    ggml_type kv_type_v = GGML_TYPE_F16;
 };
 int serve_run(const ServeOptions& o);
 

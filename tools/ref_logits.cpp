@@ -54,6 +54,18 @@ int main(int argc, char** argv) {
     cp.n_ubatch = 64;
     cp.n_threads = n_threads;
     cp.n_threads_batch = n_threads;
+    // Optional KV cache types (fields before moe_cache_size match the runtime ABI).
+    auto kv_type = [](const char* name, ggml_type def) {
+        if (!name) return def;
+        if (!strcmp(name, "q8_0")) return GGML_TYPE_Q8_0;
+        if (!strcmp(name, "q4_0")) return GGML_TYPE_Q4_0;
+        if (!strcmp(name, "f16")) return GGML_TYPE_F16;
+        return def;
+    };
+    cp.type_k = kv_type(getenv("REF_KV_T"), cp.type_k);
+    cp.type_v = kv_type(getenv("REF_KV_T"), cp.type_v);
+    cp.type_k = kv_type(getenv("REF_KV_K"), cp.type_k);
+    cp.type_v = kv_type(getenv("REF_KV_V"), cp.type_v);
     if (const char* fa = getenv("REF_FA")) {
         cp.flash_attn_type = atoi(fa) ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }

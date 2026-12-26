@@ -632,20 +632,32 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
     return true;
 }
 
-int model_auto_ctx(const Model& m, const GgmlEnv& env) {
+bool kv_type_from_name(const std::string& s, ggml_type& out) {
+    std::string l;
+    for (char c : s) l += (char) std::tolower((unsigned char) c);
+    if (l == "f16" || l == "fp16" || l == "half") { out = GGML_TYPE_F16; return true; }
+    if (l == "f32" || l == "fp32") { out = GGML_TYPE_F32; return true; }
+    if (l == "q8_0" || l == "q8") { out = GGML_TYPE_Q8_0; return true; }
+    if (l == "q4_0" || l == "q4") { out = GGML_TYPE_Q4_0; return true; }
+    return false;
+}
+
+int model_auto_ctx(const Model& m, const GgmlEnv& env, ggml_type kv_type_k, ggml_type kv_type_v) {
     // Auto-fit: use the largest KV cache (multiple of 256 tokens) that fits in
     // the free device memory, keeping 256 MiB of headroom for compute buffers.
     // With partial offload only GPU weights and GPU-resident layers' KV count.
     const HParams& hp = m.hp;
     size_t free_mem = 0, total_mem = 0;
     ggml_backend_dev_memory(env.dev, &free_mem, &total_mem);
-    size_t kv_per_tok = 2ull * ((size_t) hp.kv_embd() + (size_t) hp.head_dim_v * hp.kv_heads()) * 2ull * hp.n_layer;
-    const size_t used_gpu = m.gpu_bytes;
+    const size_t n_embd_k = (size_t) hp.kv_embd();
+    const size_t n_embd_v = (size_t) hp.head_dim_v * hp.kv_heads();
+    size_t kv_per_tok = ggml_row_size(kv_type_k, (int64_t) n_embd_k) + ggml_row_size(kv_type_v, (int64_t) n_embd_v);
     if (env.gpu && hp.n_layer > 0) {
         size_t gpu_layers = 0;
         for (int d : m.layer_dev) if (d == 1) gpu_layers++;
         kv_per_tok = kv_per_tok / hp.n_layer * gpu_layers;
     }
+    const size_t used_gpu = m.gpu_bytes;
     const size_t headroom = 256ull << 20;
     const size_t used = used_gpu + headroom;
     const size_t avail = free_mem > used ? free_mem - used : 0;

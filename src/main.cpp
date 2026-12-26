@@ -47,6 +47,9 @@ static void print_usage() {
         "  --seed N          sampling seed\n"
         "  --repeat-penalty F  repeat penalty (default: 1.0)\n"
         "  --flash-attn on|off  flash attention (default: on)\n"
+        "  --kv-type T       KV cache type: f16 | q8_0 | q4_0 (default: f16); sets K and V\n"
+        "  --kv-k T          K cache type (overrides --kv-type for K)\n"
+        "  --kv-v T          V cache type (overrides --kv-type for V)\n"
         "  --logits-out FILE   dump last prompt logits (binary: u32 count + f32[n])\n"
         "  --bench-tokens N    synthetic prompt length for bench when -p is omitted (default: 256)\n"
         "  --port N          port for serve (default: 8080)\n"
@@ -71,6 +74,8 @@ struct Options {
     bool chat = false;
     bool json = false;
     int flash_attn = 1;      // 1 = flash attention, 0 = manual softmax attention
+    ggml_type kv_type_k = GGML_TYPE_F16;  // KV cache type (--kv-type / --kv-k / --kv-v)
+    ggml_type kv_type_v = GGML_TYPE_F16;
     int port = 8080;
     std::string host = "127.0.0.1";
     std::string logits_out;
@@ -159,6 +164,18 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--flash-attn");
             if (!v) return false;
             o.flash_attn = (strcmp(v, "0") == 0 || strcmp(v, "off") == 0) ? 0 : 1;
+        } else if (a == "--kv-type" || a == "--kv-k" || a == "--kv-v" || a == "--cache-type-k" || a == "--cache-type-v") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            ggml_type t;
+            if (!kv_type_from_name(v, t)) {
+                NYALA_LOG("error: unsupported KV cache type '%s' (use f16, q8_0 or q4_0)", v);
+                return false;
+            }
+            const bool is_v = a == "--kv-v" || a == "--cache-type-v";
+            const bool is_k = a == "--kv-k" || a == "--cache-type-k";
+            if (!is_v) o.kv_type_k = t;
+            if (!is_k) o.kv_type_v = t;
         } else if (a == "--port") {
             const char* v = need("--port");
             if (!v) return false;
@@ -305,7 +322,9 @@ static bool load_everything(Loaded& L, const Options& o, const std::string& devi
     }
     L.eng.n_batch = o.batch;
     L.eng.flash_attn = (o.flash_attn != 0);
-    const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(L.model, L.env);
+    L.eng.kv_type_k = o.kv_type_k;
+    L.eng.kv_type_v = o.kv_type_v;
+    const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(L.model, L.env, o.kv_type_k, o.kv_type_v);
     if (!L.eng.init(L.model, L.env, ctx, L.err)) {
         L.tok.free();
         model_free(L.model);
@@ -458,8 +477,9 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
     ggml_backend_dev_memory(L.env.dev, &free_mem, &total_mem);
     if (o.json) {
         printf("{\"arch\":\"%s\",\"device\":\"%s\",\"prompt_tokens\":%d,\"gen_tokens\":%d,\"decode_steps\":%d,\"flash_attn\":%d,\"load_ms\":%.1f,\"kv_alloc_ms\":%.1f,\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,"
-               "\"decode_ms\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"weights_mib\":%.1f,\"kv_mib\":%.1f,\"gpu_layers\":%d,\"n_cpu_moe\":%d,\"gpu_weights_mib\":%.1f,\"cpu_weights_mib\":%.1f,\"kv_gpu_mib\":%.1f,\"kv_cpu_mib\":%.1f,\"device_free_mib\":%.1f,\"device_total_mib\":%.1f,\"context\":%d}\n",
-               m.hp.arch_str.c_str(), ggml_backend_dev_name(L.env.dev), st.n_prompt, st.n_gen, st.decode_steps, (int) L.eng.flash_attn, st.load_ms, st.kv_alloc_ms, st.prefill_ms, st.prefill_tps(), st.decode_ms,
+               "\"kv_k\":\"%s\",\"kv_v\":\"%s\",\"decode_ms\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"weights_mib\":%.1f,\"kv_mib\":%.1f,\"gpu_layers\":%d,\"n_cpu_moe\":%d,\"gpu_weights_mib\":%.1f,\"cpu_weights_mib\":%.1f,\"kv_gpu_mib\":%.1f,\"kv_cpu_mib\":%.1f,\"device_free_mib\":%.1f,\"device_total_mib\":%.1f,\"context\":%d}\n",
+               m.hp.arch_str.c_str(), ggml_backend_dev_name(L.env.dev), st.n_prompt, st.n_gen, st.decode_steps, (int) L.eng.flash_attn, st.load_ms, st.kv_alloc_ms, st.prefill_ms, st.prefill_tps(),
+               ggml_type_name(L.eng.kv_type_k), ggml_type_name(L.eng.kv_type_v), st.decode_ms,
                st.decode_tps(), st.ttft_ms, m.weight_bytes / 1048576.0, L.eng.kv_bytes / 1048576.0, m.gpu_layers_eff, m.n_cpu_moe_eff, m.gpu_bytes / 1048576.0, m.cpu_bytes / 1048576.0,
                L.eng.kv_gpu_bytes / 1048576.0, L.eng.kv_cpu_bytes / 1048576.0, free_mem / 1048576.0, total_mem / 1048576.0, L.eng.n_ctx);
     } else {
@@ -510,6 +530,8 @@ int main(int argc, char** argv) {
         so.flash_attn = (o.flash_attn != 0);
         so.n_gpu_layers = o.n_gpu_layers;
         so.n_cpu_moe = o.n_cpu_moe;
+        so.kv_type_k = o.kv_type_k;
+        so.kv_type_v = o.kv_type_v;
         return serve_run(so);
     }
     if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {
