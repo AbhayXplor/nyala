@@ -211,6 +211,11 @@ struct SamplerCfg {
 };
 
 int sample_token(const float* logits, int n_vocab, const SamplerCfg& cfg, const std::vector<int>& history, uint64_t& rng_state);
+int argmax_logits(const float* v, int n);
+// N-gram lookahead drafter: most recent earlier occurrence of the last
+// `min_match` tokens in history (1024-token window), returning up to `max_draft`
+// following tokens. Used by greedy speculative decoding.
+std::vector<int> ngram_draft(const std::vector<int>& history, int max_draft, int min_match);
 
 // ---------------------------------------------------------------------------
 // Engine: KV cache + scheduler + graph execution
@@ -295,6 +300,17 @@ struct Engine {
     ggml_tensor* d_k_idxs = nullptr;
     ggml_tensor* d_mask = nullptr;
     ggml_tensor* d_logits = nullptr;
+    // Fixed-size verify graph for greedy n-gram speculative decoding: all-position
+    // logits for a batch of tokens, read row by row with logits_row().
+    ggml_context* vctx = nullptr;
+    ggml_cgraph* vgraph = nullptr;
+    int v_n_tokens = 0;
+    int v_bucket = 0;
+    ggml_tensor* v_inp_ids = nullptr;
+    ggml_tensor* v_inp_pos = nullptr;
+    ggml_tensor* v_k_idxs = nullptr;
+    ggml_tensor* v_mask = nullptr;
+    ggml_tensor* v_logits = nullptr;
     static constexpr int graph_max_nodes = 8192;
     static constexpr int kv_pad = 256;  // n_kv granularity; keeps graph shapes stable
 
@@ -303,6 +319,13 @@ struct Engine {
     void reset() { n_past = 0; }
     // Evaluates `tokens` at positions [n_past, n_past+n). Returns logits of the last token.
     bool eval(const std::vector<int>& tokens, std::vector<float>& logits_last, std::string& err);
+    // Evaluates a fixed-size batch and keeps logits for every position. n_past
+    // advances by tokens.size(); callers that reject drafts reset n_past to the
+    // committed length (rows past it are masked by later graphs).
+    bool eval_batch_logits(const std::vector<int>& tokens, std::string& err);
+    bool logits_row(int row, int n_vocab, float* out) const;
+    // True when a batch verify graph is live (speculative decoding path).
+    bool has_verify_graph() const { return vgraph != nullptr; }
 };
 
 // ---------------------------------------------------------------------------
@@ -324,6 +347,8 @@ struct ServeOptions {
     ggml_type kv_type_v = GGML_TYPE_F16;
     int kv_rot = 1;  // 1 = rotate quantized KV (auto), 0 = off
     bool prefix_cache = true;  // reuse the KV cache across requests on a shared prefix
+    int spec = 0;  // greedy n-gram speculation: max draft tokens (0 = off)
+    int spec_min_match = 3;  // n-gram suffix length for draft lookup
 };
 int serve_run(const ServeOptions& o);
 

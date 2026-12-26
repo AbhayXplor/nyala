@@ -3,6 +3,13 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Greedy n-gram speculative decoding (`--spec N`, `--spec-min-match M`, default
+  off) for `generate`, `bench` and `serve`: n-gram lookahead drafter, fixed-size
+  verify graph with all-position logits (`Engine::eval_batch_logits` /
+  `logits_row`), greedy acceptance, n_past rollback for rejected rows, stats
+  (`spec_drafts/accepted/steps` in JSON and `[spec]` log), doc + tests
+  (`tests/spec_decode.py`). Measured 1.8-3.2x decode on repetitive prompts
+  (#19).
 - Auto-fit planner `--fit` (and `--max-vram-mib` budget cap): scans the GGUF
   tensor directory without loading weights, estimates dense and expert bytes
   plus KV bytes per token, and chooses GPU layer units, `--n-cpu-moe`, KV type
