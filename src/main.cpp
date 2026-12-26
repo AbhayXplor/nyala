@@ -52,6 +52,8 @@ static void print_usage() {
         "  --kv-v T          V cache type (overrides --kv-type for V)\n"
         "  --kv-rot on|off   Hadamard rotation for quantized KV caches (default: on)\n"
         "  --prefix-cache on|off  serve: reuse the KV cache across requests (default: on)\n"
+        "  --spec N          greedy n-gram speculation: max draft tokens per step (default: 0 = off)\n"
+        "  --spec-min-match M  n-gram suffix length used for draft lookup (default: 3)\n"
         "  --fit             auto-fit GPU layers, routed experts, KV type and ctx to device memory\n"
         "  --max-vram-mib N  memory budget cap for --fit (testing; default: free device memory)\n"
         "  --logits-out FILE   dump last prompt logits (binary: u32 count + f32[n])\n"
@@ -84,6 +86,8 @@ struct Options {
     bool prefix_cache = true;  // serve: reuse KV rows for a shared prompt prefix
     bool fit = false;          // auto-fit placement/ctx/kv type to device memory
     int max_vram_mib = 0;      // --fit budget cap in MiB (0 = free device memory)
+    int spec = 0;              // greedy n-gram speculation: max draft tokens (0 = off)
+    int spec_min_match = 3;    // n-gram suffix length for draft lookup
     int port = 8080;
     std::string host = "127.0.0.1";
     std::string logits_out;
@@ -192,6 +196,14 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--prefix-cache");
             if (!v) return false;
             o.prefix_cache = !(strcmp(v, "off") == 0 || strcmp(v, "0") == 0 || strcmp(v, "false") == 0);
+        } else if (a == "--spec") {
+            const char* v = need("--spec");
+            if (!v) return false;
+            o.spec = atoi(v);
+        } else if (a == "--spec-min-match") {
+            const char* v = need("--spec-min-match");
+            if (!v) return false;
+            o.spec_min_match = atoi(v);
         } else if (a == "--fit") {
             o.fit = true;
         } else if (a == "--max-vram-mib") {
@@ -463,14 +475,24 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
     std::vector<int> history = prompt_tokens;
     int next = sample_token(logits.data(), (int) logits.size(), o.samp, history, rng);
 
+    // Greedy n-gram speculative decoding: verify [next, draft..., padding] in one
+    // batch and keep the accepted prefix. Sampled (temp > 0) runs stay standard.
+    const bool use_spec = o.spec > 0 && o.samp.temp <= 0.0f;
+    const int spec_max = use_spec ? std::min(o.spec, 32) : 0;
+    const int spec_M = spec_max + 1;
+    const int spec_match = std::max(1, o.spec_min_match);
+    int spec_drafts = 0, spec_accepted = 0, spec_steps = 0;
+    std::vector<float> row_logits;
+
     int generated = 0;
     int decode_seen = 0;
     std::string output;
     while (generated < o.n_predict) {
         if (L.tok.is_eog(next)) break;
-        output += L.tok.piece(next, false);
+        const std::string piece = L.tok.piece(next, false);
+        output += piece;
         if (!bench_mode) {
-            fputs(L.tok.piece(next, false).c_str(), stdout);
+            fputs(piece.c_str(), stdout);
             fflush(stdout);
         }
         history.push_back(next);
@@ -478,6 +500,69 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
         if (generated >= o.n_predict) break;
         if (L.eng.n_past >= L.eng.n_ctx) break;
         const double td = now_ms();
+        if (use_spec && L.eng.n_past + spec_M <= L.eng.n_ctx) {
+            const std::vector<int> drafts = ngram_draft(history, spec_max, spec_match);
+            if (!drafts.empty()) {
+                std::vector<int> batch;
+                batch.reserve((size_t) spec_M);
+                batch.push_back(next);
+                batch.insert(batch.end(), drafts.begin(), drafts.end());
+                while ((int) batch.size() < spec_M) batch.push_back(0);
+                const int base_past = L.eng.n_past;
+                if (!L.eng.eval_batch_logits(batch, err)) {
+                    NYALA_LOG("error: verify eval failed: %s", err.c_str());
+                    break;
+                }
+                const double dt = now_ms() - td;
+                row_logits.resize((size_t) L.model.hp.n_vocab);
+                int acc = 0;
+                bool row_ok = true;
+                for (; acc < (int) drafts.size(); ++acc) {
+                    if (!L.eng.logits_row(acc, L.model.hp.n_vocab, row_logits.data())) {
+                        row_ok = false;
+                        break;
+                    }
+                    if (argmax_logits(row_logits.data(), (int) row_logits.size()) != drafts[(size_t) acc]) break;
+                }
+                if (!row_ok || !L.eng.logits_row(acc, L.model.hp.n_vocab, row_logits.data())) {
+                    NYALA_LOG("error: verify logits read failed");
+                    break;
+                }
+                const int bonus = argmax_logits(row_logits.data(), (int) row_logits.size());
+                L.eng.n_past = base_past + 1 + acc;
+                spec_drafts += (int) drafts.size();
+                spec_accepted += acc;
+                spec_steps++;
+                if (!bench_mode || decode_seen >= 1) {
+                    st.decode_ms += dt;
+                    st.decode_steps += 1 + acc;  // tokens evaluated by this verify step
+                }
+                decode_seen++;
+                bool stop = false;
+                for (int i = 0; i < acc; ++i) {
+                    const int tk = drafts[(size_t) i];
+                    if (L.tok.is_eog(tk)) {
+                        stop = true;
+                        break;
+                    }
+                    const std::string tp = L.tok.piece(tk, false);
+                    output += tp;
+                    if (!bench_mode) {
+                        fputs(tp.c_str(), stdout);
+                        fflush(stdout);
+                    }
+                    history.push_back(tk);
+                    generated++;
+                    if (generated >= o.n_predict) {
+                        stop = true;
+                        break;
+                    }
+                }
+                if (stop) break;
+                next = bonus;
+                continue;
+            }
+        }
         if (!L.eng.eval({next}, logits, err)) {
             NYALA_LOG("error: decode eval failed: %s", err.c_str());
             break;
@@ -491,6 +576,10 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
         decode_seen++;
         next = sample_token(logits.data(), (int) logits.size(), o.samp, history, rng);
     }
+    if (use_spec && spec_steps > 0 && generated > 1 && st.decode_steps > generated - 1) st.decode_steps = generated - 1;
+    if (use_spec && spec_steps > 0) {
+        NYALA_LOG("[spec] drafts=%d accepted=%d steps=%d accept=%.3f", spec_drafts, spec_accepted, spec_steps, spec_drafts ? (double) spec_accepted / spec_drafts : 0.0);
+    }
     st.n_gen = generated;
     if (!bench_mode) {
         fputs("\n", stdout);
@@ -501,11 +590,11 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
     ggml_backend_dev_memory(L.env.dev, &free_mem, &total_mem);
     if (o.json) {
         printf("{\"arch\":\"%s\",\"device\":\"%s\",\"prompt_tokens\":%d,\"gen_tokens\":%d,\"decode_steps\":%d,\"flash_attn\":%d,\"load_ms\":%.1f,\"kv_alloc_ms\":%.1f,\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,"
-               "\"kv_k\":\"%s\",\"kv_v\":\"%s\",\"kv_rot\":%d,\"decode_ms\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"weights_mib\":%.1f,\"kv_mib\":%.1f,\"gpu_layers\":%d,\"n_cpu_moe\":%d,\"gpu_weights_mib\":%.1f,\"cpu_weights_mib\":%.1f,\"kv_gpu_mib\":%.1f,\"kv_cpu_mib\":%.1f,\"device_free_mib\":%.1f,\"device_total_mib\":%.1f,\"context\":%d}\n",
+               "\"kv_k\":\"%s\",\"kv_v\":\"%s\",\"kv_rot\":%d,\"decode_ms\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"weights_mib\":%.1f,\"kv_mib\":%.1f,\"gpu_layers\":%d,\"n_cpu_moe\":%d,\"gpu_weights_mib\":%.1f,\"cpu_weights_mib\":%.1f,\"kv_gpu_mib\":%.1f,\"kv_cpu_mib\":%.1f,\"device_free_mib\":%.1f,\"device_total_mib\":%.1f,\"context\":%d,\"spec_drafts\":%d,\"spec_accepted\":%d,\"spec_steps\":%d}\n",
                m.hp.arch_str.c_str(), ggml_backend_dev_name(L.env.dev), st.n_prompt, st.n_gen, st.decode_steps, (int) L.eng.flash_attn, st.load_ms, st.kv_alloc_ms, st.prefill_ms, st.prefill_tps(),
                ggml_type_name(L.eng.kv_type_k), ggml_type_name(L.eng.kv_type_v), (int) L.eng.kv_rot_eff, st.decode_ms,
                st.decode_tps(), st.ttft_ms, m.weight_bytes / 1048576.0, L.eng.kv_bytes / 1048576.0, m.gpu_layers_eff, m.n_cpu_moe_eff, m.gpu_bytes / 1048576.0, m.cpu_bytes / 1048576.0,
-               L.eng.kv_gpu_bytes / 1048576.0, L.eng.kv_cpu_bytes / 1048576.0, free_mem / 1048576.0, total_mem / 1048576.0, L.eng.n_ctx);
+               L.eng.kv_gpu_bytes / 1048576.0, L.eng.kv_cpu_bytes / 1048576.0, free_mem / 1048576.0, total_mem / 1048576.0, L.eng.n_ctx, spec_drafts, spec_accepted, spec_steps);
     } else {
         NYALA_LOG("[stats] arch=%s device=%s fa=%d prompt=%d gen=%d | load=%.0f ms kv_alloc=%.0f ms | prefill=%.1f tok/s (%.0f ms) | decode=%.1f tok/s (%.1f ms) | ttft=%.0f ms",
                    m.hp.arch_str.c_str(), ggml_backend_dev_name(L.env.dev), (int) L.eng.flash_attn, st.n_prompt, st.n_gen, st.load_ms, st.kv_alloc_ms, st.prefill_tps(), st.prefill_ms,
@@ -607,6 +696,8 @@ int main(int argc, char** argv) {
         so.kv_type_v = o.kv_type_v;
         so.kv_rot = o.kv_rot;
         so.prefix_cache = o.prefix_cache;
+        so.spec = o.spec;
+        so.spec_min_match = o.spec_min_match;
         return serve_run(so);
     }
     if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {

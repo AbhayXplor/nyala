@@ -16,9 +16,10 @@ the project-local MinGW toolchain; tested on one laptop (RTX 4060 Laptop 8 GB,
 i7-13620H, 64 GB RAM). Other hardware is not tested yet.
 
 Roadmap: partial GPU offload, KV cache quantization, KV rotation, a server
-prefix cache and the auto-fit planner are in (see below); next are an expert
-cache in VRAM, mmap zero-copy loading, a standalone tokenizer, more
-architectures, and a concurrent API. See the GitHub issues and milestones.
+prefix cache, the auto-fit planner and greedy n-gram speculative decoding are
+in (see below); next are an expert cache in VRAM, mmap zero-copy loading, a
+standalone tokenizer, more architectures, and a concurrent API. See the GitHub
+issues and milestones.
 
 ## Supported models
 
@@ -39,7 +40,7 @@ inference-engine/
     main.cpp      CLI: devices, info, generate/gen, bench, serve
     serve.cpp     HTTP server: /health, /v1/models, /v1/completions, /v1/chat/completions (SSE)
   tools/          gguf_dump.py, ref_logits.cpp (llama.cpp reference logits oracle)
-  tests/          verify.py (greedy + logits checks vs llama.cpp), results/ (not committed)
+  tests/          verify.py (greedy + logits vs llama.cpp), serve_prefix.py, auto_fit.py, spec_decode.py; results/ (not committed)
   bench/          run_bench.py (nyala vs llama-bench), results/ (not committed)
   scripts/        build.sh, build_tools.sh, nyala.sh
   reference/llama_b13656_mix/  pinned ABI headers + MIT licence for the runtime bundle
@@ -110,6 +111,11 @@ bash scripts/nyala.sh --device cuda --fit generate \
 bash scripts/nyala.sh --device cuda --fit --max-vram-mib 1200 bench \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --json
 
+# greedy n-gram speculative decoding on repetitive or copy-heavy text
+bash scripts/nyala.sh --device cuda -c 1024 generate \
+    -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf \
+    -p "def add(a, b):\n    return a + b\n\ndef add(a, b):\n    return" -n 64 --temp 0 --spec 8
+
 # HTTP API (OpenAI-style, SSE streaming with "stream": true)
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 serve \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
@@ -133,6 +139,7 @@ Options:
 | `--kv-rot on\|off` | orthogonal Hadamard rotation for quantized KV caches (default `on`; applies only when KV is quantized) |
 | `--prefix-cache on\|off` | `serve`: reuse KV rows for the common prefix of consecutive requests (default `on`) |
 | `--fit`, `--max-vram-mib N` | auto-fit GPU layers, routed experts, KV type and context to device memory; `--max-vram-mib` caps the budget for testing |
+| `--spec N`, `--spec-min-match M` | greedy n-gram speculative decoding with up to `N` draft tokens (default 0 = off) and suffix length `M` (default 3); also used by `serve` for greedy requests |
 | `--logits-out FILE` | dump last-prompt-token logits (u32 count + f32[n]) |
 | `--bench-tokens N` | synthetic prompt length for `bench` when `-p` is omitted (default 256) |
 | `--json` | machine-readable stats |
@@ -155,6 +162,9 @@ suffix is prefilled; the last two prompt tokens are always recomputed through
 the prefill graph. Non-stream responses report
 `usage.prompt_tokens_details.cached_tokens`; the server log prints
 `prompt=... cached=...`. `--prefix-cache off` disables reuse for A/B checks.
+
+With `--spec N`, greedy requests (`temperature: 0`) use the same n-gram
+speculative decoding as the CLI; sampled requests stay on the normal path.
 
 `stream: true` is supported on both endpoints via server-sent events:
 `Content-Type: text/event-stream`, one `data: {chunk}` JSON object per token
@@ -191,6 +201,15 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
 * **Scheduling:** compute runs through `ggml_backend_sched` over the chosen
   device and (when split) the CPU backend; with one backend all nodes stay on
   that device (verified with `NYALA_DEBUG=1`).
+* **Speculative decoding (`--spec N`):** greedy runs draft up to N tokens from
+  the most recent earlier n-gram match of the last `--spec-min-match` tokens
+  (1024-token window, no extra model), then verify `[next, drafts..., padding]`
+  in one fixed-size batch graph that produces logits for every position. Drafts
+  are accepted while the target argmax matches; the first mismatch is replaced
+  by the target token. n_past advances only past accepted rows, so rejected
+  rows are overwritten or masked later. It raises decode speed on repeated,
+  structured or copy-heavy text and is a no-op on fresh prose where no n-gram
+  match exists. It is greedy-only (sampled runs ignore it).
 * **Persistent graphs:** a single-token decode graph is built once per KV bucket
   and reused across steps, so the CUDA backend captures and replays it as a CUDA
   graph. A prefill graph is reused while `(n_tokens, bucket)` stays the same.
@@ -265,9 +284,19 @@ Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
   prompt tokens; a different prompt evicts the entry. Cached-prefix logits
   differ from a cold prefill only by batch-shape rounding (KLD 0.0055, same
   argmax on Qwen3 CPU), so a near-tie greedy token can flip.
+* Speculative decoding (`--spec 8`, greedy, 96-token generations from prompts
+  that repeat; bench with `-p`, median of 5 interleaved runs): Qwen3-0.6B Q4
+  CUDA decode goes from 217 to 614 tok/s on a number sequence (2.83x, 100%
+  draft acceptance), 220 to 598 on repeated code (2.71x), 189 to 341 on prose
+  that repeats itself (1.81x, 92% acceptance); CPU goes from 101 to 249 tok/s
+  on the number sequence (2.47x). Granite 3B-A800M CUDA goes from 204 to 641
+  tok/s on repeated code (3.15x, 100% acceptance). Greedy text equals the
+  non-speculative run exactly on copy-heavy prompts on CPU and CUDA; on prose
+  a near-tie token can flip from batch-shape rounding (same caveat as the
+  prefix cache).
 
 Correctness against llama.cpp (`tests/verify.py`, 24 greedy tokens and
-last-prompt-token logits; latest run `tests/results/20261226_210810`:
+last-prompt-token logits; latest run `tests/results/20261226_230552`:
 5 PASS, 5 INFO, 0 FAIL):
 
 * CPU logits are bit-identical to llama.cpp (`maxdiff 0.00000`, `KLD 0`) for
@@ -300,6 +329,11 @@ last-prompt-token logits; latest run `tests/results/20261226_210810`:
 * The server prefix cache holds one entry (the last request's tokens); restart
   clears it. Cached-prefix logits differ from a cold prefill by tiny
   batch-shape rounding (KLD ~0.006), which can flip a near-tie greedy token.
+* Speculative decoding is greedy-only and n-gram based: no draft model yet,
+  and sampled (temperature > 0) runs ignore `--spec`. It speeds up repeated or
+  copy-heavy text (code edits, structured output) and gives little or no gain
+  on non-repeating prose. The verify batch has a different shape from the
+  single-token decode graph, so a near-tie greedy token can flip there too.
 * Only tested on this laptop; other hardware, OSes and GPUs are unverified.
 * Only `qwen3` and `granitemoe` architectures are implemented (`qwen4exp`,
   Gemma 4, etc. are not).
@@ -311,6 +345,7 @@ cd inference-engine
 python tests/verify.py              # correctness vs llama.cpp, writes tests/results/<stamp>/
 python tests/serve_prefix.py cuda   # server prefix cache check (cuda or cpu)
 python tests/auto_fit.py            # auto-fit planner checks against real plans
+python tests/spec_decode.py         # n-gram speculation correctness and speedup checks
 python bench/run_bench.py           # nyala vs llama-bench, writes bench/results/<stamp>/
 ```
 

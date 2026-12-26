@@ -203,6 +203,8 @@ struct ServeState {
     Engine eng;
     std::string model_id;
     bool prefix_cache = true;
+    int spec = 0;  // greedy n-gram speculation: max draft tokens (0 = off)
+    int spec_min_match = 3;
     // Single-entry prefix cache: exact token sequence whose KV rows are valid.
     bool kv_valid = false;
     std::vector<int> kv_tokens;
@@ -271,6 +273,17 @@ static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, i
     uint64_t rng = samp.seed ? samp.seed : (uint64_t) time(nullptr) * 0x9e3779b97f4a7c15ull;
     std::vector<int> history = prompt_tokens;
     int next = sample_token(logits.data(), (int) logits.size(), samp, history, rng);
+    // Greedy n-gram speculation (same verify path as the CLI).
+    const bool use_spec = S.spec > 0 && samp.temp <= 0.0f;
+    const int spec_max = use_spec ? std::min(S.spec, 32) : 0;
+    const int spec_M = spec_max + 1;
+    const int spec_match = std::max(1, S.spec_min_match);
+    int spec_drafts = 0, spec_accepted = 0, spec_steps = 0;
+    std::vector<float> row_logits;
+    auto drop = [&]() {
+        S.kv_valid = false;
+        S.kv_tokens.clear();
+    };
     text.clear();
     n_gen = 0;
     finish = "length";
@@ -286,12 +299,70 @@ static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, i
         n_gen++;
         if (n_gen >= max_tokens) break;
         if (E.n_past >= E.n_ctx) break;
+        if (use_spec && E.n_past + spec_M <= E.n_ctx) {
+            const std::vector<int> drafts = ngram_draft(history, spec_max, spec_match);
+            if (!drafts.empty()) {
+                std::vector<int> batch;
+                batch.reserve((size_t) spec_M);
+                batch.push_back(next);
+                batch.insert(batch.end(), drafts.begin(), drafts.end());
+                while ((int) batch.size() < spec_M) batch.push_back(0);
+                const int base_past = E.n_past;
+                if (!E.eval_batch_logits(batch, err)) {
+                    drop();
+                    return false;
+                }
+                row_logits.resize((size_t) S.model.hp.n_vocab);
+                int acc = 0;
+                bool row_ok = true;
+                for (; acc < (int) drafts.size(); ++acc) {
+                    if (!E.logits_row(acc, S.model.hp.n_vocab, row_logits.data())) {
+                        row_ok = false;
+                        break;
+                    }
+                    if (argmax_logits(row_logits.data(), (int) row_logits.size()) != drafts[(size_t) acc]) break;
+                }
+                if (!row_ok || !E.logits_row(acc, S.model.hp.n_vocab, row_logits.data())) {
+                    err = "verify logits read failed";
+                    drop();
+                    return false;
+                }
+                const int bonus = sample_token(row_logits.data(), (int) row_logits.size(), samp, history, rng);
+                E.n_past = base_past + 1 + acc;
+                spec_drafts += (int) drafts.size();
+                spec_accepted += acc;
+                spec_steps++;
+                bool stop = false;
+                for (int i = 0; i < acc; ++i) {
+                    const int tk = drafts[(size_t) i];
+                    if (S.tok.is_eog(tk)) {
+                        finish = "stop";
+                        stop = true;
+                        break;
+                    }
+                    const std::string tp = S.tok.piece(tk, false);
+                    text += tp;
+                    if (on_piece && !tp.empty()) on_piece(tp);
+                    history.push_back(tk);
+                    n_gen++;
+                    if (n_gen >= max_tokens) {
+                        stop = true;
+                        break;
+                    }
+                }
+                if (stop) break;
+                next = bonus;
+                continue;
+            }
+        }
         if (!E.eval({next}, logits, err)) {
-            S.kv_valid = false;
-            S.kv_tokens.clear();
+            drop();
             return false;
         }
         next = sample_token(logits.data(), (int) logits.size(), samp, history, rng);
+    }
+    if (use_spec && spec_steps > 0) {
+        NYALA_LOG("[spec] drafts=%d accepted=%d steps=%d accept=%.3f", spec_drafts, spec_accepted, spec_steps, spec_drafts ? (double) spec_accepted / spec_drafts : 0.0);
     }
     // Tokens whose KV rows are live: history is prompt + generated tokens in
     // order, and every eval wrote the token at position E.n_past, so the live
@@ -504,6 +575,8 @@ int serve_run(const ServeOptions& o) {
     S.eng.kv_type_v = o.kv_type_v;
     S.eng.kv_rot = o.kv_rot;
     S.prefix_cache = o.prefix_cache;
+    S.spec = o.spec;
+    S.spec_min_match = o.spec_min_match;
     const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
     if (!S.eng.init(S.model, S.env, ctx, err)) {
         NYALA_LOG("error: %s", err.c_str());
@@ -550,7 +623,7 @@ int serve_run(const ServeOptions& o) {
     }
     NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
                ggml_backend_dev_name(S.env.dev), S.eng.n_ctx, (int) S.eng.flash_attn);
-    NYALA_LOG("[serve] endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions (SSE when stream=true), prefix_cache=%d", (int) S.prefix_cache);
+    NYALA_LOG("[serve] endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions (SSE when stream=true), prefix_cache=%d, spec=%d", (int) S.prefix_cache, S.spec);
 
     for (;;) {
         SOCKET c = accept(srv, nullptr, nullptr);

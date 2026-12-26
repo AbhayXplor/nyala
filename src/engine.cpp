@@ -95,6 +95,41 @@ int sample_token(const float* logits, int n_vocab, const SamplerCfg& cfg, const 
     return idx[(size_t) limit - 1];
 }
 
+int argmax_logits(const float* v, int n) {
+    int best = 0;
+    float bv = v[0];
+    for (int i = 1; i < n; ++i) {
+        if (v[i] > bv) {
+            bv = v[i];
+            best = i;
+        }
+    }
+    return best;
+}
+
+std::vector<int> ngram_draft(const std::vector<int>& history, int max_draft, int min_match) {
+    std::vector<int> out;
+    const int H = (int) history.size();
+    const int m = std::max(1, min_match);
+    if (max_draft <= 0 || H <= m) return out;
+    const int last_start = H - m;
+    const int limit = std::max(0, H - 1024);
+    for (int pos = last_start - 1; pos >= limit; --pos) {
+        bool eq = true;
+        for (int j = 0; j < m; ++j) {
+            if (history[(size_t) (pos + j)] != history[(size_t) (last_start + j)]) {
+                eq = false;
+                break;
+            }
+        }
+        if (!eq) continue;
+        const int from = pos + m;
+        for (int k = 0; k < max_draft && from + k < H; ++k) out.push_back(history[(size_t) (from + k)]);
+        if (!out.empty()) return out;
+    }
+    return out;
+}
+
 static int pad_up(int v, int a) { return (v + a - 1) / a * a; }
 
 // Orthonormal Sylvester Hadamard matrix (entries +-1/sqrt(n)), symmetric and
@@ -336,7 +371,7 @@ static ggml_tensor* build_layer_granite_moe(BuildCtx& b, int il, ggml_tensor* cu
 // Builds the whole model graph. Returns the logits tensor [n_vocab, 1].
 // `bucket` is the padded KV view width; positions >= n_past + n_tokens are masked.
 static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* inp_ids, ggml_tensor* inp_pos,
-                                      ggml_tensor* inp_k_idxs, ggml_tensor* mask, int n_past, int n_tokens, int bucket, bool static_decode) {
+                                      ggml_tensor* inp_k_idxs, ggml_tensor* mask, int n_past, int n_tokens, int bucket, bool static_decode, bool all_logits = false) {
     const HParams& hp = m.hp;
 
     ggml_tensor* cur = ggml_get_rows(ctx, m.require("token_embd.weight"), inp_ids);  // [n_embd, n_tokens] F32
@@ -365,11 +400,13 @@ static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, gg
     cur = rms_w(ctx, cur, m.require("output_norm.weight"), hp.rms_eps);
 
     ggml_tensor* cur_last = cur;
-    if (n_tokens > 1) {
-        // Only the last position needs logits for generation.
-        cur_last = ggml_view_2d(ctx, cur, hp.n_embd, 1, cur->nb[1], (size_t) (n_tokens - 1) * cur->nb[1]);
-    } else if (static_decode) {
-        cur_last = ggml_reshape_2d(ctx, cur, hp.n_embd, 1);
+    if (!all_logits) {
+        if (n_tokens > 1) {
+            // Only the last position needs logits for generation.
+            cur_last = ggml_view_2d(ctx, cur, hp.n_embd, 1, cur->nb[1], (size_t) (n_tokens - 1) * cur->nb[1]);
+        } else if (static_decode) {
+            cur_last = ggml_reshape_2d(ctx, cur, hp.n_embd, 1);
+        }
     }
     ggml_tensor* out_w = m.get("output.weight");
     if (!out_w) out_w = m.require("token_embd.weight");
@@ -381,6 +418,18 @@ static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, gg
 
 static size_t graph_mem_bytes() {
     return ggml_tensor_overhead() * (size_t) (Engine::graph_max_nodes + 512) + ggml_graph_overhead_custom((size_t) Engine::graph_max_nodes, false) + (4ull << 20);
+}
+
+static void free_verify_graph(Engine& e) {
+    if (e.vctx) {
+        if (e.sched) ggml_backend_sched_reset(e.sched);
+        ggml_free(e.vctx);
+        e.vctx = nullptr;
+    }
+    e.vgraph = nullptr;
+    e.v_inp_ids = e.v_inp_pos = e.v_k_idxs = e.v_mask = e.v_logits = nullptr;
+    e.v_n_tokens = 0;
+    e.v_bucket = 0;
 }
 
 static void debug_graph_assignment(Engine& e, ggml_cgraph* gf) {
@@ -617,6 +666,15 @@ void Engine::free() {
     dgraph = nullptr;
     d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_logits = nullptr;
     d_bucket = 0;
+    if (vctx) {
+        if (sched) ggml_backend_sched_reset(sched);
+        ggml_free(vctx);
+        vctx = nullptr;
+    }
+    vgraph = nullptr;
+    v_inp_ids = v_inp_pos = v_k_idxs = v_mask = v_logits = nullptr;
+    v_n_tokens = 0;
+    v_bucket = 0;
     if (gctx) {
         if (sched) ggml_backend_sched_reset(sched);
         ggml_free(gctx);
@@ -680,6 +738,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
 
     if (!decode) {
         // Prefill path: graph cached per (n_tokens, bucket), rebuilt when the shape changes.
+        free_verify_graph(*this);
         if (dctx) {
             ggml_backend_sched_reset(sched);
             ggml_free(dctx);
@@ -786,6 +845,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
     }
 
     // Decode path: persistent single-token graph, rebuilt only when the bucket changes.
+    free_verify_graph(*this);
     if (dgraph && d_bucket != bucket) {
         ggml_backend_sched_reset(sched);
         ggml_free(dctx);
@@ -870,6 +930,118 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         NYALA_LOG("[profile] decode pos=%d bucket=%d graph_compute=%.2f ms output_get=%.2f ms", n_past, bucket, tc1 - tc0, now_ms() - tc1);
     }
     n_past += 1;
+    return true;
+}
+
+bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err) {
+    const int n_tokens = (int) tokens.size();
+    if (n_tokens <= 0) {
+        err = "empty token batch";
+        return false;
+    }
+    if (n_past + n_tokens > n_ctx) {
+        err = "context full (" + std::to_string(n_past + n_tokens) + " > " + std::to_string(n_ctx) + ")";
+        return false;
+    }
+    const int bucket = std::min(n_ctx_pad, pad_up(n_past + n_tokens, kv_pad));
+
+    if (vgraph && (v_n_tokens != n_tokens || v_bucket != bucket)) {
+        ggml_backend_sched_reset(sched);
+        ggml_free(vctx);
+        vctx = nullptr;
+        vgraph = nullptr;
+        v_inp_ids = v_inp_pos = v_k_idxs = v_mask = v_logits = nullptr;
+        v_n_tokens = 0;
+        v_bucket = 0;
+    }
+    if (!vgraph) {
+        if (dctx) {
+            ggml_backend_sched_reset(sched);
+            ggml_free(dctx);
+            dctx = nullptr;
+            dgraph = nullptr;
+            d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_logits = nullptr;
+            d_bucket = 0;
+        }
+        if (gctx) {
+            ggml_backend_sched_reset(sched);
+            ggml_free(gctx);
+            gctx = nullptr;
+            pgraph = nullptr;
+            p_inp_ids = p_inp_pos = p_k_idxs = p_mask = p_logits = nullptr;
+            p_n_tokens = 0;
+            p_bucket = 0;
+        }
+        vctx = ggml_init({graph_mem_bytes(), nullptr, true});
+        if (!vctx) {
+            err = "ggml_init failed for verify graph";
+            return false;
+        }
+        vgraph = ggml_new_graph_custom(vctx, (size_t) graph_max_nodes, false);
+        v_inp_ids = ggml_new_tensor_1d(vctx, GGML_TYPE_I32, n_tokens);
+        ggml_set_name(v_inp_ids, "v_inp_ids");
+        ggml_set_input(v_inp_ids);
+        v_inp_pos = ggml_new_tensor_1d(vctx, GGML_TYPE_I32, n_tokens);
+        ggml_set_name(v_inp_pos, "v_inp_pos");
+        ggml_set_input(v_inp_pos);
+        v_k_idxs = ggml_new_tensor_1d(vctx, GGML_TYPE_I64, n_tokens);
+        ggml_set_name(v_k_idxs, "v_k_idxs");
+        ggml_set_input(v_k_idxs);
+        v_mask = ggml_new_tensor_2d(vctx, flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, bucket, n_tokens);
+        ggml_set_name(v_mask, "v_kq_mask");
+        ggml_set_input(v_mask);
+        v_logits = build_model_graph(*this, *model, vctx, vgraph, v_inp_ids, v_inp_pos, v_k_idxs, v_mask, n_past, n_tokens, bucket, false, true);
+        if (!ggml_backend_sched_alloc_graph(sched, vgraph)) {
+            err = "ggml_backend_sched_alloc_graph failed (verify)";
+            return false;
+        }
+        debug_graph_assignment(*this, vgraph);
+        v_n_tokens = n_tokens;
+        v_bucket = bucket;
+    }
+
+    std::vector<float> mask_host((size_t) bucket * n_tokens, -INFINITY);
+    for (int j = 0; j < n_tokens; ++j) {
+        float* row = mask_host.data() + (size_t) j * bucket;
+        for (int k = 0; k <= n_past + j; ++k) row[k] = 0.0f;
+    }
+    std::vector<int32_t> ids32((size_t) n_tokens), pos32((size_t) n_tokens);
+    std::vector<int64_t> kidx((size_t) n_tokens);
+    for (int i = 0; i < n_tokens; ++i) {
+        ids32[(size_t) i] = (int32_t) tokens[(size_t) i];
+        pos32[(size_t) i] = (int32_t) (n_past + i);
+        kidx[(size_t) i] = (int64_t) (n_past + i);
+    }
+    ggml_backend_tensor_set(v_inp_ids, ids32.data(), 0, ids32.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(v_inp_pos, pos32.data(), 0, pos32.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(v_k_idxs, kidx.data(), 0, kidx.size() * sizeof(int64_t));
+    if (flash_attn) {
+        std::vector<ggml_fp16_t> m16(mask_host.size());
+        ggml_fp32_to_fp16_row(mask_host.data(), m16.data(), (int64_t) mask_host.size());
+        ggml_backend_tensor_set(v_mask, m16.data(), 0, m16.size() * sizeof(ggml_fp16_t));
+    } else {
+        ggml_backend_tensor_set(v_mask, mask_host.data(), 0, mask_host.size() * sizeof(float));
+    }
+
+    const bool prof = getenv("NYALA_PROFILE") != nullptr;
+    const double tc0 = prof ? now_ms() : 0.0;
+    const ggml_status st = ggml_backend_sched_graph_compute(sched, vgraph);
+    if (st != GGML_STATUS_SUCCESS) {
+        err = "verify graph compute failed with status " + std::to_string((int) st);
+        return false;
+    }
+    if (prof) {
+        NYALA_LOG("[profile] verify tokens=%d pos=%d bucket=%d graph_compute=%.2f ms", n_tokens, n_past, bucket, now_ms() - tc0);
+    }
+    n_past += n_tokens;
+    return true;
+}
+
+bool Engine::logits_row(int row, int n_vocab, float* out) const {
+    if (!v_logits || !out || row < 0 || n_vocab <= 0) return false;
+    const int64_t total = v_logits->ne[0] * v_logits->ne[1];
+    if ((int64_t) row * n_vocab + n_vocab > total) return false;
+    ggml_backend_tensor_get(v_logits, out, (size_t) row * (size_t) n_vocab * sizeof(float), (size_t) n_vocab * sizeof(float));
     return true;
 }
 

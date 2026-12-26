@@ -188,12 +188,62 @@ on `--device cuda` ("device budget too small") and falls back to CPU on
 the requested KV type (and q8_0 as a near-f16 fallback) over lowering layers or
 using q4_0; a 512 MiB margin is reserved instead of modeling compute buffers.
 
+### 3e. Greedy n-gram speculative decoding (issue #19)
+
+`bench -p <prompt> -n 96 --temp 0 --spec 8 --json`, median of 5 interleaved
+runs (Granite: 3 runs), ctx 1024, batch 256. "accept" = accepted drafts /
+drafted tokens; target model only (no draft model).
+
+| model | device | prompt | spec off tg tok/s | spec on tg tok/s | ratio | accept |
+|---|---|---|---:|---:|---:|---:|
+| Qwen3-0.6B Q4 | CUDA | number sequence | 217.2 | 614.4 | 2.83x | 1.000 |
+| Qwen3-0.6B Q4 | CUDA | repeated code | 220.2 | 597.7 | 2.71x | 1.000 |
+| Qwen3-0.6B Q4 | CUDA | prose (self-repeating) | 188.6 | 341.2 | 1.81x | 0.924 |
+| Qwen3-0.6B Q4 | CPU | number sequence | 100.7 | 249.1 | 2.47x | 1.000 |
+| Granite 3B-A800M | CUDA | repeated code | 203.7 | 640.9 | 3.15x | 1.000 |
+
+Tuning on repeated code (CUDA, 3 runs each): draft length 4 -> 566.7 tok/s,
+8 -> 597.7, 16 -> 590.0; `--spec-min-match 2` with length 8 -> 597.4. On CPU
+with the number sequence, length 16 -> 292.9 tok/s vs 95.4 without. Draft
+length 8 and suffix match 3 are good defaults.
+
+`tests/spec_decode.py` checks: CPU greedy text with `--spec 8` and with
+`--spec 4 --spec-min-match 2` is exact on repeated code and number prompts; CUDA
+is exact on those copy-heavy prompts; context-boundary generation (`-c 256
+-n 200`) matches exactly and does not fail when the verify batch no longer fits
+(falls back to single-token decode); bench speedup on the number prompt is
+2.29-3.00x across CPU/CUDA in the test run; `serve --spec 8` returns text equal
+to the CLI and the prefix cache still reports cached tokens after a speculative
+request.
+
+Numerical note: the verify batch (`spec_max+1` tokens) has a different shape
+from the single-token decode graph, so its logits differ by tiny rounding. On
+prose, after 126 matched characters the CPU greedy run with `--spec 4
+--spec-min-match 2` flipped a near tie (`Republic of France` vs `French
+Republic`), and a CUDA run with `--spec 8` flipped after 64 chars; copy-heavy
+prompts match exactly on CPU and CUDA. Draft lookup scans at most the last
+1024 tokens; batches are padded to `spec_max+1`, so a short draft still pays
+the full verify size. Sampled requests (`temperature > 0`) ignore `--spec`.
+
+### 3f. Prefill batch-size sweep
+
+`bench pp256/tg64`, Qwen3-0.6B Q4, median of 3 per batch size:
+
+| device | b=64 | b=128 | b=256 | b=512 | b=1024 |
+|---|---:|---:|---:|---:|---:|
+| CUDA pp | 6970 | 9209 | 12465 | 12406 | 12691 |
+| CPU pp | 738 | 726 | 747 | 744 | 741 |
+| Granite CUDA pp | 3189 | 4422 | 6503 | 5922 | 6076 |
+
+Decode is flat across batch sizes (CUDA 201-215, CPU 86-92). The CLI default
+was raised from 128 to 256 (commit 064ebcc).
+
 ## 4. Correctness vs llama.cpp
 
 Method: `tests/verify.py` (greedy 24 tokens; last-prompt-token logits via
 `build/ref_logits.exe`, both engines on the same runtime DLLs; CPU reference
 runs with the model restricted to the CPU device).
-Latest run: `tests/results/20261226_210810/` (5 PASS, 5 INFO, 0 FAIL, 0 WARN).
+Latest run: `tests/results/20261226_230552/` (5 PASS, 5 INFO, 0 FAIL, 0 WARN).
 
 | case | greedy text | logits max diff | KLD(llama ‖ nyala) | argmax | status |
 |---|---|---:|---:|---|---|
