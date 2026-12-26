@@ -1,30 +1,46 @@
 #!/usr/bin/env bash
 # Build nyala with the project-local MinGW-w64 toolchain (w64devkit).
+# Compiles each source file to build/obj/ in parallel and only recompiles
+# objects that are older than their source or nyala.h.
 # Usage: scripts/build.sh [output.exe]
 set -euo pipefail
 ENG="$(cd "$(dirname "$0")/.." && pwd)"
 CXX="${CXX:-$ENG/toolchain/w64devkit/bin/g++.exe}"
 OUT="${1:-$ENG/build/nyala.exe}"
-mkdir -p "$ENG/build"
+OBJ="$ENG/build/obj"
+mkdir -p "$ENG/build" "$OBJ"
 
 if [ ! -x "$CXX" ]; then
     echo "error: compiler not found at $CXX" >&2
     exit 1
 fi
 
-"$CXX" -O2 -std=c++17 \
-    -finput-charset=UTF-8 -fno-strict-aliasing \
-    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
-    -I "$ENG/reference/llama_b13656_mix/ggml_include" \
-    -I "$ENG/reference/llama_b13656_mix/include" \
-    -I "$ENG/src" \
-    "$ENG/src/ggml_env.cpp" \
-    "$ENG/src/model.cpp" \
-    "$ENG/src/tokenizer.cpp" \
-    "$ENG/src/engine.cpp" \
-    "$ENG/src/serve.cpp" \
-    "$ENG/src/main.cpp" \
-    -o "$OUT" \
+CXXFLAGS=(-O2 -std=c++17 -finput-charset=UTF-8 -fno-strict-aliasing
+          -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
+          -I "$ENG/reference/llama_b13656_mix/ggml_include"
+          -I "$ENG/reference/llama_b13656_mix/include"
+          -I "$ENG/src")
+SRCS=(ggml_env.cpp model.cpp tokenizer.cpp engine.cpp serve.cpp main.cpp)
+
+JOBS="${NYALA_BUILD_JOBS:-4}"
+declare -a PIDS=()
+declare -a OBJS=()
+for s in "${SRCS[@]}"; do
+    src="$ENG/src/$s"
+    obj="$OBJ/${s%.cpp}.o"
+    OBJS+=("$obj")
+    if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ] || [ "$ENG/src/nyala.h" -nt "$obj" ]; then
+        "$CXX" "${CXXFLAGS[@]}" -c "$src" -o "$obj" &
+        PIDS+=($!)
+        if [ "${#PIDS[@]}" -ge "$JOBS" ]; then
+            wait "${PIDS[0]}"
+            PIDS=("${PIDS[@]:1}")
+        fi
+    fi
+done
+for pid in "${PIDS[@]}"; do wait "$pid"; done
+
+"$CXX" "${OBJS[@]}" -o "$OUT" \
     -L "$ENG/runtime/ggml" -lllama -lggml -lggml-base \
     -lws2_32 \
     -static-libgcc -static-libstdc++
