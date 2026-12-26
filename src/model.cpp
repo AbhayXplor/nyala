@@ -14,7 +14,7 @@
 
 namespace nyala {
 
-const char* version() { return "0.1.0-dev"; }
+const char* version() { return "0.2.0-dev"; }
 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
