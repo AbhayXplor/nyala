@@ -52,6 +52,10 @@ struct GgmlEnv {
     ggml_backend_buffer_type_t buft = nullptr;
     bool gpu = false;
     int n_threads = 8;
+    // Persistent CPU thread pool (attached through ggml-cpu proc addresses).
+    // Without it ggml creates and destroys a thread pool on every graph compute.
+    ggml_threadpool_t pool = nullptr;
+    void* pool_free_fn = nullptr;
 };
 
 std::string default_ggml_dir(const char* argv0);

@@ -78,6 +78,30 @@ static void set_threads_for(ggml_backend_dev_t dev, ggml_backend_t be, int n_thr
     if (fn) fn(be, n_threads);
 }
 
+// Create a persistent CPU thread pool and attach it to the CPU backend.
+// ggml's default is a disposable pool per graph compute (thread create/join on
+// every token). NYALA_CPU_POOL=0 disables this; NYALA_CPU_POLL=N sets the poll
+// level (default comes from ggml_threadpool_params_default).
+static void attach_cpu_threadpool(ggml_backend_dev_t dev, ggml_backend_t be, GgmlEnv& env, int n_threads) {
+    if (const char* dis = getenv("NYALA_CPU_POOL")) {
+        if (strcmp(dis, "0") == 0) return;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg) return;
+    auto new_fn = (ggml_threadpool_t (*)(ggml_threadpool_params*)) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
+    auto set_fn = (void (*)(ggml_backend_t, ggml_threadpool_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+    auto free_fn = (void (*)(ggml_threadpool_t)) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
+    if (!new_fn || !set_fn || !free_fn) return;
+    ggml_threadpool_params p = ggml_threadpool_params_default(n_threads);
+    if (const char* poll = getenv("NYALA_CPU_POLL")) p.poll = (uint32_t) atoi(poll);
+    ggml_threadpool_t pool = new_fn(&p);
+    if (!pool) return;
+    set_fn(be, pool);
+    if (getenv("NYALA_DEBUG")) fprintf(stderr, "[debug] cpu threadpool attached: %d threads, poll=%u\n", n_threads, p.poll);
+    env.pool = pool;
+    env.pool_free_fn = (void*) free_fn;
+}
+
 bool env_init(GgmlEnv& env, const std::string& dir, const std::string& device, int n_threads, std::string& err) {
     env.ggml_dir = dir;
     env.n_threads = n_threads > 0 ? n_threads : 8;
@@ -149,7 +173,10 @@ bool env_init(GgmlEnv& env, const std::string& dir, const std::string& device, i
         err = "backend device has no default buffer type";
         return false;
     }
-    if (!env.gpu) set_threads_for(chosen, env.backend, env.n_threads);
+    if (!env.gpu) {
+        set_threads_for(chosen, env.backend, env.n_threads);
+        attach_cpu_threadpool(chosen, env.backend, env, env.n_threads);
+    }
 
     if (env.gpu && cpu) {
         env.cpu_backend = ggml_backend_dev_init(cpu, nullptr);
@@ -166,6 +193,12 @@ void env_free(GgmlEnv& env) {
     env.backend = nullptr;
     env.dev = nullptr;
     env.buft = nullptr;
+    if (env.pool && env.pool_free_fn) {
+        auto free_fn = (void (*)(ggml_threadpool_t)) env.pool_free_fn;
+        free_fn(env.pool);
+    }
+    env.pool = nullptr;
+    env.pool_free_fn = nullptr;
 }
 
 }  // namespace nyala

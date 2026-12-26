@@ -537,14 +537,20 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
             ggml_backend_tensor_set(mask, mask_host.data(), 0, mask_host.size() * sizeof(float));
         }
 
+        const bool prof = getenv("NYALA_PROFILE") != nullptr;
+        const double tc0 = prof ? now_ms() : 0.0;
         const ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
         if (st != GGML_STATUS_SUCCESS) {
             err = "graph compute failed with status " + std::to_string((int) st);
             return false;
         }
+        const double tc1 = prof ? now_ms() : 0.0;
 
         logits_last.resize(hp.n_vocab);
         ggml_backend_tensor_get(logits, logits_last.data(), 0, (size_t) hp.n_vocab * sizeof(float));
+        if (prof) {
+            NYALA_LOG("[profile] prefill tokens=%d bucket=%d graph_compute=%.2f ms output_get=%.2f ms", n_tokens, bucket, tc1 - tc0, now_ms() - tc1);
+        }
         n_past += n_tokens;
         return true;
     }
@@ -619,14 +625,20 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         ggml_backend_tensor_set(d_mask, mask_host.data(), 0, mask_host.size() * sizeof(float));
     }
 
+    const bool prof = getenv("NYALA_PROFILE") != nullptr;
+    const double tc0 = prof ? now_ms() : 0.0;
     const ggml_status st = ggml_backend_sched_graph_compute(sched, dgraph);
     if (st != GGML_STATUS_SUCCESS) {
         err = "decode graph compute failed with status " + std::to_string((int) st);
         return false;
     }
+    const double tc1 = prof ? now_ms() : 0.0;
 
     logits_last.resize(hp.n_vocab);
     ggml_backend_tensor_get(d_logits, logits_last.data(), 0, (size_t) hp.n_vocab * sizeof(float));
+    if (prof) {
+        NYALA_LOG("[profile] decode pos=%d bucket=%d graph_compute=%.2f ms output_get=%.2f ms", n_past, bucket, tc1 - tc0, now_ms() - tc1);
+    }
     n_past += 1;
     return true;
 }
