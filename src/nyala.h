@@ -143,6 +143,8 @@ std::vector<std::string> gguf_discover_shards(const std::string& path);
 bool gguf_total_tensor_bytes(const std::vector<std::string>& shards, size_t& total, std::string& err);
 bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& err);
 void model_free(Model& m);
+// Largest KV context (multiple of 256, max 32768) that fits in free device memory.
+int model_auto_ctx(const Model& m, const GgmlEnv& env);
 bool model_validate(const Model& m, std::string& err);
 std::string model_summary(const Model& m);
 
