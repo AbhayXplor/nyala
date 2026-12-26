@@ -97,6 +97,31 @@ int sample_token(const float* logits, int n_vocab, const SamplerCfg& cfg, const 
 
 static int pad_up(int v, int a) { return (v + a - 1) / a * a; }
 
+// Orthonormal Sylvester Hadamard matrix (entries +-1/sqrt(n)), symmetric and
+// orthogonal: H H^T = I. Returns n*n row-major floats.
+static std::vector<float> hadamard_matrix(int n) {
+    std::vector<float> h(1, 1.0f);
+    for (int m = 1; m < n; m *= 2) {
+        std::vector<float> next((size_t) 4 * m * m);
+        for (int r = 0; r < 2 * m; ++r) {
+            for (int c = 0; c < 2 * m; ++c) {
+                const float s = ((r < m) == (c < m)) ? 1.0f : -1.0f;
+                next[(size_t) r * 2 * m + c] = s * h[(size_t) (r % m) * m + (c % m)];
+            }
+        }
+        h.swap(next);
+    }
+    const float inv = 1.0f / std::sqrt((float) n);
+    for (float& v : h) v *= inv;
+    return h;
+}
+
+// Rotation block size: head dims that are a power of two in [64, 512].
+static int rot_size(int d) {
+    if (d < 64 || d > 512) return 0;
+    return (d & (d - 1)) == 0 ? d : 0;
+}
+
 // ---------------------------------------------------------------------------
 // Graph helpers
 // ---------------------------------------------------------------------------
@@ -153,6 +178,24 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     q = ggml_rope_ext(ctx, q, b.inp_pos, nullptr, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
     k = ggml_rope_ext(ctx, k, b.inp_pos, nullptr, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
 
+    // Quantized KV rotation: rotate Q/K with one orthonormal Hadamard matrix and
+    // V with another (unrotated again after attention). The same matrix per
+    // layer lives on the device that owns the layer's KV cache.
+    if (b.e->kv_rot_eff) {
+        const bool on_gpu = b.e->env->gpu && il < (int) m.layer_dev.size() && m.layer_dev[il] == 1;
+        ggml_tensor* hk = on_gpu ? b.e->rot_hk : (b.e->env->gpu ? b.e->rot_hk_cpu : b.e->rot_hk);
+        ggml_tensor* hv = on_gpu ? b.e->rot_hv : (b.e->env->gpu ? b.e->rot_hv_cpu : b.e->rot_hv);
+        auto rotate = [&](ggml_tensor* t, ggml_tensor* H, int64_t d, int64_t nh, int64_t nt) -> ggml_tensor* {
+            ggml_tensor* t2 = ggml_reshape_2d(ctx, t, d, nh * nt);  // one column per head vector
+            ggml_tensor* r = ggml_mul_mat(ctx, H, t2);
+            ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+            return ggml_reshape_3d(ctx, r, d, nh, nt);
+        };
+        q = rotate(q, hk, hd, n_head, n_tokens);
+        k = rotate(k, hk, hd, n_kv_heads, n_tokens);
+        v = rotate(v, hv, hdv, n_kv_heads, n_tokens);
+    }
+
     ggml_tensor* k_cache = b.e->kv_k[(size_t) il];  // [n_embd_k, n_ctx_pad] F16/Q8_0/Q4_0
     ggml_tensor* v_cache = b.e->kv_v[(size_t) il];  // [n_embd_v, n_ctx_pad] F16/Q8_0/Q4_0
 
@@ -195,6 +238,15 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
         ggml_tensor* vt = ggml_cont(ctx, ggml_transpose(ctx, vall));  // [n_kv, hdv, kv_heads]
         ggml_tensor* kqv = ggml_mul_mat(ctx, vt, kq);                  // [hdv, n_tokens, n_head]
         o = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)), hdv * n_head, n_tokens);
+    }
+
+    if (b.e->kv_rot_eff) {
+        const bool on_gpu = b.e->env->gpu && il < (int) m.layer_dev.size() && m.layer_dev[il] == 1;
+        ggml_tensor* hv = on_gpu ? b.e->rot_hv : (b.e->env->gpu ? b.e->rot_hv_cpu : b.e->rot_hv);
+        ggml_tensor* o2 = ggml_reshape_2d(ctx, o, hdv, n_head * n_tokens);
+        ggml_tensor* r = ggml_mul_mat(ctx, hv, o2);
+        ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+        o = ggml_reshape_2d(ctx, r, hdv * n_head, n_tokens);
     }
 
     ggml_tensor* out = ggml_mul_mat(ctx, wo, o);
@@ -480,6 +532,67 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
         }
     }
 
+    // ----- orthogonal Hadamard rotation constants for quantized KV caches -----
+    kv_rot_eff = false;
+    kv_rot_k = 0;
+    kv_rot_v = 0;
+    {
+        const int rk = rot_size((int) hp.head_dim);
+        const int rv = rot_size((int) hp.head_dim_v);
+        if (kv_rot && kv_quant) {
+            if (rk > 0 && rv > 0 && (int) hp.head_dim == rk && (int) hp.head_dim_v == rv) {
+                kv_rot_k = rk;
+                kv_rot_v = rv;
+                kv_rot_eff = true;
+                const size_t hk_bytes = (size_t) rk * rk * sizeof(float);
+                const size_t hv_bytes = (size_t) rv * rv * sizeof(float);
+                const size_t off_v = (hk_bytes + 63) / 64 * 64;
+                const size_t total = off_v + hv_bytes;
+                rot_ctx = ggml_init({ggml_tensor_overhead() * 16 + 1024, nullptr, true});
+                if (!rot_ctx) {
+                    err = "ggml_init failed for KV rotation";
+                    return false;
+                }
+                rot_hk = ggml_new_tensor_2d(rot_ctx, GGML_TYPE_F32, rk, rk);
+                rot_hv = ggml_new_tensor_2d(rot_ctx, GGML_TYPE_F32, rv, rv);
+                ggml_format_name(rot_hk, "rot.hk");
+                ggml_format_name(rot_hv, "rot.hv");
+                const std::vector<float> hk_data = hadamard_matrix(rk);
+                const std::vector<float> hv_data = hadamard_matrix(rv);
+                auto alloc_pair = [&](ggml_backend_buffer_type_t bt, ggml_backend_buffer_t& buf, ggml_tensor* tk, ggml_tensor* tv) -> bool {
+                    buf = ggml_backend_buft_alloc_buffer(bt, total);
+                    if (!buf) return false;
+                    uint8_t* base_p = (uint8_t*) ggml_backend_buffer_get_base(buf);
+                    if (ggml_backend_tensor_alloc(buf, tk, base_p) != GGML_STATUS_SUCCESS) return false;
+                    if (ggml_backend_tensor_alloc(buf, tv, base_p + off_v) != GGML_STATUS_SUCCESS) return false;
+                    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    return true;
+                };
+                if (!alloc_pair(env.buft, rot_buf, rot_hk, rot_hv)) {
+                    err = "failed to allocate KV rotation buffer";
+                    return false;
+                }
+                ggml_backend_tensor_set(rot_hk, hk_data.data(), 0, hk_data.size() * sizeof(float));
+                ggml_backend_tensor_set(rot_hv, hv_data.data(), 0, hv_data.size() * sizeof(float));
+                if (env.gpu) {
+                    rot_hk_cpu = ggml_new_tensor_2d(rot_ctx, GGML_TYPE_F32, rk, rk);
+                    rot_hv_cpu = ggml_new_tensor_2d(rot_ctx, GGML_TYPE_F32, rv, rv);
+                    ggml_format_name(rot_hk_cpu, "rot.hk_cpu");
+                    ggml_format_name(rot_hv_cpu, "rot.hv_cpu");
+                    if (!alloc_pair(env.cpu_buft, rot_buf_cpu, rot_hk_cpu, rot_hv_cpu)) {
+                        err = "failed to allocate CPU KV rotation buffer";
+                        return false;
+                    }
+                    ggml_backend_tensor_set(rot_hk_cpu, hk_data.data(), 0, hk_data.size() * sizeof(float));
+                    ggml_backend_tensor_set(rot_hv_cpu, hv_data.data(), 0, hv_data.size() * sizeof(float));
+                }
+                NYALA_LOG("[kv-rot] on: head_dim %d/%d (kv=%s/%s)", rk, rv, ggml_type_name(kv_type_k), ggml_type_name(kv_type_v));
+            } else {
+                NYALA_LOG("[kv-rot] disabled: head_dim %u/%u cannot be rotated (need power of two in 64..512)", hp.head_dim, hp.head_dim_v);
+            }
+        }
+    }
+
     ggml_backend_t bes[2];
     int nb = 0;
     bes[nb++] = env.backend;
@@ -532,6 +645,22 @@ void Engine::free() {
     kv_k.clear();
     kv_v.clear();
     n_past = 0;
+    kv_rot_eff = false;
+    kv_rot_k = 0;
+    kv_rot_v = 0;
+    if (rot_buf) {
+        ggml_backend_buffer_free(rot_buf);
+        rot_buf = nullptr;
+    }
+    if (rot_buf_cpu) {
+        ggml_backend_buffer_free(rot_buf_cpu);
+        rot_buf_cpu = nullptr;
+    }
+    if (rot_ctx) {
+        ggml_free(rot_ctx);
+        rot_ctx = nullptr;
+    }
+    rot_hk = rot_hv = rot_hk_cpu = rot_hv_cpu = nullptr;
 }
 
 bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_last, std::string& err) {

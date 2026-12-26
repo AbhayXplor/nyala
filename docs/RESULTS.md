@@ -102,6 +102,42 @@ quarters KV). Logits vs llama.cpp with the same KV type, greedy argmax:
   This matches the known result that q4_0 K loses quality without a Hadamard
   rotation; q8_0 is the recommended quantized type.
 
+### 3b. Hadamard rotation for quantized KV (issue #28)
+
+Qwen3-0.6B Q4_K_M, prompt "The capital of France is", greedy 24 tokens.
+`KLD vs f16 ref` compares the last-prompt-token logits with llama.cpp's f16
+KV reference on the same device; `llama q4_0` is llama.cpp's own q4_0 KV run.
+
+| device | KV | rot | KLD vs f16 ref | text start |
+|---|---|---|---:|---|
+| CUDA | f16 | auto off | 0.0165 | Paris. The capital of France is also ... |
+| CUDA | q8_0 | off | 0.0331 | Paris. The capital of France is also the Republic... |
+| CUDA | q8_0 | on | 0.0184 | Paris. The capital of France is also the country... |
+| CUDA | q4_0 | off | 3.83 | the largest city in France... |
+| CUDA | q4_0 | on | 5.55 | a place where the government ... |
+| CPU | q8_0 | off | 0.0676 | Paris. The capital of France is also the country... |
+| CPU | q8_0 | on | 0.0206 | Paris. The capital of France is also the Republic... |
+| CPU | q4_0 | off | 3.07 | a city of the world... |
+| CPU | q4_0 | on | 2.12 | the capital of France, and ... |
+
+Reference llama.cpp runs: q8_0 KLD vs f16 ref 0.0158 (CUDA) / 0.0221 (CPU);
+q4_0 KLD vs f16 ref 5.91 (CUDA) / 3.93 (CPU). So q4_0 is lossy in llama.cpp
+too; rotation helps nyala q4_0 match llama q4_0 on CUDA (KLD 0.82 -> 0.25
+between the two q4_0 runs) but does not make q4_0 a quality choice.
+
+Speed cost of rotation (`bench` pp256/tg64, q8_0 KV, median of 5 interleaved
+runs, Qwen3-0.6B Q4_K_M):
+
+| device | rot off pp / tg | rot on pp / tg |
+|---|---|---|
+| CPU | 757.5 / 88.1 | 716.8 / 87.7 |
+| CUDA | 11473 / 201.8 | 11002 / 201.7 |
+
+Decode is unchanged inside noise. Prefill runs 4-5% lower with rotation on,
+with overlapping run ranges; the F32 Hadamard matmuls are the likely cost.
+Granite MoE (head_dim 64) also loads and runs with q8_0 KV on CPU, CUDA, and
+split offload (`-ngl 10`).
+
 ## 4. Correctness vs llama.cpp
 
 Method: `tests/verify.py` (greedy 24 tokens; last-prompt-token logits via
