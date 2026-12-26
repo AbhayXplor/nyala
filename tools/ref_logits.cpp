@@ -39,6 +39,9 @@ int main(int argc, char** argv) {
     cp.n_ubatch = 64;
     cp.n_threads = n_threads;
     cp.n_threads_batch = n_threads;
+    // With ngl == 0, make sure host-weight matmuls are not offloaded to the GPU
+    // (llama.cpp op-offload would otherwise use CUDA for "CPU" reference runs).
+    cp.op_offload = (ngl != 0);
     if (const char* fa = getenv("REF_FA")) {
         cp.flash_attn_type = atoi(fa) ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
