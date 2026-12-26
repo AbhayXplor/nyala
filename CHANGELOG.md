@@ -3,6 +3,10 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Hadamard rotation for quantized KV caches (`--kv-rot on|off`, default on
+  when KV is quantized): Q/K rotated after RoPE, V rotated before the cache
+  write, attention output unrotated before `wo`, with per-device F32
+  orthogonal matrices and the `GGML_HINT_SRC0_IS_HADAMARD` mul_mat hint (#28).
 - Partial GPU offload: `-ngl/--n-gpu-layers N` places the last N layer units
   on the GPU; `--n-cpu-moe N` / `--cpu-moe` keep routed expert tensors on CPU
   while attention stays on GPU. Per-layer KV placement, separate GPU/CPU

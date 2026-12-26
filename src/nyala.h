@@ -227,6 +227,21 @@ struct Engine {
     size_t kv_gpu_bytes = 0;
     size_t kv_cpu_bytes = 0;
 
+    // Orthogonal Hadamard rotation for quantized KV caches. Enabled by default
+    // when the KV cache is quantized; keeps attention results unchanged while
+    // spreading outliers so low-bit KV quantization loses less quality.
+    int kv_rot = 1;           // 1 = rotate when KV is quantized (auto), 0 = off
+    bool kv_rot_eff = false;  // enabled for this engine instance
+    int kv_rot_k = 0;         // Q/K rotation size (0 = disabled)
+    int kv_rot_v = 0;         // V/O rotation size
+    ggml_context* rot_ctx = nullptr;
+    ggml_backend_buffer_t rot_buf = nullptr;      // GPU-side rotation constants (or CPU in CPU mode)
+    ggml_backend_buffer_t rot_buf_cpu = nullptr;  // CPU-side rotation constants for CPU-resident layers
+    ggml_tensor* rot_hk = nullptr;
+    ggml_tensor* rot_hv = nullptr;
+    ggml_tensor* rot_hk_cpu = nullptr;
+    ggml_tensor* rot_hv_cpu = nullptr;
+
     ggml_backend_sched_t sched = nullptr;
     double kv_alloc_ms = 0.0;
 
@@ -278,6 +293,7 @@ struct ServeOptions {
     int n_cpu_moe = 0;
     ggml_type kv_type_k = GGML_TYPE_F16;
     ggml_type kv_type_v = GGML_TYPE_F16;
+    int kv_rot = 1;  // 1 = rotate quantized KV (auto), 0 = off
 };
 int serve_run(const ServeOptions& o);
 

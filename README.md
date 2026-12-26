@@ -15,10 +15,10 @@ Status: `0.2.0-dev` (early development, private preview). Windows x64 build with
 the project-local MinGW toolchain; tested on one laptop (RTX 4060 Laptop 8 GB,
 i7-13620H, 64 GB RAM). Other hardware is not tested yet.
 
-Roadmap: partial GPU offload and KV cache quantization are in (see below); next
-are an expert cache in VRAM, mmap zero-copy loading, a standalone tokenizer,
-more architectures, and a concurrent API. See the GitHub issues and
-milestones.
+Roadmap: partial GPU offload, KV cache quantization, KV rotation, a server
+prefix cache and the auto-fit planner are in (see below); next are an expert
+cache in VRAM, mmap zero-copy loading, a standalone tokenizer, more
+architectures, and a concurrent API. See the GitHub issues and milestones.
 
 ## Supported models
 
@@ -122,6 +122,7 @@ Options:
 | `--n-cpu-moe N`, `--cpu-moe` | keep routed experts of the first N layers (or all layers) on CPU; attention and shared experts stay on GPU |
 | `--flash-attn on\|off` | flash attention (`ggml_flash_attn_ext`) or manual softmax attention (default on) |
 | `--kv-type T`, `--kv-k T`, `--kv-v T` | KV cache type `f16` (default), `q8_0` or `q4_0`; `--kv-type` sets both sides |
+| `--kv-rot on\|off` | orthogonal Hadamard rotation for quantized KV caches (default `on`; applies only when KV is quantized) |
 | `--logits-out FILE` | dump last-prompt-token logits (u32 count + f32[n]) |
 | `--bench-tokens N` | synthetic prompt length for `bench` when `-p` is omitted (default 256) |
 | `--json` | machine-readable stats |
@@ -153,8 +154,11 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
   (`--kv-type`), where `n_ctx_pad` is `n_ctx` rounded up to 256. The batch
   writes rows with `ggml_set_rows` using an index input tensor; attention reads
   a view padded to 256-token buckets. q8_0 halves and q4_0 quarters KV memory;
-  quantized KV needs flash attention (q8_0 is the recommended type, q4_0 can
-  change outputs).
+  quantized KV needs flash attention (q8_0 is the recommended type). For
+  quantized caches, Q/K are rotated with an orthonormal Hadamard matrix after
+  RoPE, V is rotated before the cache write, and the attention output is
+  unrotated again (`--kv-rot on` by default). The transform is orthogonal, so
+  attention is unchanged in exact math; it spreads outliers before quantization.
 * **Partial offload:** weights are placed per tensor. `-ngl` puts the last N
   layer units on GPU (blocks plus the output head; token embeddings stay on
   CPU), and `--n-cpu-moe` keeps routed expert tensors of the first N layers on
@@ -206,6 +210,12 @@ Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
 * KV quantization: q8_0 cuts Qwen3 KV at ctx 1024 from 112 to 60 MiB with the
   same greedy text and KLD 0.012 vs llama.cpp (q8_0 also there); q4_0 cuts it to
   32 MiB but changed the argmax in our test, so q8_0 is the safe choice.
+* KV rotation: with q8_0 KV, KLD vs the f16 reference dropped from 0.033 to
+  0.018 (CUDA) and 0.068 to 0.021 (CPU) on Qwen3-0.6B, and the CPU greedy text
+  now matches the f16 run; decode speed is unchanged inside noise (87.7 vs 88.1
+  CPU, 201.7 vs 201.8 CUDA). q4_0 KV stays lossy for both nyala and llama.cpp
+  (llama q4_0 itself: KLD 3.9 CPU / 5.9 CUDA vs f16); rotation moved nyala
+  closer to llama q4_0 on CUDA (KLD 0.82 -> 0.25).
 
 Correctness against llama.cpp (`tests/verify.py`, 24 greedy tokens and
 last-prompt-token logits; latest run `tests/results/20261226_210810`:
@@ -228,7 +238,7 @@ last-prompt-token logits; latest run `tests/results/20261226_210810`:
 * Dense partial offload saves VRAM but loses speed; an expert cache in VRAM
   (issue #12) and an auto-fit planner (issue #11) are the next memory features.
 * Quantized KV needs flash attention, and CUDA needs matching K/V types; q4_0
-  KV can change outputs (use q8_0).
+  KV remains lossy even with rotation and can change outputs (use q8_0).
 * Tokenizer and chat template still come from `llama.dll` vocabulary code; the
   goal is an own BPE/SPM tokenizer + template engine (issues #13, #16).
 * CPU weights are copied into a buffer; mmap zero-copy is not implemented yet
