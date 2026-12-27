@@ -461,6 +461,12 @@ static std::string job_json_lite(const ImageJob& j, const std::string& status_ur
 // requests stay responsive while an image generates. The image server queues
 // concurrent image jobs itself; lazy server startup is serialized in
 // image_server_ensure().
+static CRITICAL_SECTION g_engine_cs;
+static bool g_engine_cs_init = []() {
+    InitializeCriticalSection(&g_engine_cs);
+    return true;
+}();
+
 static Reply handle_image(ServeState& S, const std::string& path, const std::string& body) {
     JVal req;
     JParser p(body);
@@ -502,6 +508,13 @@ static Reply handle_image(ServeState& S, const std::string& path, const std::str
     else if (const JVal* v2 = req.get("guidance_scale"); v2 && v2->type == JVal::NUM) ir.cfg_scale = (float) v2->n;
     if (const JVal* v = req.get("seed"); v && v->type == JVal::NUM) ir.seed = (int) v->n;
     if (const JVal* v = req.get("strength"); v && v->type == JVal::NUM) ir.strength = (float) v->n;
+    if (const JVal* v = req.get("sampler"); v && v->type == JVal::STR) ir.sampler = v->s;
+    else if (const JVal* v2 = req.get("sample_method"); v2 && v2->type == JVal::STR) ir.sampler = v2->s;
+    else if (const JVal* v3 = req.get("sampling_method"); v3 && v3->type == JVal::STR) ir.sampler = v3->s;
+    if (const JVal* v = req.get("scheduler"); v && v->type == JVal::STR) ir.scheduler = v->s;
+    if (const JVal* v = req.get("flow_shift"); v && v->type == JVal::NUM) ir.flow_shift = (float) v->n;
+    if (const JVal* v = req.get("distilled_guidance"); v && v->type == JVal::NUM) ir.distilled_guidance = (float) v->n;
+    if (const JVal* v = req.get("clip_skip"); v && v->type == JVal::NUM) ir.clip_skip = (int) v->n;
     if (ir.width < 0 || ir.height < 0 || ir.width > 4096 || ir.height > 4096) return make_error(400, "width and height must be 1..4096");
     if (ir.steps < 0 || ir.steps > 1000) return make_error(400, "steps must be 1..1000");
     if (const JVal* v = req.get("output_format"); v && v->type == JVal::STR) ir.output_format = v->s;
@@ -546,7 +559,7 @@ static Reply handle_image(ServeState& S, const std::string& path, const std::str
     ImageJob job;
     std::string err;
     const double t0 = now_ms();
-    if (!image_generate(S.img, ir, job, err)) return make_error(500, err);
+    if (!image_generate(S.img, ir, job, err)) return make_error(err.find("HTTP 400") != std::string::npos ? 400 : 500, err);
     const long long created = (long long) time(nullptr);
     if (async) {
         Reply r;
@@ -597,7 +610,7 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
         }
         r.body = "{\"version\":\"" + json_escape(version()) + "\",\"text_model\":\"" + json_escape(S.model_id) + "\",\"device\":\"" + json_escape(ggml_backend_dev_name(S.env.dev)) +
                  "\",\"context\":" + std::to_string(S.eng.n_ctx) + ",\"models_dir\":\"" + json_escape(S.img.models_dir) + "\",\"image\":{\"running\":" + (running ? "true" : "false") +
-                 ",\"url\":\"" + json_escape(img_url) + "\",\"recipes\":" + image_recipes_json(S.img.models_dir) + "}}";
+                 ",\"url\":\"" + json_escape(img_url) + "\",\"idle_ttl_s\":" + std::to_string(S.img.idle_ttl) + ",\"recipes\":" + image_recipes_json(S.img.models_dir) + "}}";
         return r;
     }
     if (path.rfind("/v1/jobs/", 0) == 0) {
@@ -626,6 +639,14 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
     }
     if (path != "/v1/completions" && path != "/v1/chat/completions") return make_error(404, "unknown endpoint: " + path);
     if (method != "POST") return make_error(405, "use POST for " + path);
+    // One Engine and one KV cache: text requests run one at a time. Health,
+    // model listing, system info and image routes do not take this lock.
+    struct EngineLock {
+        CRITICAL_SECTION& cs;
+        explicit EngineLock(CRITICAL_SECTION& c) : cs(c) { EnterCriticalSection(&cs); }
+        ~EngineLock() { LeaveCriticalSection(&cs); }
+    };
+    EngineLock eng_lock(g_engine_cs);
 
     JVal req;
     JParser p(body);
@@ -745,7 +766,7 @@ static bool send_all(SOCKET fd, const std::string& data) {
     return true;
 }
 
-struct ImageConn {
+struct Conn {
     ServeState* S = nullptr;
     SOCKET fd = INVALID_SOCKET;
     std::string method, path, body;
@@ -753,13 +774,15 @@ struct ImageConn {
 
 static void send_reply(SOCKET fd, const Reply& r);
 
-// Worker thread for image and job routes: handles the request, replies, closes.
-static DWORD WINAPI image_conn_thread(LPVOID arg) {
-    ImageConn* ic = (ImageConn*) arg;
-    Reply rep = handle_request(*ic->S, ic->fd, ic->method, ic->path, ic->body);
-    if (!rep.streamed) send_reply(ic->fd, rep);
-    closesocket(ic->fd);
-    delete ic;
+// One worker thread per connection. Text requests serialize on g_engine_cs;
+// health, model listing, system info and image routes answer immediately even
+// while a long text generation or image job is running.
+static DWORD WINAPI conn_thread(LPVOID arg) {
+    Conn* c = (Conn*) arg;
+    Reply rep = handle_request(*c->S, c->fd, c->method, c->path, c->body);
+    if (!rep.streamed) send_reply(c->fd, rep);
+    closesocket(c->fd);
+    delete c;
     return 0;
 }
 
@@ -804,6 +827,7 @@ int serve_run(const ServeOptions& o) {
     S.spec_min_match = o.spec_min_match;
     S.img.models_dir = o.models_dir;
     S.img.sd_dir = o.sd_dir;
+    S.img.idle_ttl = o.image_idle_ttl;
     const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
     if (!S.eng.init(S.model, S.env, ctx, err) || !S.eng.autotune(err)) {
         NYALA_LOG("error: %s", err.c_str());
@@ -893,18 +917,16 @@ int serve_run(const ServeOptions& o) {
                 const std::string body = data.size() > body_start ? data.substr(body_start) : std::string();
                 const size_t q = path.find('?');
                 if (q != std::string::npos) path = path.substr(0, q);
-                const bool image_route = (method == "POST" && (path == "/v1/images/generations" || path == "/v1/images/edits")) || path.rfind("/v1/jobs/", 0) == 0;
-                if (image_route) {
-                    // Hand the connection to a worker thread so the main loop keeps
-                    // serving text requests while an image job generates.
-                    ImageConn* ic = new ImageConn{&S, c, method, path, body};
-                    HANDLE th = CreateThread(nullptr, 0, image_conn_thread, ic, 0, nullptr);
-                    if (th) {
-                        CloseHandle(th);
-                        continue;  // thread owns c now
-                    }
-                    delete ic;
+                // Hand every non-OPTIONS request to a worker thread: the accept
+                // loop never blocks on inference. Text requests are serialized
+                // inside handle_request; other routes run concurrently.
+                Conn* conn = new Conn{&S, c, method, path, body};
+                HANDLE th = CreateThread(nullptr, 0, conn_thread, conn, 0, nullptr);
+                if (th) {
+                    CloseHandle(th);
+                    continue;  // the thread owns c now
                 }
+                delete conn;
                 rep = handle_request(S, c, method, path, body);
             }
         }

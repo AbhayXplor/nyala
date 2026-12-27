@@ -3,6 +3,23 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Image API latency: job polling drops from 200 ms to 20 ms for the first 3 s
+  (then 100 ms) and readiness polling from 150 ms to 40 ms. Same-GPU benchmark
+  (`bench/image_compete.py`, 3 reps): nyala API 512x512 wall 2.33 -> 1.96 s and
+  1024x1024 7.62 -> 7.14 s, matching direct sd-server (2.02 / 7.19 s); edit
+  4.15 -> 3.48 s (direct 3.55 s). Cold CLI ~= sd-cli within noise. Peak VRAM
+  5.27 / 6.55 GB vs 5.18 / 6.46 GB direct.
+- Cross-modal memory management: `--image-idle-ttl SEC` (default 300) unloads
+  image weights from VRAM/RAM after idle time; measured 5642 -> 1356 MiB after
+  an 8 s TTL, reload ~2 s. Qwen3-4B CUDA + image gen works in one server on
+  8 GB (1024x1024 8.2 s; 512x512 5.3 s with 3 GB used by text).
+- Server responsiveness: every connection runs on a worker thread; text
+  requests serialize on one engine lock. During a 1.66 s text generation
+  `/health`, `/v1/models`, `/v1/system` answered in 15-18 ms;
+  `tests/serve_concurrent.py` (2/2 pass), `serve_prefix.py cuda` PASS.
+- Image request sampling overrides: `sampler`, `scheduler`, `flow_shift`,
+  `distilled_guidance`, `clip_skip`. z-image-turbo recipe steps set to 9 and
+  its VAE URL fixed to a public Comfy-Org file (still not downloaded/tested).
 - Concurrent text + image serving: image and job routes in `serve` run on
   worker threads; lazy sd-server startup is serialized, and sd-server queues
   concurrent image jobs. A chat request answered in 0.15 s while a 768x768

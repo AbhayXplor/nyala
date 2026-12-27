@@ -117,6 +117,10 @@ OpenAI-style body:
 * `model` is optional; an unknown id returns 400. OpenAI names like `dall-e-3`
   and `gpt-image-1` are accepted and mapped to the default image recipe.
 * `n` is 1..4 (`batch_count` also accepted).
+* Optional sampling overrides, passed to the image backend: `sampler`
+  (`sample_method` / `sampling_method`), `scheduler`, `flow_shift`,
+  `distilled_guidance`, `clip_skip`. Recipe defaults apply when omitted.
+* `output_format` (`png`, `jpeg`, `webp`) and `negative_prompt` are supported.
 * `async: true` (or `background: true`) returns `202` at once:
 
   ```json
@@ -152,12 +156,23 @@ Same fields, plus an input image as base64, data URL or a local file path in
 * `nyala pull <recipe>` verifies file sizes and resumes partial downloads via
   `curl -C -` (`.part` files).
 * The text model stays resident in VRAM. sd-server loads image components on
-  demand and keeps the last selected recipe loaded. On small GPUs, plan VRAM
-  for both models; a 0.6B-4B text model plus FLUX.2 klein 4B Q4 fits in 8 GB.
-* Both share one API and one process lifetime. Image and job routes run on
-  worker threads: while an image generates (sync or async), the main loop keeps
-  serving text requests. Text requests themselves are still handled one at a
-  time (see issue #18). The image server queues concurrent image jobs.
+  demand and adapts to the free VRAM that is left (it offloads some weights to
+  RAM when needed).
+* `serve --image-idle-ttl SEC` (default 300, `<=0` never) passes
+  `--weight-residency-ttl` to sd-server: after SEC idle seconds the image
+  weights leave VRAM and RAM, so the text model can use that memory. The next
+  image request reloads them. Measured with a resident Qwen3-0.6B (1.36 GB on
+  GPU): 512x512 generation used 5.64 GB total VRAM; 10 s after an 8 s TTL, VRAM
+  returned to 1.36 GB; the next generation worked and took ~2 s more (4.1 s vs
+  2.1 s warm) for the reload.
+* Both share one API and one process lifetime. Every connection runs on a
+  worker thread: text requests serialize on one engine lock, while health,
+  model listing, system info and image routes answer immediately even during a
+  long text generation. The image server queues concurrent image jobs.
+* Cross-modal test on 8 GB: Qwen3-4B Q4 on CUDA (3.04 GB VRAM) plus image
+  generation in one `nyala serve` worked without errors. 1024x1024 took 8.2 s
+  (8.1 s generate, 5.1 GB total VRAM); 512x512 took 5.3 s (4.6 s generate)
+  because sd-server had less free VRAM and moved more weights through RAM.
 
 ## Measured on the RTX 4060 Laptop (8 GB), Dec 27 2026
 
@@ -172,6 +187,26 @@ Same fields, plus an input image as base64, data URL or a local file path in
 | `POST /v1/images/edits` with `mask` (inpaint) | 512x512, strength 0.75 | 2.3 s |
 | text chat while a 768x768 image generates (6 steps) | mixed in one server | chat 0.15 s; image 5.8 s; true overlap |
 | `tests/image_api.py` | 12 checks (text + image + edit + jobs + concurrency + errors) | 12/12 pass |
+| `tests/serve_concurrent.py` | control endpoints + queued text requests | 2/2 pass |
+| `tests/serve_prefix.py cuda` | text prefix cache after the threaded serve change | PASS |
+
+Fair same-GPU benchmark (`bench/image_compete.py`, 3 reps, medians, FLUX.2 klein
+4B Q4_0, 4 steps, text model idle on CPU so the GPU is free for image work):
+
+| Path | 512x512 wall | 1024x1024 wall | Edit 512 wall | Peak VRAM |
+| --- | --- | --- | --- | --- |
+| nyala API | 1.96 s | 7.14 s | 3.48 s | 5.27 / 6.55 GB |
+| sd-server direct | 2.02 s | 7.19 s | 3.55 s | 5.18 / 6.46 GB |
+| sd-server direct, model per request | 2.04 s | - | - | - |
+| nyala image CLI (cold, 2 reps) | 5.75 s | - | - | 5.18 GB |
+| sd-cli one-shot (cold, 2 reps) | 6.02 s | - | - | 4.65 GB |
+
+An earlier run before the poll-loop change gave nyala API 2.33 s (512) and
+7.62 s (1024): polling sd-server every 200 ms added 0.37-0.48 s per request.
+With 20 ms polling for the first 3 s (then 100 ms), Nyala matches direct
+sd-server within noise. Run-to-run noise on this laptop is about +-0.5 s for
+cold CLI runs. ComfyUI and other image engines were not measured (not
+installed); sd.cpp CLI/server is the reference engine.
 
 Quality spot checks: the watercolor lighthouse and the studio teapot keep
 coherent composition and text-prompt fidelity at 4 steps. The reference edit
@@ -187,6 +222,9 @@ sd.cpp CLI, ComfyUI and other engines) is still open; see issue #45.
 
 * Video generation is out of scope.
 * Windows only in this build (sd-server is launched with `CreateProcess`).
+* Cold `nyala image` starts sd-server first, so it is about equal to sd-cli
+  within noise; repeated calls benefit from the warm server only inside `serve`.
+* ComfyUI and other image engines were not benchmarked.
 * Only recipes validated here are listed; the full sd.cpp catalog (108
   recipes) is not exposed yet.
 * Text requests are serialized (one at a time); image requests run in worker

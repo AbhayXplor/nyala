@@ -1006,3 +1006,55 @@ and peak VRAM) against sd.cpp CLI, ComfyUI and other image engines; see issue #4
   within run-to-run noise, so no automatic batch-size switch was added.
 - Issue #44 (prefill gap) stays open until a lower-variance harness (median of
   interleaved runs) can show a repeatable gap.
+
+## 11. Image engine benchmark, cross-modal memory and server responsiveness
+
+### 11a. Fair image benchmark (same GPU, weights and sampling)
+
+`bench/image_compete.py` (FLUX.2 klein 4B Q4_0, 4 steps, CFG 1.0, euler,
+512x512 and 1024x1024, 3 reps, median; text model idle on CPU during this
+benchmark so the GPU is free for image work; peak VRAM from nvidia-smi at
+100 ms):
+
+| Path | 512 wall | 512 gen | 1024 wall | 1024 gen | edit 512 wall | Peak VRAM 512 / 1024 |
+| --- | --- | --- | --- | --- | --- | --- |
+| nyala API | 1.96 s | 1.92 s | 7.14 s | 7.05 s | 3.48 s | 5266 / 6550 MiB |
+| sd-server direct (startup model) | 2.02 s | 1.95 s | 7.19 s | 7.10 s | 3.55 s | 5175 / 6459 MiB |
+| sd-server direct + model per request | 2.04 s | 1.94 s | - | - | - | - |
+| nyala image CLI cold (2 reps) | 5.75 s | - | - | - | - | 5175 MiB |
+| sd-cli one-shot cold (2 reps) | 6.02 s | - | - | - | - | 4653 MiB |
+
+First run (earlier same day, before the poll change): nyala API 512 wall
+2.33 s (gen 2.08), 1024 wall 7.62 s (gen 7.47), edit 4.15 s; direct 512 2.08 s,
+1024 7.24 s, edit 3.54 s. The 200 ms job-poll sleep in `image_generate` added
+0.25-0.6 s. With 20 ms polling for the first 3 s (then 100 ms) and 40 ms
+service-readiness polling, Nyala matches direct sd-server within noise.
+
+Cold CLI is within noise of sd-cli (both include CUDA init and model load);
+warm server requests are ~2x faster than the cold one-shot path. Nyala's peak
+VRAM is ~90 MiB (1.4%) above direct sd-server; the cause was not isolated
+(probably sampling variation or the thread/residency options).
+
+Not measured: ComfyUI, Fooocus, diffusers, other wrappers (not installed).
+
+### 11b. Cross-modal VRAM management
+
+* `--image-idle-ttl SEC` (default 300) passes `--weight-residency-ttl` to
+  sd-server. Tested with `--image-idle-ttl 8` and Qwen3-0.6B resident (1356 MiB
+  VRAM): after a 512x512 generation total VRAM was 5642 MiB; 10 s later it was
+  back to 1356 MiB. The next generation worked and took 4.15 s wall vs 2.1 s
+  warm; reload costs about 2 s.
+* Qwen3-4B-Instruct-2507 Q4 on CUDA (3043 MiB VRAM) plus image generation in
+  one `nyala serve` on 8 GB: chat answered in 0.40 s; 512x512 wall 5.25 s (gen
+  4.58 s, total VRAM 5754 MiB); 1024x1024 wall 8.22 s (gen 8.14 s, total VRAM
+  5134 MiB). No OOM. sd-server automatically offloaded more weights to RAM
+  when the text model used 3 GB, which slows 512x512 but keeps 1024x1024 close
+  to the free-GPU time (7.6 s vs 8.1 s).
+
+### 11c. Server responsiveness under text load
+
+Every connection now runs on a worker thread; text requests serialize on one
+engine lock. During a 1.66 s chat generation (900 max tokens, Qwen3-0.6B):
+`/health` 18 ms, `/v1/models` 15 ms, `/v1/system` 17 ms, all HTTP 200. Two
+concurrent text completions both succeeded (queued). `tests/serve_concurrent.py`
+2/2 pass; `tests/serve_prefix.py cuda` PASS; `tests/image_api.py` 12/12 pass.

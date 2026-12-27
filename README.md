@@ -170,6 +170,7 @@ Options:
 | `--ggml-dir DIR` | runtime DLL directory (default `runtime/ggml`) |
 | `--models-dir DIR` | models root (default `models`); image models live in `DIR/sd` |
 | `--sd-dir DIR` | directory with `sd-server.exe` for image generation (default `runtime/sd`) |
+| `--image-idle-ttl SEC` | `serve`: unload image weights from VRAM/RAM after `SEC` idle seconds (default 300; `<=0` never); the next image request reloads (~2 s) |
 | `--recipe NAME` | image recipe for `image` (alias for `-m`) |
 | `-o, --output PATH`, `--width W`, `--height H`, `--steps N`, `--cfg-scale F`, `--negative TEXT` | `image` output and sampling options |
 | `--image PATH`, `--mask PATH`, `--strength F` | `image` input: reference edit, or inpaint when `--mask` is given |
@@ -184,7 +185,7 @@ Endpoints:
 * `GET /v1/models`
 * `POST /v1/completions`: `{"prompt": "...", "max_tokens": 64, "temperature": 0.7, "top_p": 0.95, "seed": 1}`
 * `POST /v1/chat/completions`: `{"messages":[{"role":"user","content":"..."}], "max_tokens": 64}`
-* `POST /v1/images/generations`: `{"prompt": "...", "size": "512x512", "seed": 5, "async": false}`
+* `POST /v1/images/generations`: `{"prompt": "...", "size": "512x512", "seed": 5, "async": false}`; optional `sampler`, `scheduler`, `flow_shift`, `distilled_guidance`, `clip_skip`
 * `POST /v1/images/edits`: same fields plus `image` (base64, data URL or local path) and optional `mask`
 * `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel`: async image jobs
 * `GET /v1/system`: runtime, text model, device and image recipe status
@@ -585,6 +586,8 @@ python tests/spec_decode.py         # n-gram speculation correctness and speedup
 python bench/run_bench.py           # nyala vs llama-bench, writes bench/results/<stamp>/
 python bench/compete.py             # nyala vs llama.cpp vs Ollama (same GGUF weights)
 python tests/image_api.py           # unified text + image API (needs `nyala serve` running)
+python tests/serve_concurrent.py    # control endpoints + queued requests under text load
+python bench/image_compete.py       # image engine benchmark vs sd-server direct and sd-cli
 ```
 
 ## Reused components and licences
