@@ -193,11 +193,17 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
   rows past the live length are masked out, so no erase is needed. An error or
   overflow invalidates the entry.
 * **Partial offload:** weights are placed per tensor. `-ngl` puts the last N
-  layer units on GPU (blocks plus the output head; token embeddings stay on
-  CPU), and `--n-cpu-moe` keeps routed expert tensors of the first N layers on
-  CPU so attention stays on GPU. Each layer's KV cache lives on the device of
-  its weights. The scheduler runs with `op_offload=false`, so host weights are
-  never copied to VRAM behind the memory budget.
+  layer units on GPU (blocks plus the output head), and `--n-cpu-moe` keeps
+  routed expert tensors of the first N layers on CPU so attention stays on GPU.
+  `token_embd.weight` follows the head device: for tied models (no
+  `output.weight`) it is the output head, so a GPU head must read it on the
+  GPU. Each layer's KV cache lives on the device of its weights. The scheduler
+  runs with `op_offload=false`, so host weights are never copied to VRAM behind
+  the memory budget.
+* **Host readback:** in GPU mode, logits are copied asynchronously into a
+  pinned host buffer and read after one scheduler sync; inputs are uploaded
+  asynchronously on the backend stream. The verify graph fetches all rows once
+  and `logits_row` reads the host copy.
 * **Scheduling:** compute runs through `ggml_backend_sched` over the chosen
   device and (when split) the CPU backend; with one backend all nodes stay on
   that device (verified with `NYALA_DEBUG=1`).
@@ -239,19 +245,27 @@ Full tables and raw files: [docs/RESULTS.md](docs/RESULTS.md), `bench/results/`,
 Benchmark (`pp=256`, `tg=64`, threads 6, median of 3, flash attention on;
 llama-bench CPU runs with `-dev none`, a real pure-CPU reference):
 
+Latest run `bench/results/20261227_145343/` (after the tied embedding head fix):
+
 | model | device | nyala pp tok/s | llama.cpp pp | nyala tg tok/s | llama.cpp tg |
 |---|---|---:|---:|---:|---:|
-| qwen3-0.6b Q4_K_M | CPU | 783 | 792 | 86 | 104 |
-| qwen3-0.6b Q8_0 | CPU | 324 | 320 | 65 | 73 |
-| granite-3.1-3b-a800m Q4_K_M | CPU | 199 | 193 | 58 | 70 |
-| qwen3-0.6b Q4_K_M | CUDA | 10568-16094 | 16104-16722 | 292-330 | 385 |
-| qwen3-0.6b Q8_0 | CUDA | 10798-18614 | 18970-20764 | 214-249 | 281-285 |
-| granite-3.1-3b-a800m Q4_K_M | CUDA | 5447-6992 | 7049-7622 | 218-243 | 260-262 |
+| qwen3-0.6b Q4_K_M | CPU | 653 | 651 | 77 | 95 |
+| qwen3-0.6b Q8_0 | CPU | 268 | 278 | 57 | 63 |
+| granite-3.1-3b-a800m Q4_K_M | CPU | 175 | 175 | 54 | 59 |
+| qwen3-0.6b Q4_K_M | CUDA | 17050 | 16507 | 338 | 376 |
+| qwen3-0.6b Q8_0 | CUDA | 18549 | 18875 | 254 | 274 |
+| granite-3.1-3b-a800m Q4_K_M | CUDA | 7461 | 8313 | 249 | 261 |
 
-* CPU: prefill 0.99-1.03x and decode 0.82-0.89x of llama.cpp.
-* CUDA: prefill 0.66-0.96x and decode 0.76-0.86x of llama.cpp across the runs
-  kept. This laptop has large run-to-run noise (±10-20% or more, and worse when
-  other apps are busy), so treat small differences as noise.
+* CPU: prefill 0.96-1.00x and decode 0.82-0.92x of llama.cpp (this run had
+  other apps active, so absolute values are lower than the earlier run; both
+  engines are interleaved and hit the same load).
+* CUDA: prefill 0.90-1.03x (Qwen3 Q4 slightly ahead of llama-bench on this run)
+  and decode 0.90-0.95x, up from 0.66-0.96x prefill and 0.76-0.86x decode
+  before the tied embedding head moved to the GPU (run `20261226_194944`:
+  Qwen3 Q4 10568 / 292 vs 16104 / 385; Qwen3 Q8 10798 / 214 vs 18970 / 281;
+  Granite 5447 / 218 vs 7049 / 260).
+* This laptop has large run-to-run noise (±10-20% or more, and worse when other
+  apps are busy), so treat small differences as noise.
 
 Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
 * Partial offload: `-ngl 14` moves Qwen3 to 117 MiB GPU + 256 MiB CPU weights
@@ -268,13 +282,14 @@ Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
   (llama q4_0 itself: KLD 3.9 CPU / 5.9 CUDA vs f16); rotation moved nyala
   closer to llama q4_0 on CUDA (KLD 0.82 -> 0.25).
 * Auto-fit planner (`tests/auto_fit.py`, 512 MiB margin, ctx 4096): on the
-  8 GB laptop GPU, Qwen3-0.6B plans full GPU f16 (estimated 251 + 448 MiB, used
-  250.9 + 448 MiB); a `--max-vram-mib 800` cap (288 MiB allowed) gives 17/29
-  layer units with q8_0 KV (estimated 143 + 136, used 143.4 + 136 MiB);
-  Granite plans full GPU f16 (1863 + 256); a 1200 MiB cap gives 33/33 units
-  with 27/32 expert layers on CPU (411 + 256); a 900 MiB cap gives all experts
-  on CPU (119 + 256). Estimates track actual allocation within ~1 MiB. A
-  100 MiB cap fails cleanly on `--device cuda` and falls back to CPU on
+  8 GB laptop GPU, Qwen3-0.6B plans full GPU f16 (estimated 373 + 448 MiB, used
+  372.7 + 448 MiB, because the tied embedding head now lives on the GPU); a
+  `--max-vram-mib 800` cap (288 MiB allowed) gives 10/29 layer units with q8_0
+  KV (estimated 204 + 76, used 203.9 + 76.5 MiB); Granite plans full GPU f16
+  (1922 + 256); a 1200 MiB cap gives 33/33 units with 28/32 expert layers on
+  CPU (411 + 256); a 900 MiB cap gives all units with 31/32 expert layers on
+  CPU and q8_0 KV (236 + 136). Estimates track actual allocation within ~1 MiB.
+  A 100 MiB cap fails cleanly on `--device cuda` and falls back to CPU on
   `--device auto`; `serve --fit` starts with the planned placement.
 * Server prefix cache (`tests/serve_prefix.py`): on CPU, a 542-token prompt
   drops from 807 ms cold to 27 ms cached (about 30x faster to first token, 540
@@ -296,23 +311,26 @@ Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
   prefix cache).
 
 Correctness against llama.cpp (`tests/verify.py`, 24 greedy tokens and
-last-prompt-token logits; latest run `tests/results/20261226_230552`:
+last-prompt-token logits; latest run `tests/results/20261227_144606`:
 5 PASS, 5 INFO, 0 FAIL):
 
 * CPU logits are bit-identical to llama.cpp (`maxdiff 0.00000`, `KLD 0`) for
   Qwen3 Q4/Q8 and Granite MoE on both prompts; greedy text is exact.
-* CUDA logits are close to llama.cpp: Qwen3 Q4 `KLD 0.0010/0.000013`, Qwen3 Q8
-  `KLD 0.000003`, Granite MoE `KLD 0.0022/0.0037`, all argmax same. 4 of 5 CUDA
-  greedy texts are exact; Qwen3 Q4 prompt 0 differs at a near tie after 64 chars
-  ("country of France" vs "country.").
+* CUDA logits are very close to llama.cpp: Qwen3 Q4 `KLD 0.000000/0.000000`
+  (max diff 0.0011/0.0169), Qwen3 Q8 `KLD 0.000003`, Granite MoE
+  `KLD 0.000001/0.000008`, all argmax same and all 5 CUDA greedy texts exact.
+  Before moving the tied embedding head to the GPU, Qwen3 Q4 prompt 0 differed
+  at a near tie after 64 chars (`KLD 0.0010`).
 * Granite MoE prompt 1 earlier failed (KLD 0.026). Matching llama.cpp's graph
   order (`up` before `gate`, routing weights expanded first, `swiglu_split`)
-  fixed it (KLD 0.0037).
+  fixed it.
 
 ## Known limits and next steps
 
-* Measurements are noisy on this laptop; CUDA prefill gap vs llama.cpp is not
-  yet shown to be a stable trend. Remaining CUDA work is tracked in issue #5.
+* Measurements are noisy on this laptop. After the tied-head fix, CUDA
+  prefill and decode are close to llama.cpp (0.90-1.03x / 0.90-0.95x in the
+  latest interleaved run); CPU decode is still 0.82-0.92x. Remaining CUDA and
+  CPU parity work is tracked in issues #5 and #18.
 * Dense partial offload saves VRAM but loses speed; an expert cache in VRAM
   (issue #12) is the next memory feature. The auto-fit planner reserves a fixed
   512 MiB margin instead of modeling compute buffers exactly, and trusts the

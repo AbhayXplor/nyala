@@ -22,7 +22,30 @@ Method: `bench/run_bench.py`.
   CUDA through op-offload (~3380 tok/s pp256), so earlier CPU numbers in this
   file were wrong and are replaced here.
 
-Corrected run `bench/results/20261226_194944/`:
+Latest run `bench/results/20261227_145343/` (after the tied embedding head
+fix, 3g; other apps were active on the laptop during this run, so absolute
+CPU values are lower than the earlier run, but both engines are interleaved
+and hit the same load):
+
+| model | device | engine | flash | prefill tok/s | decode tok/s | nyala/llama prefill | nyala/llama decode |
+|---|---|---|---:|---:|---:|---:|---:|
+| qwen3-0.6b-Q4_K_M | cpu | nyala | 1 | 653.1 | 77.4 | 1.00x | 0.82x |
+| qwen3-0.6b-Q4_K_M | cpu | llama.cpp | 1 | 650.9 | 94.7 | 1.00x | 1.00x |
+| qwen3-0.6b-Q4_K_M | cpu | nyala | 0 | 556.7 | 52.2 | - | - |
+| qwen3-0.6b-Q4_K_M | cuda | nyala | 1 | 17049.5 | 337.5 | 1.03x | 0.90x |
+| qwen3-0.6b-Q4_K_M | cuda | llama.cpp | 1 | 16506.6 | 375.5 | 1.00x | 1.00x |
+| qwen3-0.6b-Q4_K_M | cuda | nyala | 0 | 13579.4 | 230.7 | - | - |
+| qwen3-0.6b-Q8_0 | cpu | nyala | 1 | 267.6 | 56.5 | 0.96x | 0.90x |
+| qwen3-0.6b-Q8_0 | cpu | llama.cpp | 1 | 277.8 | 62.8 | 1.00x | 1.00x |
+| qwen3-0.6b-Q8_0 | cuda | nyala | 1 | 18549.3 | 254.3 | 0.98x | 0.93x |
+| qwen3-0.6b-Q8_0 | cuda | llama.cpp | 1 | 18874.6 | 273.8 | 1.00x | 1.00x |
+| granite-3.1-3b-a800m-Q4_K_M | cpu | nyala | 1 | 174.7 | 53.8 | 1.00x | 0.92x |
+| granite-3.1-3b-a800m-Q4_K_M | cpu | llama.cpp | 1 | 175.3 | 58.6 | 1.00x | 1.00x |
+| granite-3.1-3b-a800m-Q4_K_M | cuda | nyala | 1 | 7460.8 | 248.5 | 0.90x | 0.95x |
+| granite-3.1-3b-a800m-Q4_K_M | cuda | llama.cpp | 1 | 8313.2 | 261.0 | 1.00x | 1.00x |
+
+Earlier corrected run `bench/results/20261226_194944/` (before the tied head
+fix):
 
 | model | device | engine | flash | prefill tok/s | decode tok/s | nyala/llama prefill | nyala/llama decode |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -50,9 +73,10 @@ graph changes; CUDA rows only, CPU rows were measured incorrectly there):
 | qwen3 Q8_0 | 18614 / 249 | 20764 / 285 |
 | granite Q4_K_M | 6992 / 243 | 7622 / 262 |
 
-So over all clean runs: CPU prefill 0.99-1.03x, CPU decode 0.82-0.89x;
-CUDA prefill 0.66-0.96x, CUDA decode 0.76-0.86x of llama-bench. The CUDA
-prefill gap is not stable enough on this laptop to call it a trend.
+So over all clean runs: CPU prefill 0.96-1.03x, CPU decode 0.82-0.92x;
+CUDA prefill is 0.90-1.03x after the tied-head fix (0.66-0.96x before) and
+CUDA decode is 0.90-0.95x after the fix (0.76-0.86x before). The remaining
+CUDA decode gap is about 5-10%; the CPU decode gap is about 10-18%.
 
 Flash attention effect (Qwen3-0.6B Q4_K_M, run 194944):
 * CPU: prefill 643 -> 783 tok/s (+22%), decode 57.5 -> 85.7 tok/s (+49%).
@@ -172,15 +196,20 @@ margin 512 MiB, default ctx 4096. "allowed" is the budget after the margin.
 
 | model | cap | allowed | chosen plan | est GPU weights + KV | actual |
 |---|---|---:|---|---:|---:|
-| Qwen3-0.6B Q4 | none | 6587 | 29/29 units, f16, ctx 4096 | 251 + 448 = 699 | 250.9 + 448.0 |
-| Qwen3-0.6B Q4 | none, `-c 0` | 6587 | 29/29 units, f16, ctx 32768 (grown) | 251 + 3584 = 3835 | 250.9 + 3584.0 |
-| Qwen3-0.6B Q4 | 800 | 288 | 17/29 units, q8_0 (rot), ctx 4096 | 143 + 136 = 279 | 143.4 + 136.0 |
-| Granite 3B-A800M | none | 6587 | 33/33 units, ncmoe 0, f16, ctx 4096 | 1863 + 256 = 2119 | 1862.7 + 256.0 |
-| Granite 3B-A800M | 1200 | 688 | 33/33 units, ncmoe 27/32, f16, ctx 4096 | 411 + 256 = 667 | 410.8 + 256.0 |
-| Granite 3B-A800M | 900 | 388 | 33/33 units, ncmoe 32/32, f16, ctx 4096 | 119 + 256 = 375 | 119.0 + 256.0 |
+| Qwen3-0.6B Q4 | none | 6587 | 29/29 units, f16, ctx 4096 | 373 + 448 = 821 | 372.7 + 448.0 |
+| Qwen3-0.6B Q4 | none, `-c 0` | 6587 | 29/29 units, f16, ctx 32768 (grown) | 373 + 3584 = 3957 | 372.7 + 3584.0 |
+| Qwen3-0.6B Q4 | 800 | 288 | 10/29 units, q8_0 (rot), ctx 4096 | 204 + 76 = 280 | 203.9 + 76.5 |
+| Granite 3B-A800M | none | 6587 | 33/33 units, ncmoe 0, f16, ctx 4096 | 1922 + 256 = 2178 | 1921.8 + 256.0 |
+| Granite 3B-A800M | 1200 | 688 | 33/33 units, ncmoe 28/32, f16, ctx 4096 | 411 + 256 = 667 | 411.5 + 256.0 |
+| Granite 3B-A800M | 900 | 388 | 33/33 units, ncmoe 31/32, q8_0 (rot), ctx 4096 | 236 + 136 = 372 | 236.4 + 136.0 |
 
 Estimates match the engine's actual GPU allocation within about 1 MiB on every
-case. Greedy text from a `--fit` run equals an explicit run with the chosen
+case. The tied embedding head on GPU (3g) added `token_embd.weight` to the GPU
+plan: Qwen3 full GPU now needs 373 MiB (was 251 MiB) and the 800 MiB cap keeps
+10 layers instead of 17; Granite puts its 59 MiB `token_embd.weight` on the
+GPU too and the 900 MiB cap needs q8_0 KV. These are the new measured plans
+from the run after that change. Before the change the plans were 251+448,
+143+136 (17/29 units), 1863+256, 411+256 (27/32), 119+256. Greedy text from a `--fit` run equals an explicit run with the chosen
 `-ngl`, `--n-cpu-moe`, `--kv-type` and `-c` flags. A 100 MiB cap fails cleanly
 on `--device cuda` ("device budget too small") and falls back to CPU on
 `--device auto`; `--fit` on `--device cpu` logs that no GPU placement is needed;
@@ -225,6 +254,43 @@ prompts match exactly on CPU and CUDA. Draft lookup scans at most the last
 1024 tokens; batches are padded to `spec_max+1`, so a short draft still pays
 the full verify size. Sampled requests (`temperature > 0`) ignore `--spec`.
 
+### 3g. Tied embedding head on GPU and async logits readback
+
+`NYALA_DEBUG=1` showed two CPU nodes in the Qwen3-0.6B CUDA graph: `node_0
+(GET_ROWS)` and `node_1012 (MUL_MAT)`. Qwen3-0.6B ties its embeddings (no
+`output.weight`), so the output head reused `token_embd.weight`, and
+`tensor_dev` always placed that tensor on CPU. Every decode step ran the
+151,936-vocab output matmul on CPU (~90-122 MiB of weights), and the CUDA
+graph had a CPU split. Speculative verify batches (9 rows) paid that CPU matmul
+for every row.
+
+Fix: `token_embd.weight` now follows `head_dev` (the device of the output
+head), the fit planner counts it in head bytes, and GPU logits/inputs use
+pinned host staging with async copies (`ggml_backend_tensor_get_async` into a
+host buffer type allocation + one scheduler sync; `ggml_backend_tensor_set_async`
+for inputs). The verify graph fetches all rows once into `v_logits_host`.
+
+Measured (Qwen3-0.6B Q4_K_M, CUDA):
+* GPU weights 251 -> 373 MiB, CPU weights 122 -> 0 MiB; graph nodes 1013/1013
+  on CUDA (was 1013 CUDA + 2 CPU).
+* Decode `graph_compute`: ~5.2 ms -> 2.6-2.9 ms/token steady state at bucket
+  512 (`NYALA_PROFILE=1`; a 63-step bench mean is 3.94 ms because the GPU
+  clock ramps up). Decode `output_get` drops to tens of microseconds.
+* Greedy spec decode on repeated code with 9-token verify batches: ~598 ->
+  1000-1260 tok/s (the verify batch amortizes the larger GPU head); in
+  `tests/spec_decode.py` the CUDA number-sequence bench went 349.5 -> 1736.8
+  tok/s (4.97x, 100% acceptance) and CPU 90.5 -> 232.8 (2.57x).
+* CPU mode is unchanged (token_embd stays on CPU; logits remain bit-identical
+  to llama.cpp).
+* Correctness on CUDA improved a lot: Qwen3 Q4 KLD 0.0010 -> 0.000000,
+  Granite MoE KLD 0.0022/0.0037 -> 0.000001/0.000008, all 5 CUDA greedy texts
+  exact (section 4).
+* Auto-fit plans and estimates changed as listed in 3d.
+* Bench vs llama-bench: see section 1.
+
+This is a correctness first, then speed fix: the CPU head was both a
+numerical mismatch and a per-token host bottleneck.
+
 ### 3f. Prefill batch-size sweep
 
 `bench pp256/tg64`, Qwen3-0.6B Q4, median of 3 per batch size:
@@ -243,27 +309,31 @@ was raised from 128 to 256 (commit 064ebcc).
 Method: `tests/verify.py` (greedy 24 tokens; last-prompt-token logits via
 `build/ref_logits.exe`, both engines on the same runtime DLLs; CPU reference
 runs with the model restricted to the CPU device).
-Latest run: `tests/results/20261226_230552/` (5 PASS, 5 INFO, 0 FAIL, 0 WARN).
+Latest run: `tests/results/20261227_144606/` (5 PASS, 5 INFO, 0 FAIL, 0 WARN),
+after the tied embedding head fix (3g).
 
 | case | greedy text | logits max diff | KLD(llama ‖ nyala) | argmax | status |
 |---|---|---:|---:|---|---|
 | qwen3 Q4_K_M / cpu / prompt 0 | exact | 0.00000 | 0 | same | INFO |
-| qwen3 Q4_K_M / cuda / prompt 0 | differs after char 64 | 0.297 | 0.0010 | same | PASS |
+| qwen3 Q4_K_M / cuda / prompt 0 | exact | 0.00110 | 0.000000 | same | PASS |
 | qwen3 Q4_K_M / cpu / prompt 1 | exact | 0.00000 | 0 | same | INFO |
-| qwen3 Q4_K_M / cuda / prompt 1 | exact | 0.266 | 0.000013 | same | PASS |
+| qwen3 Q4_K_M / cuda / prompt 1 | exact | 0.01685 | 0.000000 | same | PASS |
 | qwen3 Q8_0 / cpu / prompt 0 | exact | 0.00000 | 0 | same | INFO |
-| qwen3 Q8_0 / cuda / prompt 0 | exact | 0.0218 | 0.000003 | same | PASS |
+| qwen3 Q8_0 / cuda / prompt 0 | exact | 0.02182 | 0.000003 | same | PASS |
 | granite MoE / cpu / prompt 0 | exact | 0.00000 | 0 | same | INFO |
-| granite MoE / cuda / prompt 0 | exact | 0.445 | 0.0022 | same | PASS |
+| granite MoE / cuda / prompt 0 | exact | 0.01205 | 0.000001 | same | PASS |
 | granite MoE / cpu / prompt 1 | exact | 0.00000 | 0 | same | INFO |
-| granite MoE / cuda / prompt 1 | exact | 0.371 | 0.0037 | same | PASS |
+| granite MoE / cuda / prompt 1 | exact | 0.05295 | 0.000008 | same | PASS |
 
 Notes:
 * CPU logits are bit-identical to llama.cpp CPU now (the earlier CPU
   differences came from the reference run not being pure CPU).
-* CUDA logits are close to llama.cpp; 4 of 5 CUDA greedy texts are exact.
-  Qwen3 Q4 prompt 0 differs at a near tie ("country of France" vs "country.")
-  after 64 characters, while logits stay close (KLD 0.0010).
+* CUDA logits are very close to llama.cpp and all 5 CUDA greedy texts are
+  exact. Before 3g, Qwen3 Q4 prompt 0 differed at a near tie ("country of
+  France" vs "country.") after 64 characters, with KLD 0.0010, because the
+  tied head ran on CPU; after moving it to the GPU the same case is exact with
+  KLD 0.000000 (max diff 0.0011). Earlier run: `tests/results/20261226_230552`
+  (Qwen3 Q4 CUDA KLD 0.0010 / 0.000013, Granite 0.0022 / 0.0037).
 * Granite MoE prompt 1 earlier failed the strict check (KLD 0.026). Two
   experiments found the cause: `GGML_CUDA_DISABLE_FUSION=1` dropped KLD to
   0.0014, and matching llama.cpp's graph construction (up before gate, routing

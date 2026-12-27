@@ -388,14 +388,16 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         }
     }
     // Decide the device for every tensor:
-    //  * token embeddings stay on CPU (also matches llama.cpp);
+    //  * token embeddings follow the head device: tied embeddings (no
+    //    output.weight) use this tensor as the output head, and a GPU head
+    //    must read it on the GPU (otherwise the whole vocab matmul runs on CPU);
     //  * block tensors follow their layer device;
     //  * routed expert tensors (*_exps.weight) of the first --n-cpu-moe layers
     //    stay on CPU even when their layer's attention is on the GPU;
     //  * output head and output_norm follow the head device.
     auto tensor_dev = [&](const Spec& s) -> int {
         if (!env.gpu) return 0;
-        if (s.name == "token_embd.weight") return 0;
+        if (s.name == "token_embd.weight") return m.head_dev;
         if (s.name == "output.weight" || s.name == "output_norm.weight") return m.head_dev;
         if (s.name.rfind("blk.", 0) == 0) {
             const int il = atoi(s.name.c_str() + 4);
@@ -695,9 +697,11 @@ bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOption
             const std::string name = gguf_get_tensor_name(g, i);
             const size_t sz = gguf_get_tensor_size(g, i);
             total_bytes += sz;
-            // token_embd.weight stays on CPU (also used by GET_ROWS); output
-            // tensors follow the head device; block tensors follow their layer.
-            if (name == "output.weight" || name == "output_norm.weight") {
+            // token_embd follows the head device: it is the output head when
+            // embeddings are tied (no output.weight), so a GPU head needs it on
+            // the GPU. output tensors also follow the head device; block
+            // tensors follow their layer.
+            if (name == "token_embd.weight" || name == "output.weight" || name == "output_norm.weight") {
                 head_bytes += sz;
             } else if (name.rfind("blk.", 0) == 0) {
                 const int il = atoi(name.c_str() + 4);

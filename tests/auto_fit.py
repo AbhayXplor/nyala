@@ -123,7 +123,7 @@ def main():
     # 4. Granite full GPU
     rc, js, fit, _, _ = gen(GRANITE, "cuda", ["--fit"], n=8)
     ok &= check_plan("granite full fit", rc, js, fit, {"gpu_layers": 33, "n_cpu_moe": 0, "kv_k": "f16", "context": 4096})
-    # 5. Granite small caps: keep f16 KV, offload experts; 900 forces all experts CPU
+    # 5. Granite small caps: keep f16 KV, offload experts; 900 needs q8_0 KV and almost all experts CPU
     rc, js, fit, out_fit, _ = gen(GRANITE, "cuda", ["--fit", "--max-vram-mib", "1200"], n=8)
     ok &= check_plan("granite fit cap 1200", rc, js, fit, {"gpu_layers": 33, "kv_k": "f16", "context": 4096})
     if js and js["n_cpu_moe"] <= 0:
@@ -135,7 +135,9 @@ def main():
         print(f"{'PASS' if same else 'FAIL'} granite cap 1200 explicit flags match: {extra}")
         ok &= same
     rc, js, fit, _, _ = gen(GRANITE, "cuda", ["--fit", "--max-vram-mib", "900"], n=8)
-    ok &= check_plan("granite fit cap 900", rc, js, fit, {"gpu_layers": 33, "kv_k": "f16", "n_cpu_moe": 32})
+    ok &= check_plan("granite fit cap 900", rc, js, fit, {"gpu_layers": 33, "kv_k": "q8_0", "context": 4096})
+    if js and js["n_cpu_moe"] < 30:
+        print("FAIL granite cap 900: expected almost all experts on CPU, got", js["n_cpu_moe"]); ok = False
     # 6. Explicit cuda with an impossible cap must fail cleanly; auto falls back to CPU
     rc, js, fit, out, err = gen(GRANITE, "cuda", ["--fit", "--max-vram-mib", "100"], n=1)
     fail_ok = rc != 0 and "error: --fit" in err

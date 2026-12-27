@@ -420,6 +420,52 @@ static size_t graph_mem_bytes() {
     return ggml_tensor_overhead() * (size_t) (Engine::graph_max_nodes + 512) + ggml_graph_overhead_custom((size_t) Engine::graph_max_nodes, false) + (4ull << 20);
 }
 
+static bool fetch_logits(Engine& e, ggml_tensor* t, size_t offset, size_t bytes, void* dst) {
+    // GPU mode: copy asynchronously into a pinned host buffer, synchronize once,
+    // then copy to the caller. CPU mode: plain synchronous read.
+    if (!e.env->gpu || !e.host_buft) {
+        ggml_backend_tensor_get(t, dst, offset, bytes);
+        return true;
+    }
+    if (bytes > e.stage_bytes) {
+        if (e.stage_buf) {
+            ggml_backend_buffer_free(e.stage_buf);
+            e.stage_buf = nullptr;
+            e.stage_ptr = nullptr;
+            e.stage_bytes = 0;
+        }
+        const size_t want = std::max<size_t>(bytes, 2ull << 20);
+        e.stage_buf = ggml_backend_buft_alloc_buffer(e.host_buft, want);
+        if (e.stage_buf) {
+            e.stage_ptr = (uint8_t*) ggml_backend_buffer_get_base(e.stage_buf);
+            e.stage_bytes = e.stage_ptr ? want : 0;
+        }
+    }
+    if (e.stage_ptr && bytes <= e.stage_bytes) {
+        ggml_backend_t be = ggml_backend_sched_get_tensor_backend(e.sched, t);
+        if (!be) be = e.env->backend;
+        ggml_backend_tensor_get_async(be, t, e.stage_ptr, offset, bytes);
+        ggml_backend_sched_synchronize(e.sched);
+        memcpy(dst, e.stage_ptr, bytes);
+    } else {
+        ggml_backend_tensor_get(t, dst, offset, bytes);
+    }
+    return true;
+}
+
+static void upload_input(Engine& e, ggml_tensor* t, const void* data, size_t bytes) {
+    // GPU inputs go through the backend stream asynchronously (ordered before
+    // graph compute on the same stream); host inputs use a plain copy.
+    if (e.env->gpu) {
+        ggml_backend_t be = ggml_backend_sched_get_tensor_backend(e.sched, t);
+        if (be && be == e.env->backend) {
+            ggml_backend_tensor_set_async(be, t, data, 0, bytes);
+            return;
+        }
+    }
+    ggml_backend_tensor_set(t, data, 0, bytes);
+}
+
 static void free_verify_graph(Engine& e) {
     if (e.vctx) {
         if (e.sched) ggml_backend_sched_reset(e.sched);
@@ -430,6 +476,7 @@ static void free_verify_graph(Engine& e) {
     e.v_inp_ids = e.v_inp_pos = e.v_k_idxs = e.v_mask = e.v_logits = nullptr;
     e.v_n_tokens = 0;
     e.v_bucket = 0;
+    e.v_logits_host.clear();
 }
 
 static void debug_graph_assignment(Engine& e, ggml_cgraph* gf) {
@@ -654,6 +701,7 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
         return false;
     }
     kv_alloc_ms = now_ms() - t0;
+    host_buft = env.gpu ? ggml_backend_dev_host_buffer_type(env.dev) : nullptr;
     return true;
 }
 
@@ -719,6 +767,13 @@ void Engine::free() {
         rot_ctx = nullptr;
     }
     rot_hk = rot_hv = rot_hk_cpu = rot_hv_cpu = nullptr;
+    if (stage_buf) {
+        ggml_backend_buffer_free(stage_buf);
+        stage_buf = nullptr;
+    }
+    stage_ptr = nullptr;
+    stage_bytes = 0;
+    v_logits_host.clear();
 }
 
 bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_last, std::string& err) {
@@ -815,15 +870,15 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
             pos32[(size_t) i] = (int32_t) (n_past + i);
             kidx[(size_t) i] = (int64_t) (n_past + i);
         }
-        ggml_backend_tensor_set(inp_ids, ids32.data(), 0, ids32.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(inp_pos, pos32.data(), 0, pos32.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(inp_k_idxs, kidx.data(), 0, kidx.size() * sizeof(int64_t));
+        upload_input(*this, inp_ids, ids32.data(), ids32.size() * sizeof(int32_t));
+        upload_input(*this, inp_pos, pos32.data(), pos32.size() * sizeof(int32_t));
+        upload_input(*this, inp_k_idxs, kidx.data(), kidx.size() * sizeof(int64_t));
         if (flash_attn) {
             std::vector<ggml_fp16_t> m16(mask_host.size());
             ggml_fp32_to_fp16_row(mask_host.data(), m16.data(), (int64_t) mask_host.size());
-            ggml_backend_tensor_set(mask, m16.data(), 0, m16.size() * sizeof(ggml_fp16_t));
+            upload_input(*this, mask, m16.data(), m16.size() * sizeof(ggml_fp16_t));
         } else {
-            ggml_backend_tensor_set(mask, mask_host.data(), 0, mask_host.size() * sizeof(float));
+            upload_input(*this, mask, mask_host.data(), mask_host.size() * sizeof(float));
         }
 
         const bool prof = getenv("NYALA_PROFILE") != nullptr;
@@ -836,7 +891,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         const double tc1 = prof ? now_ms() : 0.0;
 
         logits_last.resize(hp.n_vocab);
-        ggml_backend_tensor_get(logits, logits_last.data(), 0, (size_t) hp.n_vocab * sizeof(float));
+        fetch_logits(*this, logits, 0, (size_t) hp.n_vocab * sizeof(float), logits_last.data());
         if (prof) {
             NYALA_LOG("[profile] prefill tokens=%d bucket=%d graph_compute=%.2f ms output_get=%.2f ms", n_tokens, bucket, tc1 - tc0, now_ms() - tc1);
         }
@@ -902,17 +957,17 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
     const int32_t id32 = (int32_t) tokens[0];
     const int32_t pos32 = (int32_t) n_past;
     const int64_t kidx = (int64_t) n_past;
-    ggml_backend_tensor_set(d_inp_ids, &id32, 0, sizeof(id32));
-    ggml_backend_tensor_set(d_inp_pos, &pos32, 0, sizeof(pos32));
-    ggml_backend_tensor_set(d_k_idxs, &kidx, 0, sizeof(kidx));
+    upload_input(*this, d_inp_ids, &id32, sizeof(id32));
+    upload_input(*this, d_inp_pos, &pos32, sizeof(pos32));
+    upload_input(*this, d_k_idxs, &kidx, sizeof(kidx));
     std::vector<float> mask_host((size_t) bucket, -INFINITY);
     for (int k = 0; k <= n_past && k < bucket; ++k) mask_host[(size_t) k] = 0.0f;
     if (flash_attn) {
         std::vector<ggml_fp16_t> m16((size_t) bucket);
         ggml_fp32_to_fp16_row(mask_host.data(), m16.data(), (int64_t) bucket);
-        ggml_backend_tensor_set(d_mask, m16.data(), 0, m16.size() * sizeof(ggml_fp16_t));
+        upload_input(*this, d_mask, m16.data(), m16.size() * sizeof(ggml_fp16_t));
     } else {
-        ggml_backend_tensor_set(d_mask, mask_host.data(), 0, mask_host.size() * sizeof(float));
+        upload_input(*this, d_mask, mask_host.data(), mask_host.size() * sizeof(float));
     }
 
     const bool prof = getenv("NYALA_PROFILE") != nullptr;
@@ -925,7 +980,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
     const double tc1 = prof ? now_ms() : 0.0;
 
     logits_last.resize(hp.n_vocab);
-    ggml_backend_tensor_get(d_logits, logits_last.data(), 0, (size_t) hp.n_vocab * sizeof(float));
+    fetch_logits(*this, d_logits, 0, (size_t) hp.n_vocab * sizeof(float), logits_last.data());
     if (prof) {
         NYALA_LOG("[profile] decode pos=%d bucket=%d graph_compute=%.2f ms output_get=%.2f ms", n_past, bucket, tc1 - tc0, now_ms() - tc1);
     }
@@ -1012,15 +1067,15 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
         pos32[(size_t) i] = (int32_t) (n_past + i);
         kidx[(size_t) i] = (int64_t) (n_past + i);
     }
-    ggml_backend_tensor_set(v_inp_ids, ids32.data(), 0, ids32.size() * sizeof(int32_t));
-    ggml_backend_tensor_set(v_inp_pos, pos32.data(), 0, pos32.size() * sizeof(int32_t));
-    ggml_backend_tensor_set(v_k_idxs, kidx.data(), 0, kidx.size() * sizeof(int64_t));
+    upload_input(*this, v_inp_ids, ids32.data(), ids32.size() * sizeof(int32_t));
+    upload_input(*this, v_inp_pos, pos32.data(), pos32.size() * sizeof(int32_t));
+    upload_input(*this, v_k_idxs, kidx.data(), kidx.size() * sizeof(int64_t));
     if (flash_attn) {
         std::vector<ggml_fp16_t> m16(mask_host.size());
         ggml_fp32_to_fp16_row(mask_host.data(), m16.data(), (int64_t) mask_host.size());
-        ggml_backend_tensor_set(v_mask, m16.data(), 0, m16.size() * sizeof(ggml_fp16_t));
+        upload_input(*this, v_mask, m16.data(), m16.size() * sizeof(ggml_fp16_t));
     } else {
-        ggml_backend_tensor_set(v_mask, mask_host.data(), 0, mask_host.size() * sizeof(float));
+        upload_input(*this, v_mask, mask_host.data(), mask_host.size() * sizeof(float));
     }
 
     const bool prof = getenv("NYALA_PROFILE") != nullptr;
@@ -1030,6 +1085,9 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
         err = "verify graph compute failed with status " + std::to_string((int) st);
         return false;
     }
+    const size_t v_rows = (size_t) std::max<int64_t>(1, v_logits->ne[1]);
+    v_logits_host.resize(v_rows * model->hp.n_vocab);
+    fetch_logits(*this, v_logits, 0, v_logits_host.size() * sizeof(float), v_logits_host.data());
     if (prof) {
         NYALA_LOG("[profile] verify tokens=%d pos=%d bucket=%d graph_compute=%.2f ms", n_tokens, n_past, bucket, now_ms() - tc0);
     }
@@ -1038,7 +1096,13 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
 }
 
 bool Engine::logits_row(int row, int n_vocab, float* out) const {
-    if (!v_logits || !out || row < 0 || n_vocab <= 0) return false;
+    if (!out || row < 0 || n_vocab <= 0) return false;
+    const size_t need = (size_t) (row + 1) * (size_t) n_vocab;
+    if (v_logits_host.size() >= need) {
+        memcpy(out, v_logits_host.data() + (size_t) row * (size_t) n_vocab, (size_t) n_vocab * sizeof(float));
+        return true;
+    }
+    if (!v_logits || n_vocab != (int) model->hp.n_vocab) return false;
     const int64_t total = v_logits->ne[0] * v_logits->ne[1];
     if ((int64_t) row * n_vocab + n_vocab > total) return false;
     ggml_backend_tensor_get(v_logits, out, (size_t) row * (size_t) n_vocab * sizeof(float), (size_t) n_vocab * sizeof(float));
