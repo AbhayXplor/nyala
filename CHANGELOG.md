@@ -3,6 +3,18 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Draft-model speculative decoding for greedy CLI runs (`--spec N --spec-model
+  PATH`, `generate` and `bench`): a second small model with the same vocabulary
+  proposes K tokens greedily, the target verifies them with the existing batch
+  graph, the draft engine rewinds on rejection and evaluates the last accepted
+  draft when all are accepted. Vocabulary mismatch is rejected with a clear
+  error. Measured CUDA Qwen3-4B target + Qwen3-0.6B draft on prose: 76.5 ->
+  99.0 tok/s (1.29x, 0.567 acceptance) with the Q8 draft at K=2; repeated code:
+  76.5 -> 127.0 tok/s (1.66x, 0.516 acceptance, exact text). CPU gain is small
+  (K=3: 16.6 -> 18.5 tok/s). `tests/spec_decode.py` covers text equality,
+  speedup and vocabulary rejection. Also validated Qwen3-4B-Instruct-2507
+  Q4_K_M on the 8 GB card: full GPU with `--fit`, 3533 tok/s CUDA prefill vs
+  llama-bench 2657 (1.33x), decode 76.5 vs 78.4 (0.98x).
 - New architectures: `llama` (Llama-3.2-1B-Instruct; RMSNorm, GQA, RoPE NORM
   with per-layer copies of `rope_freqs.weight`, optional attention/output/FFN
   biases, tied or untied output), `qwen2` (Qwen2-0.5B-Instruct; q/k/v attention

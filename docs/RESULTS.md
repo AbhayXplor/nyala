@@ -282,6 +282,46 @@ prompts match exactly on CPU and CUDA. Draft lookup scans at most the last
 1024 tokens; batches are padded to `spec_max+1`, so a short draft still pays
 the full verify size. Sampled requests (`temperature > 0`) ignore `--spec`.
 
+### 3e-bis. Draft-model speculation (`--spec-model`, issue #19)
+
+Target Qwen3-4B-Instruct-2507 Q4_K_M, draft Qwen3-0.6B, CUDA, `bench -p` with
+96 generated tokens, greedy. Prose prompt = "Explain why the sky is blue in
+two sentences."; code prompt = repeated `def add(a, b)` text.
+
+| draft | K | prompt | tg tok/s (target alone) | tg tok/s (draft spec) | ratio | accept |
+|---|---:|---|---:|---:|---:|---:|
+| Qwen3-0.6B Q4 | 4 | prose | 76.5 | 90.5 | 1.18x | 0.350 |
+| Qwen3-0.6B Q4 | 6 | prose | 76.5 | 79.8 | 1.04x | 0.266 |
+| Qwen3-0.6B Q4 | 8 | prose | 76.5 | 67.4 | 0.88x | 0.199 |
+| Qwen3-0.6B Q8 | 2 | prose | 76.5-74.5 | 99.0-98.4 | 1.29-1.33x | 0.567 |
+| Qwen3-0.6B Q8 | 3 | prose | 76.5 | 95.5 | 1.25x | 0.467 |
+| Qwen3-0.6B Q8 | 4 | prose | 76.5 | 92.6 | 1.21x | 0.436 |
+| Qwen3-0.6B Q8 | 6 | prose | 76.5 | 77.5 | 1.01x | 0.318 |
+| Qwen3-0.6B Q4 | 4 | code | 76.5 | 127.0 | 1.66x | 0.516 |
+
+A better draft (Q8) raises acceptance and prefers a smaller K; the Q4 draft is
+faster per token and wins at K=4-6. K too large loses: draft cost grows linearly
+while acceptance per draft falls. On CPU the gain is small (Q4 draft, prose,
+K=3: 16.6 -> 18.5 tok/s; K=2 was slower at 14.5 tok/s) because the 5-7 row
+verify batch is relatively expensive on CPU.
+
+Correctness: 48-token greedy text on the repeated-code prompt is exact between
+target-alone and draft spec (accept 0.516, and 1.000 on the copy-heavy version
+with three repeats). On prose the text diverges after the first near-tie token
+(same verify-batch shape rounding as n-gram spec, 3e): target alone said
+"strongest at the front of the sun", draft spec said "strongest in the direction
+of the sun". A draft model with a different vocabulary (Llama-3.2-1B vs Qwen3)
+is rejected with `error: --spec-model must use the same vocabulary as the
+target model`.
+
+Implementation: `main.cpp` loads the draft into a second `Loaded`/`Engine`
+(all layers on the same device when it fits, else CPU), checks token-for-token
+vocabulary equality, prefills the prompt on the draft (outside target prefill
+timing), then per step lets the draft decode K greedy tokens starting at the
+pending target token and verifies `[next, d0..dK-1]` on the target. The draft
+engine is rewound to the committed length; when all K are accepted it evaluates
+the last accepted draft so that KV row exists. `serve` still uses n-gram only.
+
 ### 3g. Tied embedding head on GPU and async logits readback
 
 `NYALA_DEBUG=1` showed two CPU nodes in the Qwen3-0.6B CUDA graph: `node_0
@@ -450,6 +490,44 @@ keeps 14 expert layers in VRAM. Auto-fit with `--max-vram-mib 4000` (allowed
 3488 MiB) plans 49/49 units, 43/48 expert layers CPU, f16 KV ctx 4096 (est
 2819 + 384, actual 2818.8 + 384.0). Partial offload on llama (`-ngl 8`) works
 (447 MiB GPU + 316 MiB CPU weights) and keeps the greedy text exact.
+
+## 5c. Larger dense model: Qwen3-4B-Instruct-2507 on the 8 GB card
+
+Weights 2.32 GiB (4.02 B params). `--fit`: 37/37 units, f16 KV ctx 4096, est
+2376 + 576 MiB, actual 2375.9 + 576.0 MiB, spare 3635 MiB. `--fit -c 0` grows
+the context to 29696 (KV 4176 MiB, spare 35 MiB). Greedy 24 tokens match
+llama.cpp CUDA exactly.
+
+| config | prefill tok/s | decode tok/s |
+|---|---:|---:|
+| nyala CUDA `--fit` (pp256/tg64) | 3532.9 | 76.5 |
+| llama-bench CUDA `-ngl 99` | 2656.8 | 78.4 |
+| nyala CPU | 95.5 | 15.1 |
+| llama-bench CPU (`-dev none -ngl 0`) | 98.4 | 16.7 |
+
+So prefill on CUDA is 1.33x llama-bench in this run while decode is 0.98x
+(the decode gap shrinks as the head becomes a smaller share of the model).
+With the 0.6B draft model, decode on prose rises to 98-99 tok/s (see 3e-bis).
+
+## 5d. Negative or neutral experiments (this round)
+
+* Repacked copy of a tied output head on CPU (the llama.cpp duplication trick):
+  implemented as `output_head.weight` when the tied `token_embd` type can be
+  repacked, dropped otherwise. All our tied models store `token_embd.weight` as
+  Q6_K (Qwen3-0.6B, Llama-3.2-1B) or Q8_0 (Qwen2-0.5B), and the x86 CPU_REPACK
+  buffer does not repack those types, so the copy was never created (tensor
+  counts and memory unchanged). Reverted; no measurable CPU decode change.
+* CPU threadpool poll (`NYALA_CPU_POLL=0/1/50`, default, and `NYALA_CPU_POOL=0`):
+  Qwen3 Q4 CPU decode stayed at 75-79 tok/s in all settings (3 runs each);
+  prefill differences were inside run noise (599-672 tok/s). Not the gap.
+* CPU fusion check (`GGML_CPU_DISABLE_FUSION=1`): decode 77.0-78.3 vs
+  77.4-78.7 with fusion on (no change), prefill 609-626 vs 641-655 (small,
+  noisy). The runtime already fuses what it can on our graph.
+* Removing the F16 cast before `set_rows` for F16 KV caches: not tried beyond
+  the header check because `ggml_set_rows` requires matching element types
+  (src and dst are both template type T); left as 2 cast nodes per layer.
+* Draft model with large K (8) or on CPU was slower than no speculation; a
+  draft model of the same size class and vocabulary is still required.
 
 ## 6. Environment notes
 

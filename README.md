@@ -25,7 +25,7 @@ API. See the GitHub issues and milestones.
 
 | Architecture | Models tested | CPU | CUDA |
 |---|---|---|---|
-| `qwen3` (dense: RMSNorm, GQA, QK-norm, RoPE NEOX, SwiGLU, tied or untied output) | Qwen3-0.6B Q4_K_M, Q8_0 | yes | yes |
+| `qwen3` (dense: RMSNorm, GQA, QK-norm, RoPE NEOX, SwiGLU, tied or untied output) | Qwen3-0.6B Q4_K_M/Q8_0, Qwen3-4B-Instruct-2507 Q4_K_M | yes | yes |
 | `granitemoe` (MoE: 40 experts, top-8, scales, SwiGLU) | Granite-3.1-3B-A800M-Instruct Q4_K_M | yes | yes |
 | `llama` (dense: RMSNorm, GQA, RoPE NORM with optional `rope_freqs` factors, optional attention biases, SwiGLU, tied or untied output) | Llama-3.2-1B-Instruct Q4_K_M | yes | yes |
 | `qwen2` (dense: RMSNorm, GQA, q/k/v attention biases, optional output bias, RoPE NEOX, SwiGLU, tied or untied output) | Qwen2-0.5B-Instruct Q4_K_M | yes | yes |
@@ -119,6 +119,12 @@ bash scripts/nyala.sh --device cuda -c 1024 generate \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf \
     -p "def add(a, b):\n    return a + b\n\ndef add(a, b):\n    return" -n 64 --temp 0 --spec 8
 
+# greedy speculation with a draft model (same vocabulary as the target)
+bash scripts/nyala.sh --device cuda -c 1024 generate \
+    -m models/qwen3-4b/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+    -p "Explain why the sky is blue in two sentences." -n 64 --temp 0 \
+    --spec 2 --spec-model models/qwen3-0.6b/Qwen3-0.6B-Q8_0.gguf
+
 # HTTP API (OpenAI-style, SSE streaming with "stream": true)
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 serve \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
@@ -142,7 +148,8 @@ Options:
 | `--kv-rot on\|off` | orthogonal Hadamard rotation for quantized KV caches (default `on`; applies only when KV is quantized) |
 | `--prefix-cache on\|off` | `serve`: reuse KV rows for the common prefix of consecutive requests (default `on`) |
 | `--fit`, `--max-vram-mib N` | auto-fit GPU layers, routed experts, KV type and context to device memory; `--max-vram-mib` caps the budget for testing |
-| `--spec N`, `--spec-min-match M` | greedy n-gram speculative decoding with up to `N` draft tokens (default 0 = off) and suffix length `M` (default 3); also used by `serve` for greedy requests |
+| `--spec N`, `--spec-min-match M` | greedy speculative decoding with up to `N` draft tokens (default 0 = off): n-gram drafter with suffix length `M` (default 3), also used by `serve` for greedy requests |
+| `--spec-model PATH` | greedy speculation with a draft model GGUF that has the same vocabulary as the target (`generate` and `bench`; needs `--spec N`, at least 1); the draft model loads on the same device when it fits, else CPU |
 | `--logits-out FILE` | dump last-prompt-token logits (u32 count + f32[n]) |
 | `--bench-tokens N` | synthetic prompt length for `bench` when `-p` is omitted (default 256) |
 | `--json` | machine-readable stats |
@@ -222,6 +229,13 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
   rows are overwritten or masked later. It raises decode speed on repeated,
   structured or copy-heavy text and is a no-op on fresh prose where no n-gram
   match exists. It is greedy-only (sampled runs ignore it).
+* **Draft-model speculation (`--spec-model PATH`):** with `--spec N` and a
+  greedy CLI run, a second small model with the same vocabulary proposes the N
+  drafts greedily; the target verifies them with the same batch graph. The
+  draft engine mirrors the target's committed tokens (rewinds on rejection and
+  evaluates the last accepted draft when all are accepted). The vocabulary must
+  match token for token, and the draft model loads on the same device when it
+  fits, else on CPU. `serve` still uses the n-gram drafter only.
 * **Persistent graphs:** a single-token decode graph is built once per KV bucket
   and reused across steps, so the CUDA backend captures and replays it as a CUDA
   graph. A prefill graph is reused while `(n_tokens, bucket)` stays the same.
@@ -274,6 +288,20 @@ with the new architecture models added):
   0.76-0.86x (run `20261226_194944`: Qwen3 Q4 10568 / 292 vs 16104 / 385).
 * This laptop has large run-to-run noise (±10-20% or more, and worse when other
   apps are busy), so treat small differences as noise.
+
+Qwen3-4B-Instruct-2507 Q4_K_M (2.32 GiB) fits the 8 GB card fully: `--fit`
+plans 37/37 units, f16 KV ctx 4096 (est 2376 + 576 MiB, spare 3635 MiB), and
+`--fit -c 0` grows the context to 29696 (4176 MiB KV). Greedy 24 tokens match
+llama.cpp exactly on CUDA. Bench pp256/tg64: nyala CUDA 3533 / 76.5 tok/s vs
+llama-bench 2657 / 78.4 (1.33x prefill, 0.98x decode); CPU 95.5 / 15.1 vs
+98.4 / 16.7 (0.97x / 0.90x).
+
+Draft-model speculation (CUDA, Qwen3-4B target, prose prompt, bench -n 96):
+Qwen3-0.6B Q8_0 draft with `--spec 2` raises decode from 74.5-76.5 to
+98.4-99.0 tok/s (1.29-1.33x, 0.567 acceptance); Qwen3-0.6B Q4_K_M draft with
+`--spec 4` gives 90.5 tok/s on prose (1.18x, 0.35 acceptance) and 127.0 tok/s
+on a repeated code prompt (1.66x, 0.516 acceptance, exact 48-token text). On
+CPU a draft model helps little (K=3: 16.6 -> 18.5 tok/s; K=2 was slower).
 
 Larger model on the 8 GB card (`--fit`, Qwen3-30B-A3B-Instruct-2507 Q4_K_M,
 17.7 GiB weights, pp256/tg64): the planner puts 49/49 layers on the GPU with
@@ -369,11 +397,13 @@ last-prompt-token logits; latest run `tests/results/20261227_150242`:
 * The server prefix cache holds one entry (the last request's tokens); restart
   clears it. Cached-prefix logits differ from a cold prefill by tiny
   batch-shape rounding (KLD ~0.006), which can flip a near-tie greedy token.
-* Speculative decoding is greedy-only and n-gram based: no draft model yet,
-  and sampled (temperature > 0) runs ignore `--spec`. It speeds up repeated or
-  copy-heavy text (code edits, structured output) and gives little or no gain
-  on non-repeating prose. The verify batch has a different shape from the
-  single-token decode graph, so a near-tie greedy token can flip there too.
+* Speculative decoding is greedy-only: sampled (temperature > 0) runs ignore
+  `--spec`. The n-gram drafter speeds up repeated or copy-heavy text and gives
+  little or no gain on fresh prose; the optional draft model (`--spec-model`,
+  CLI only, not `serve`) helps on prose too, with gains that depend on how
+  often the draft agrees with the target. The verify batch has a different
+  shape from the single-token decode graph, so a near-tie greedy token can
+  flip there too (observed on prose with a draft model).
 * Only tested on this laptop; other hardware, OSes and GPUs are unverified.
 * Implemented architectures: `qwen3`, `qwen2`, `llama` (3.x dense),
   `qwen3moe` and `granitemoe`. Gemma, `qwen4exp` and other architectures are

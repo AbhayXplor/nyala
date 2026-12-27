@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Greedy n-gram speculative decoding checks (--spec).
+"""Greedy speculative decoding checks (--spec, n-gram and --spec-model draft).
 
 Covers:
   * CLI greedy text with spec on equals spec off (exact on CPU and on CUDA for
@@ -7,7 +7,10 @@ Covers:
   * verification near the context boundary (falls back to single-token decode),
   * bench speedup on repetitive/copy-heavy prompts (bench -p ... --spec 8),
   * serve with --spec: text equals CLI, and the server prefix cache still works
-    after a speculative request.
+    after a speculative request,
+  * draft-model speculation with --spec-model (Qwen3-4B target + Qwen3-0.6B
+    draft): exact text on a copy-heavy prompt, prose bench speedup, and clean
+    rejection of a draft model with a different vocabulary.
 Usage: python tests/spec_decode.py
 """
 import json
@@ -25,6 +28,10 @@ NYALA = ROOT / "build" / "nyala.exe"
 GGML = ROOT / "runtime" / "ggml"
 LL = ROOT.parent / "work" / "runtime" / "unsloth_b13656"
 QWEN = ROOT / "models" / "qwen3-0.6b" / "Qwen3-0.6B-Q4_K_M.gguf"
+QWEN_Q8 = ROOT / "models" / "qwen3-0.6b" / "Qwen3-0.6B-Q8_0.gguf"
+QWEN4B = ROOT / "models" / "qwen3-4b" / "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+LLAMA = ROOT / "models" / "llama-3.2-1b" / "Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+DRAFT_PROSE = "Explain why the sky is blue in two sentences."
 
 PROMPTS = {
     "code": "def add(a, b):\n    return a + b\n\ndef add(a, b):\n    return a + b\n\ndef add(a, b):\n    return",
@@ -46,9 +53,9 @@ def nyala(args, timeout=240):
     return p.returncode, p.stdout, p.stderr
 
 
-def gen_text(dev, prompt, n, extra, ctx=1024):
-    rc, out, err = nyala(["--device", dev, "-t", "6", "-c", str(ctx), "generate", "-m", str(QWEN), "-p", prompt, "-n", str(n), "--temp", "0"] + extra)
-    spec = next((l for l in err.splitlines() if l.startswith("[spec]")), "")
+def gen_text(dev, prompt, n, extra, ctx=1024, model=None):
+    rc, out, err = nyala(["--device", dev, "-t", "6", "-c", str(ctx), "generate", "-m", str(model or QWEN), "-p", prompt, "-n", str(n), "--temp", "0"] + extra)
+    spec = next((l for l in err.splitlines() if l.startswith("[spec]") and "drafts=" in l), "")
     # The CLI appends exactly one newline after the generated text; keep any
     # newlines that are part of the generated text itself.
     if out.endswith("\n"):
@@ -61,6 +68,17 @@ def gen_text(dev, prompt, n, extra, ctx=1024):
 def bench(dev, prompt, n, spec):
     rc, out, err = nyala(["--device", dev, "-t", "6", "-c", "1024", "bench", "-m", str(QWEN), "-p", prompt, "-n", str(n),
                           "--temp", "0", "--spec", str(spec), "--json"])
+    for l in out.splitlines():
+        if l.startswith("{"):
+            return json.loads(l)
+    return None
+
+
+def bench_model(dev, model, prompt, n, spec, draft):
+    args = ["--device", dev, "-t", "6", "-c", "1024", "bench", "-m", str(model), "-p", prompt, "-n", str(n), "--temp", "0", "--spec", str(spec), "--json"]
+    if draft:
+        args += ["--spec-model", str(draft)]
+    rc, out, err = nyala(args)
     for l in out.splitlines():
         if l.startswith("{"):
             return json.loads(l)
@@ -165,6 +183,34 @@ def main():
     sok = sspec >= 1
     print(f"{'PASS' if sok else 'FAIL'} serve --spec 8 logged [spec] lines={sspec}")
     ok &= sok
+
+    # 5) Draft-model speculation (--spec-model) on CUDA: Qwen3-4B target + Qwen3-0.6B draft
+    if QWEN4B.exists():
+        rc0, base, _, _ = gen_text("cuda", PROMPTS["code"], 48, [], model=QWEN4B)
+        rc1, got, err, sp = gen_text("cuda", PROMPTS["code"], 48, ["--spec", "4", "--spec-model", str(QWEN)], model=QWEN4B)
+        has_draft = any(l.startswith("[spec] draft model") for l in err.splitlines())
+        exact = rc0 == 0 and rc1 == 0 and got == base
+        good = exact and has_draft and "drafts=" in sp
+        print(f"{'PASS' if good else 'FAIL'} draft-model cuda code exact={exact} draft_log={has_draft} {sp}")
+        ok &= good
+        dr = QWEN_Q8 if QWEN_Q8.exists() else QWEN
+        a = bench_model("cuda", QWEN4B, DRAFT_PROSE, 96, 0, None)
+        b = bench_model("cuda", QWEN4B, DRAFT_PROSE, 96, 2, dr)
+        if a and b:
+            ratio = b["decode_tps"] / a["decode_tps"]
+            good = ratio >= 1.1 and b["spec_accepted"] > 0 and b["gen_tokens"] == 96
+            print(f"{'PASS' if good else 'FAIL'} draft-model cuda prose bench: tg {a['decode_tps']:.1f} -> {b['decode_tps']:.1f} ({ratio:.2f}x) "
+                  f"drafts={b['spec_drafts']} accepted={b['spec_accepted']} steps={b['spec_steps']}")
+            ok &= good
+        else:
+            print("FAIL draft-model bench: no JSON"); ok = False
+    if QWEN4B.exists() and LLAMA.exists():
+        rc, out, err = nyala(["--device", "cuda", "-t", "6", "-c", "1024", "generate", "-m", str(QWEN4B), "-p", "Hi", "-n", "4",
+                              "--temp", "0", "--spec", "4", "--spec-model", str(LLAMA)])
+        bad = rc != 0 and "same vocabulary" in err
+        print(f"{'PASS' if bad else 'FAIL'} draft-model wrong vocabulary rejected: rc={rc} msg={'same vocabulary' in err}")
+        ok &= bad
+
     print("RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

@@ -52,8 +52,10 @@ static void print_usage() {
         "  --kv-v T          V cache type (overrides --kv-type for V)\n"
         "  --kv-rot on|off   Hadamard rotation for quantized KV caches (default: on)\n"
         "  --prefix-cache on|off  serve: reuse the KV cache across requests (default: on)\n"
-        "  --spec N          greedy n-gram speculation: max draft tokens per step (default: 0 = off)\n"
+        "  --spec N          greedy speculation: max draft tokens per step (default: 0 = off; n-gram\n"
+        "                    drafter unless --spec-model is given)\n"
         "  --spec-min-match M  n-gram suffix length used for draft lookup (default: 3)\n"
+        "  --spec-model PATH   draft model GGUF with the same vocabulary (greedy generate/bench)\n"
         "  --fit             auto-fit GPU layers, routed experts, KV type and ctx to device memory\n"
         "  --max-vram-mib N  memory budget cap for --fit (testing; default: free device memory)\n"
         "  --logits-out FILE   dump last prompt logits (binary: u32 count + f32[n])\n"
@@ -86,8 +88,9 @@ struct Options {
     bool prefix_cache = true;  // serve: reuse KV rows for a shared prompt prefix
     bool fit = false;          // auto-fit placement/ctx/kv type to device memory
     int max_vram_mib = 0;      // --fit budget cap in MiB (0 = free device memory)
-    int spec = 0;              // greedy n-gram speculation: max draft tokens (0 = off)
+    int spec = 0;              // greedy speculation: max draft tokens (0 = off)
     int spec_min_match = 3;    // n-gram suffix length for draft lookup
+    std::string spec_model;    // draft model GGUF (empty = n-gram drafter)
     int port = 8080;
     std::string host = "127.0.0.1";
     std::string logits_out;
@@ -204,6 +207,10 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--spec-min-match");
             if (!v) return false;
             o.spec_min_match = atoi(v);
+        } else if (a == "--spec-model") {
+            const char* v = need("--spec-model");
+            if (!v) return false;
+            o.spec_model = v;
         } else if (a == "--fit") {
             o.fit = true;
         } else if (a == "--max-vram-mib") {
@@ -399,7 +406,7 @@ static void print_mem_line(const Loaded& L) {
                L.eng.kv_gpu_bytes / 1048576.0, L.eng.kv_cpu_bytes / 1048576.0);
 }
 
-static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
+static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* draft = nullptr) {
     const Model& m = L.model;
     std::vector<int> prompt_tokens;
     {
@@ -458,6 +465,21 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
     st.prefill_ms = now_ms() - tp0;
     st.ttft_ms = st.prefill_ms;
 
+    // Draft model prefill (not part of the target prefill timing). The draft
+    // engine then mirrors the target's committed tokens for greedy speculation.
+    if (draft) {
+        std::vector<float> dlogits;
+        for (int i = 0; i < (int) prompt_tokens.size(); i += draft->eng.n_batch) {
+            const int n = std::min(draft->eng.n_batch, (int) prompt_tokens.size() - i);
+            std::vector<int> chunk(prompt_tokens.begin() + i, prompt_tokens.begin() + i + n);
+            if (!draft->eng.eval(chunk, dlogits, err)) {
+                NYALA_LOG("[spec] draft prefill failed (%s); continuing without draft model", err.c_str());
+                draft = nullptr;
+                break;
+            }
+        }
+    }
+
     if (!o.logits_out.empty()) {
         FILE* f = fopen(o.logits_out.c_str(), "wb");
         if (f) {
@@ -477,7 +499,7 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
 
     // Greedy n-gram speculative decoding: verify [next, draft..., padding] in one
     // batch and keep the accepted prefix. Sampled (temp > 0) runs stay standard.
-    const bool use_spec = o.spec > 0 && o.samp.temp <= 0.0f;
+    bool use_spec = o.spec > 0 && o.samp.temp <= 0.0f;
     const int spec_max = use_spec ? std::min(o.spec, 32) : 0;
     const int spec_M = spec_max + 1;
     const int spec_match = std::max(1, o.spec_min_match);
@@ -501,7 +523,36 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
         if (L.eng.n_past >= L.eng.n_ctx) break;
         const double td = now_ms();
         if (use_spec && L.eng.n_past + spec_M <= L.eng.n_ctx) {
-            const std::vector<int> drafts = ngram_draft(history, spec_max, spec_match);
+            std::vector<int> drafts;
+            if (draft) {
+                // Draft-model proposals: greedily decode up to spec_max tokens
+                // from the draft engine, starting with the pending target token.
+                drafts.reserve((size_t) spec_max);
+                std::vector<float> dlogits;
+                int pending = next;
+                bool dok = true;
+                for (int i = 0; i < spec_max; ++i) {
+                    if (draft->eng.n_past >= draft->eng.n_ctx) {
+                        dok = false;
+                        break;
+                    }
+                    if (!draft->eng.eval({pending}, dlogits, err)) {
+                        dok = false;
+                        break;
+                    }
+                    const int d = argmax_logits(dlogits.data(), (int) dlogits.size());
+                    drafts.push_back(d);
+                    pending = d;
+                }
+                if (!dok) {
+                    NYALA_LOG("[spec] draft eval failed (%s); disabling draft model", err.c_str());
+                    draft = nullptr;
+                    drafts.clear();
+                    use_spec = false;
+                }
+            } else {
+                drafts = ngram_draft(history, spec_max, spec_match);
+            }
             if (!drafts.empty()) {
                 std::vector<int> batch;
                 batch.reserve((size_t) spec_M);
@@ -530,6 +581,22 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
                 }
                 const int bonus = argmax_logits(row_logits.data(), (int) row_logits.size());
                 L.eng.n_past = base_past + 1 + acc;
+                if (draft) {
+                    // The draft engine evaluated `next` and the first K-1 drafts.
+                    // Rewind it to the committed length; when all K drafts were
+                    // accepted, evaluate the last accepted draft so its KV row is
+                    // present for the next position.
+                    while (draft->eng.n_past < base_past + 1 + acc) {
+                        const int idx = draft->eng.n_past - (base_past + 1);
+                        if (idx < 0 || idx >= (int) drafts.size()) break;
+                        std::vector<float> dlogits;
+                        if (!draft->eng.eval({drafts[(size_t) idx]}, dlogits, err)) {
+                            draft = nullptr;
+                            break;
+                        }
+                    }
+                    if (draft) draft->eng.n_past = base_past + 1 + acc;
+                }
                 spec_drafts += (int) drafts.size();
                 spec_accepted += acc;
                 spec_steps++;
@@ -566,6 +633,15 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode) {
         if (!L.eng.eval({next}, logits, err)) {
             NYALA_LOG("error: decode eval failed: %s", err.c_str());
             break;
+        }
+        if (draft) {
+            // Keep the draft engine in sync on the non-speculative path.
+            std::vector<float> dlogits;
+            if (draft->eng.n_past < draft->eng.n_ctx && draft->eng.eval({next}, dlogits, err)) {
+                // ok
+            } else {
+                draft = nullptr;
+            }
         }
         const double dt = now_ms() - td;
         // In bench mode the first decode step builds/captures the decode graph; do not time it.
@@ -679,6 +755,7 @@ int main(int argc, char** argv) {
             NYALA_LOG("error: serve needs -m MODEL.gguf");
             return 2;
         }
+        if (!o.spec_model.empty()) NYALA_LOG("warning: --spec-model is not used by serve (use --spec for n-gram speculation)");
         if (!apply_fit(o)) return 1;
         ServeOptions so;
         so.ggml_dir = o.ggml_dir;
@@ -736,12 +813,50 @@ int main(int argc, char** argv) {
     if (!bench_mode) NYALA_LOG("[load] %s | %s | device=%s", model_summary(L.model).c_str(), version(), ggml_backend_dev_name(L.env.dev));
     if (!bench_mode) print_mem_line(L);
 
+    // Optional draft model for greedy speculation (CLI generate/bench only).
+    Loaded D;
+    Loaded* draft = nullptr;
+    if (!o.spec_model.empty() && o.spec > 0 && o.samp.temp <= 0.0f) {
+        Options od = o;
+        od.model = o.spec_model;
+        od.ctx = L.eng.n_ctx;
+        od.n_gpu_layers = -1;  // all draft layers on GPU when it fits
+        od.n_cpu_moe = 0;
+        od.kv_type_k = GGML_TYPE_F16;
+        od.kv_type_v = GGML_TYPE_F16;
+        od.kv_rot = 0;
+        bool dok = load_everything(D, od, o.device);
+        if (!dok && o.device != "cpu") dok = load_everything(D, od, "cpu");
+        if (dok) {
+            bool vocab_ok = D.tok.n_vocab == L.tok.n_vocab;
+            if (vocab_ok) {
+                for (int i = 0; i < L.tok.n_vocab; ++i) {
+                    if (D.tok.piece(i, true) != L.tok.piece(i, true)) {
+                        vocab_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!vocab_ok) {
+                NYALA_LOG("error: --spec-model must use the same vocabulary as the target model");
+                free_everything(D);
+                free_everything(L);
+                return 1;
+            }
+            draft = &D;
+            NYALA_LOG("[spec] draft model %s | device=%s | ctx=%d", model_summary(D.model).c_str(), ggml_backend_dev_name(D.env.dev), D.eng.n_ctx);
+        } else {
+            NYALA_LOG("warning: --spec-model could not be loaded (%s); continuing without a draft model", D.err.c_str());
+        }
+    }
+
     int rc = 0;
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif
-    rc = run_generation(L, o, bench_mode);
+    rc = run_generation(L, o, bench_mode, draft);
 
+    if (draft) free_everything(D);
     free_everything(L);
     return rc;
 }
