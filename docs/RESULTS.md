@@ -1058,3 +1058,37 @@ engine lock. During a 1.66 s chat generation (900 max tokens, Qwen3-0.6B):
 `/health` 18 ms, `/v1/models` 15 ms, `/v1/system` 17 ms, all HTTP 200. Two
 concurrent text completions both succeeded (queued). `tests/serve_concurrent.py`
 2/2 pass; `tests/serve_prefix.py cuda` PASS; `tests/image_api.py` 12/12 pass.
+
+## 12. Automatic hardware defaults and model download validation
+
+### 12a. Thread count default = physical CPU cores
+
+The old default (`-t 6`) was a fixed number. Nyala now detects physical CPU
+cores at startup (`GetLogicalProcessorInformationEx`, with a logical/2
+fallback) and uses that when `-t` is not given. On the i7-13620H (10 cores,
+16 threads), CPU Qwen3-0.6B Q4, ctx 2048, pp128/tg64, two interleaved runs:
+
+| Runs | default (10 cores) decode | `-t 6` decode | default prefill | `-t 6` prefill |
+| --- | --- | --- | --- | --- |
+| 1 | 86.0 tok/s | 80.9 tok/s | 755 tok/s | 686 tok/s |
+| 2 | 78.7 tok/s | 75.8 tok/s | 698 tok/s | 637 tok/s |
+| Sweep | 10 = 85.0 best; 12 = 81.2; 8 = 80.0; 6 = 79.0; 4 = 75.8 (single run) | | | |
+
+Gain over the old default: +4-6% decode and +10% prefill. Benchmarks and tests
+still pass an explicit `-t` so their comparisons stay controlled.
+
+### 12b. `nyala pull` verified with real downloads
+
+- Direct URL: `pull https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf`
+  downloaded 19,077,344 bytes; `nyala generate` on the file produced text
+  (llama architecture, load 230 ms).
+- Hugging Face resolver: `pull hf://ggml-org/tiny-llamas:q4_0` listed the tree
+  through the HF API, selected the one matching file
+  (`stories15M-q4_0.gguf`) and downloaded it to
+  `<models-dir>/tiny-llamas/`. Quant matching is case-insensitive.
+- Both test downloads were removed after the check.
+
+Still not re-run: a fresh multi-GB image-model download through `nyala pull`
+(recipe metadata and the presence check are verified; URLs of both recipes
+were checked with HTTP HEAD, and the bad FLUX.1-schnell VAE URL in
+`z-image-turbo` was replaced with the public Comfy-Org file).

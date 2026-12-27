@@ -34,7 +34,7 @@ static void print_usage() {
         "global options:\n"
         "  --ggml-dir DIR    directory with ggml runtime DLLs (default: runtime/ggml)\n"
         "  --device DEV      auto | cpu | cuda | <name substring>  (default: auto)\n"
-        "  -t, --threads N   CPU threads (default: 6)\n"
+        "  -t, --threads N   CPU threads (default: auto = physical CPU cores; e.g. 10 on i7-13620H)\n"
         "  -c, --ctx N       KV cache context size; 0 = auto-fit to free device memory (default: 4096)\n"
         "  -b, --batch N     prefill batch size (default: 256)\n"
         "  -ngl, --n-gpu-layers N  layer units on GPU: last N blocks plus the output head; -1 = all (default)\n"
@@ -88,7 +88,7 @@ struct Options {
     std::string model;
     std::string prompt;
     std::string system;
-    int threads = 6;
+    int threads = 0;  // 0 = auto: physical CPU cores (detected at startup)
     int ctx = 4096;
     int batch = 256;
     int n_gpu_layers = -1;   // -1 = all layer units (blocks + head) on GPU when a GPU is used
@@ -124,6 +124,32 @@ struct Options {
     int image_w = 0, image_h = 0, image_steps = 0;  // image command (0 = recipe default)
     SamplerCfg samp;
 };
+
+// Physical CPU cores (not hyperthreads): the best default for llama-like
+// matrix work on hybrid and SMT CPUs (i7-13620H: 10 cores vs 16 threads;
+// measured CPU Qwen3-0.6B decode 85.0 tok/s at 10, 79.0 at 6, 81.2 at 12).
+static int physical_cpu_cores() {
+#ifdef _WIN32
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<char> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+            int n = 0;
+            size_t off = 0;
+            while (off < len) {
+                const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + off);
+                if (e->Relationship == RelationProcessorCore) n++;
+                if (e->Size == 0) break;
+                off += e->Size;
+            }
+            if (n > 0) return n;
+        }
+    }
+#endif
+    const unsigned hc = std::thread::hardware_concurrency();
+    return hc >= 2 ? (int) (hc / 2) : 1;
+}
 
 static bool parse_args(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; ++i) {
@@ -885,6 +911,9 @@ int main(int argc, char** argv) {
     Options o;
     if (!parse_args(argc, argv, o)) return 2;
     if (o.ggml_dir.empty()) o.ggml_dir = default_ggml_dir(argv[0]);
+    if (o.threads <= 0) o.threads = physical_cpu_cores();
+    if (o.threads < 1) o.threads = 1;
+    if (o.threads > 64) o.threads = 64;
 
     if (o.cmd.empty() || o.cmd == "help") {
         print_usage();
