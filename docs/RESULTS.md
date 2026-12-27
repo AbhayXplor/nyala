@@ -733,6 +733,87 @@ With the 0.6B draft model, decode on prose rises to 98-99 tok/s (see 3e-bis).
 * Draft model with large K (8) or on CPU was slower than no speculation; a
   draft model of the same size class and vocabulary is still required.
 
+## 5e. Generalized layer builder, Gemma 2 and OLMo 2
+
+* One feature-flag layer builder (`build_layer_generic`) replaces the separate
+  builders for qwen3, qwen2/llama, gemma3 and granite/qwen3moe. Model choices
+  became `HParams` flags: `f_attn_norm`, `f_qk_norm`, `f_qk_norm_full`,
+  `f_geglu`, `f_post_attn_norm`, `f_post_ffn_norm`, `attn_logit_softcap`,
+  `final_logit_softcap`. `gpt-oss` keeps its own builder. `is_swa`/`has_swa`
+  are no longer architecture lists; any model with `swa_window > 0 &&
+  swa_pattern > 1` gets the ring cache. The fit planner picks the default
+  sliding-window pattern from the architecture.
+* Adding `gemma2` and `olmo2` needed only a metadata block, validation flags
+  and the arch entry (no new layer code). Gemma 2 attention softcap uses
+  `ggml_flash_attn_ext`'s logit-softcap argument on CUDA and `scale -> tanh ->
+  scale` before softmax on the CPU manual path.
+* Correctness (CPU + CUDA, 24 greedy tokens, two prompts; stamp
+  `20261227_195610`): gemma2-2b-it Q4_K_M and OLMo-2-0425-1B-Instruct Q4_K_M:
+  4 PASS / 4 INFO / 0 FAIL. CPU logits are bit-identical to llama.cpp
+  (`maxdiff 0.00000`, `KLD 0`); greedy text is exact on CPU and CUDA. CUDA
+  `KLD` is 0.000000-0.000005, argmax equal on all cases.
+* Full `verify.py` run after the refactor on the original 7 models
+  (`20261227_195737`): 12 PASS / 12 INFO / 0 FAIL, CPU `KLD 0` and exact text
+  everywhere, no regression.
+* Bench on CUDA (pp256/tg64, single runs, `-b 256`):
+  - gemma2-2b Q4_K_M: 4725 pp / 103.0 tg vs llama-bench 5701 / 107.4
+    (0.83x / 0.96x), `--fit` plans 27/27 units fully on GPU.
+  - olmo2-1b Q4_K_M: 8954 pp / 190.9 tg vs llama-bench 9978 / 243.2
+    (0.90x / 0.78x; decode noise is large, an earlier run gave 221.3), `--fit`
+    17/17 units fully on GPU.
+
+## 5f. Scheduler op-offload autotune (`--op-offload auto|on|off`)
+
+Research finding: llama.cpp runs hybrid MoE prefill fast because CPU expert
+weights stay in a host buffer and the scheduler's `op_offload` moves
+weight-using ops with a large batch to the GPU, copying weights once per
+ubatch. nyala's scheduler had `op_offload=false`, so a hybrid model never used
+its GPU for expert matmuls in prefill.
+
+nyala now creates the scheduler with `op_offload` from `--op-offload`. In
+`auto` (default), `Engine::autotune` evaluates a real prefill batch of
+`min(256, n_batch, n_ctx)` synthetic tokens (warm-up plus two timed runs, faster
+kept, for off and on) and picks on only when `t_on < t_off * 0.97`. Models with
+single-device placement skip the probe. The probe size matters: a 32-token
+probe chose wrong for gpt-oss, and a 128-token probe landed on the crossover
+(measured on one run: 128 tokens off 1149 ms vs on 1178 ms, bench at 256 tokens
+224 vs 108 tok/s), so the probe uses the real chunk size up to 256.
+`NYALA_OP_OFFLOAD=1|0` overrides the probe. Run-to-run noise on this laptop is
+large; the two-run minimum reduces, but does not remove, probe noise.
+
+Measured (CUDA, -t 6, ctx 1024, pp256/tg64 unless noted):
+
+| model / mode | op-offload | prefill tok/s | decode tok/s |
+|---|---|---:|---:|
+| gpt-oss-20b MXFP4 `--fit -c 512` | off | 99.3 | 36.2 |
+| | on | 243.5 | 36.8 |
+| | auto (picked on) | 244.3 | 37.0 |
+| gpt-oss-20b `--fit -c 0` (ctx 12032) | on | 239.5 | 35.1 |
+| granite-3.1-3b `--cpu-moe` | off | 241 | 63.9 |
+| | on | 791 | 71.0 |
+| | auto (picked on) | 780 | 71.2 |
+| qwen3-0.6b Q4 `-ngl 14` | off | 844 | 140 |
+| | on | 4125 | 134 |
+| qwen3-30b-a3b Q4 `--fit` (34 expert layers on CPU) | off | 125 | 30.8 |
+| | on | 115 | 32.7 |
+| | auto (picked off) | 119 | 32.1 |
+
+* gpt-oss prefill is now 244 vs llama-bench 274 tok/s (0.89x, was 0.36x),
+  decode 37.0 vs 36.8 (1.01x). `tests/gpt_oss.py` passes with
+  `NYALA_OP_OFFLOAD=1` (greedy text exact, short and 345-token prompts).
+  `--fit -c 0` still loads (ctx 12032, 309 MiB device free) and keeps the
+  prefill gain.
+* The auto probe picked the better mode in all cases: on for gpt-oss and
+  granite `--cpu-moe`, off for qwen3-30b-a3b. Re-run after moving the probe to
+  256 tokens with two timed runs: gpt-oss auto picked on (probe off 2785.1 ms,
+  on 1021.8 ms) and measured 242.1 / 36.2 tok/s; granite `--cpu-moe` auto
+  picked on (1067.5 vs 310.5 ms), 747.4 / 72.2 tok/s; qwen3-30b `--fit` auto
+  picked off (1972.4 vs 2173.5 ms), 111.9 / 29.8 tok/s.
+* Negative result: qwen3-30b-a3b loses about 8% prefill with op-offload on.
+  Each batch uploads 11.4 GB of expert weights; this batch does not pay it
+  back. op-offload is a trade-off between upload bytes per batch and batch
+  size, not a universal win. Auto keeps it off.
+
 ## 6. Environment notes
 
 * CUDA: driver 12.7, runtime in the bundle 12.4; prebuilt `ggml-cuda.dll`

@@ -3,6 +3,34 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Generic feature-flag layer builder (`build_layer_generic`): dense and
+  softmax-routed MoE architectures share one layer path driven by `HParams`
+  flags (`f_attn_norm`, `f_qk_norm`, `f_qk_norm_full`, `f_geglu`,
+  `f_post_attn_norm`, `f_post_ffn_norm`, `attn_logit_softcap`,
+  `final_logit_softcap`) instead of one builder per architecture. `gpt-oss`
+  keeps its own builder. `is_swa`/`has_swa` no longer list architectures.
+  Existing models stay bit-identical on CPU (verify.py: `KLD 0`).
+- `gemma2` architecture: embedding scale, GeGLU, sandwich norms, attention
+  logit softcap 50, final logit softcap 30, sliding-window pattern 2 (even
+  layers local), tied output, RoPE NEOX. `olmo2` architecture: no pre-attention
+  or pre-FFN norm, RMS norm over the full Q/K projections, post-attention and
+  post-FFW norms, SwiGLU, RoPE NEOX, optional sliding window. Both use only a
+  model.cpp descriptor block (no new layer code). Verify: gemma2-2b Q4_K_M and
+  olmo2-1b Q4_K_M PASS on CPU and CUDA (CPU logits bit-identical, `KLD 0`;
+  CUDA `KLD <= 0.000005`, greedy text exact). Fit planner now takes the
+  default sliding-window pattern from the architecture.
+- `--op-offload auto|on|off` (also `NYALA_OP_OFFLOAD=1|0`): lets the ggml
+  scheduler copy CPU expert weights to the GPU for large-batch ops (the
+  llama.cpp hybrid prefill mechanism). `auto` (default) runs a load-time
+  autotune probe on a real prefill batch (`min(256, -b, -c)` tokens, warm-up
+  plus two timed runs, faster kept) and picks on only if it is at least 3%
+  faster than off. Measured (CUDA, -t 6):
+  gpt-oss-20b MXFP4 `--fit -c 512` prefill 99.3 -> 243.5 tok/s (2.45x),
+  decode 36.2/36.8; with `--fit -c 0` (ctx 12032): 239.5/35.1. Granite 3.1-3B
+  `--cpu-moe`: 241 -> 791 tok/s prefill, decode 63.9 -> 71.0. Qwen3-0.6B
+  `-ngl 14`: 844 -> 4125 tok/s prefill. Qwen3-30B-A3B `--fit`: 125 -> 115
+  tok/s (upload of 11.4 GB is not amortized), auto picks off. `gpt_oss.py`
+  passes with op-offload on.
 - `gpt-oss` architecture (GPT-OSS-20B MXFP4, 12.1 GB `ggml-org` GGUF; also
   read as `gptoss`): attention sinks, alternating sliding-window 128 / full
   attention, YaRN RoPE, Q/K/V/O biases, post-attention norm, MXFP4 MoE 32

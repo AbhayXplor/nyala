@@ -31,7 +31,9 @@ API. See the GitHub issues and milestones.
 | `qwen2` (dense: RMSNorm, GQA, q/k/v attention biases, optional output bias, RoPE NEOX, SwiGLU, tied or untied output) | Qwen2-0.5B-Instruct Q4_K_M | yes | yes |
 | `qwen3moe` (Qwen3 attention with QK-norm, RoPE NEOX + MoE FFN, 128 experts top-8, no shared expert) | Qwen3-30B-A3B-Instruct-2507 Q4_K_M | yes | yes (needs `--fit` / `--n-cpu-moe` on an 8 GB card) |
 | `gemma3` (dense: RMSNorm, GQA, QK-norm, GeGLU, 4 norms per layer, sliding-window pattern 5:1 with per-layer RoPE base, optional linear RoPE scaling on global layers, tied output) | Gemma-3-1B-It Q4_K_M, Gemma-3-4B-It Q4_K_M | yes | yes |
-| `gpt-oss` (also `gptoss`) (MXFP4 MoE 32 experts top-4 with expert biases, Q/K/V/O biases, attention sinks, alternating sliding-window 128 / full attention, YaRN RoPE, `swiglu_oai`, post-attention norm) | GPT-OSS-20B MXFP4 | yes (slow prefill) | yes (needs `--fit`; experts split CPU/GPU) |
+| `gemma2` (dense: RMSNorm, GQA, GeGLU, sandwich norms, attention/final logit softcap, sliding-window pattern 2 (even layers local), RoPE NEOX, tied output) | Gemma-2-2B-It Q4_K_M | yes | yes |
+| `olmo2` (dense: no pre-attention/pre-FFN norms, full-vector Q/K RMS norm, post-attention/post-FFW norms, SwiGLU, RoPE NEOX, optional sliding window) | OLMo-2-0425-1B-Instruct Q4_K_M | yes | yes |
+| `gpt-oss` (also `gptoss`) (MXFP4 MoE 32 experts top-4 with expert biases, Q/K/V/O biases, attention sinks, alternating sliding-window 128 / full attention, YaRN RoPE, `swiglu_oai`, post-attention norm) | GPT-OSS-20B MXFP4 | yes (prefill slower than llama.cpp) | yes (needs `--fit`; experts split CPU/GPU, op-offload auto) |
 
 ## Layout
 
@@ -150,6 +152,7 @@ Options:
 | `--kv-rot on\|off` | orthogonal Hadamard rotation for quantized KV caches (default `on`; applies only when KV is quantized) |
 | `--prefix-cache on\|off` | `serve`: reuse KV rows for the common prefix of consecutive requests (default `on`) |
 | `--fit`, `--max-vram-mib N` | auto-fit GPU layers, routed experts, KV type and context to device memory; `--max-vram-mib` caps the budget for testing |
+| `--op-offload auto\|on\|off` | scheduler copies host (CPU expert) weights to the GPU for large-batch ops; `auto` (default) probes a prefill of up to 256 tokens at load time and picks on only when it is at least 3% faster; `NYALA_OP_OFFLOAD=1\|0` overrides the probe |
 | `--spec N`, `--spec-min-match M` | greedy speculative decoding with up to `N` draft tokens (default 0 = off): n-gram drafter with suffix length `M` (default 3), also used by `serve` for greedy requests |
 | `--spec-model PATH` | greedy speculation with a draft model GGUF that has the same vocabulary as the target (`generate` and `bench`; needs `--spec N`, at least 1); the draft model loads on the same device when it fits, else CPU |
 | `--logits-out FILE` | dump last-prompt-token logits (u32 count + f32[n]) |
@@ -187,8 +190,9 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
 
 ## What the runtime does
 
-* **GGUF loading:** parses metadata for `qwen3`, `qwen2`, `llama`, `qwen3moe`
-  and `granitemoe`, discovers split shards, validates tensor shapes, maps shard
+* **GGUF loading:** parses metadata for `qwen3`, `qwen2`, `llama`, `qwen3moe`,
+  `granitemoe`, `gemma3`, `gemma2`, `olmo2` and `gpt-oss`, discovers split
+  shards, validates tensor shapes, maps shard
   files and copies weights into one backend buffer (or GPU buffer + CPU buffer).
   Llama `rope_freqs.weight` frequency factors are copied per layer so each
   layer's RoPE reads factors on its own device; Qwen2 Q/K/V and output biases
@@ -212,9 +216,22 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
   routed expert tensors of the first N layers on CPU so attention stays on GPU.
   `token_embd.weight` follows the head device: for tied models (no
   `output.weight`) it is the output head, so a GPU head must read it on the
-  GPU. Each layer's KV cache lives on the device of its weights. The scheduler
-  runs with `op_offload=false`, so host weights are never copied to VRAM behind
-  the memory budget.
+  GPU. Each layer's KV cache lives on the device of its weights. The scheduler's
+  `op_offload` is chosen by the load-time autotune probe (next bullet), so host
+  weights are copied to VRAM only when that measured faster.
+* **Automatic op-offload (`--op-offload auto`):** for hybrid placements, the
+  ggml scheduler can copy host (CPU expert) weights to the GPU for large-batch
+  ops such as prefill. `auto` times a real prefill batch of up to 256 tokens
+  with off and on (warm-up plus two timed runs each, faster kept) after load,
+  and enables it only when it is at least 3% faster; single-device models skip
+  the probe.
+  `--op-offload on|off` fixes the choice; the log prints
+  `[autotune] op_offload=...` with both timings. See RESULTS 5f.
+* **Generic layer builder:** all architectures except `gpt-oss` share one
+  layer builder driven by `HParams` feature flags (attention norm, QK norm,
+  GeGLU, sandwich norms, logit softcaps, MoE/shared expert). A new dense or
+  softmax-routed MoE model needs only a metadata block and validation flags in
+  `model.cpp`.
 * **Host readback:** in GPU mode, logits are copied asynchronously into a
   pinned host buffer and read after one scheduler sync; inputs are uploaded
   asynchronously on the backend stream. The verify graph fetches all rows once
@@ -327,11 +344,31 @@ measured 113.4 / 25.5 in the same shape, and pure CPU 60.8 / 19.3 (nyala CPU:
 `--fit` output equals an explicit `-ngl 49 --n-cpu-moe 34 -c 4096 --kv-type f16`
 run.
 
+Scheduler op-offload autotune (`--op-offload auto`, CUDA, -t 6, ctx 1024,
+pp256/tg64): on GPT-OSS-20B MXFP4 `--fit -c 512`, prefill rises from 99.3 to
+243.5 tok/s (2.45x) and decode stays at 36.8 (was 36.2); auto picks on and
+measures 244.3 / 37.0, versus llama-bench 274 / 36.8 (0.89x prefill, 1.01x
+decode; prefill was 0.36x before). Granite 3.1-3B `--cpu-moe` prefill rises
+from 241 to 791 tok/s and decode from 63.9 to 71.0; auto picks on (780 /
+71.2). Qwen3-0.6B `-ngl 14` prefill rises from 844 to 4125 tok/s. Qwen3-30B-A3B
+`--fit` drops from 125 to 115 tok/s prefill with op-offload on (11.4 GB upload
+per batch is not amortized), so auto picks off (119 / 32.1). `--fit -c 0` on
+GPT-OSS still loads (ctx 12032, 309 MiB free) and keeps the prefill gain
+(239.5 / 35.1).
+
+Gemma-2-2B-It Q4_K_M and OLMo-2-0425-1B-Instruct Q4_K_M (CUDA, `--fit -c 1024
+-b 256`, pp256/tg64, single runs): Gemma 2 4725 / 103.0 tok/s vs llama-bench
+5701 / 107.4 (0.83x / 0.96x); OLMo 2 8954 / 190.9 vs 9978 / 243.2 (0.90x /
+0.78x; decode noise is large on this laptop, an earlier run gave 221.3). Both
+plan fully on GPU.
+
 Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
 * Partial offload: `-ngl 14` moves Qwen3 to 117 MiB GPU + 256 MiB CPU weights
-  (1074 / 126 tok/s pp/tg vs 11175 / 211 all-GPU); `--cpu-moe` moves Granite
-  from 1863 MiB to 119 MiB GPU weights (270 / 72 tok/s, still faster than the
-  pure CPU run 199 / 58). VRAM is saved; speed drops as layers move to CPU.
+  (1074 / 126 tok/s pp/tg vs 11175 / 211 all-GPU with op-offload off; with the
+  automatic op-offload probe on, Qwen3 reaches 4125 / 134); `--cpu-moe` moves
+  Granite from 1863 MiB to 119 MiB GPU weights (270 / 72 with op-offload off,
+  780 / 71.2 with auto; still faster than the pure CPU run 199 / 58). VRAM is
+  saved; speed drops as layers move to CPU.
 * KV quantization: q8_0 cuts Qwen3 KV at ctx 1024 from 112 to 60 MiB with the
   same greedy text and KLD 0.012 vs llama.cpp (q8_0 also there); q4_0 cuts it to
   32 MiB but changed the argmax in our test, so q8_0 is the safe choice.
@@ -371,20 +408,25 @@ Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
   prefix cache).
 
 Correctness against llama.cpp (`tests/verify.py`, 24 greedy tokens and
-last-prompt-token logits; latest run `tests/results/20261227_172834`:
-12 PASS, 12 INFO, 0 FAIL, covering qwen3, granite, llama-3.2-1b, qwen2 and
-gemma3-1b; gemma3-1b has a third ~870-token prompt that wraps the 768-row
-sliding-window ring cache):
+last-prompt-token logits; latest full run `tests/results/20261227_195737`:
+12 PASS, 12 INFO, 0 FAIL after the generic layer builder, covering qwen3,
+granite, llama-3.2-1b, qwen2 and gemma3-1b; gemma3-1b has a third ~870-token
+prompt that wraps the 768-row sliding-window ring cache. Gemma 2 and OLMo 2
+were checked with the same verify logic (stamp `20261227_195610`): 4 PASS,
+4 INFO, 0 FAIL; both cases are now in `verify.py`):
 
 * CPU logits are bit-identical to llama.cpp (`maxdiff 0.00000`, `KLD 0`) for
-  all 7 models on all prompts (including the Gemma 3 ring-wrap prompt); greedy
+  all 9 models on all prompts (including the Gemma 3 ring-wrap prompt); greedy
   text is exact.
 * CUDA logits are very close to llama.cpp: Qwen3 Q4 `KLD 0.000000/0.000000`
   (max diff 0.0011/0.0169), Qwen3 Q8 `KLD 0.000003`, Granite MoE
   `KLD 0.000001/0.000008`, Llama-3.2-1B `KLD 0.000063/0.000002` (max diff
   0.077/0.066), Qwen2-0.5B max diff 0.00000, Gemma3-1B `KLD 0.000004/0.000011`
   on short prompts and 0.001812 on the ~870-token ring-wrap prompt (text and
-  argmax exact); all argmax same and all CUDA greedy texts exact.
+  argmax exact); Gemma2-2B `KLD 0.000002` (max diff 0.022/0.130) and
+  OLMo2-1B `KLD <= 0.000005` (max diff 0.054/0.057); all argmax same and all
+  CUDA greedy texts exact. Attention softcap on Gemma 2 works on both the CUDA
+  flash-attention path and the CPU manual path.
 * GPT-OSS-20B MXFP4 is checked by `tests/gpt_oss.py --long` against
   llama-completion (`-ncmoe 13`, CUDA): greedy text is exact on a short prompt
   and on a 345-token prompt that passes the sliding-window ring (RESULT:
@@ -424,11 +466,13 @@ head to the GPU, Qwen3 Q4 prompt 0 differed at a near tie after 64 chars
   `--fit -c 0` grows to 131072 tokens of context on the 8 GB card. Gemma 3
   27B's different attention scale (`query_pre_attn_scalar` 168) is not handled;
   1B/4B/12B use the standard 1/sqrt(head_dim).
-* GPT-OSS-20B decodes at about 0.9x of llama.cpp in the same hybrid placement
-  (33 vs 37 tok/s with 13 of 24 expert layers on CPU) but prefill is about
-  3x slower (93 vs 274 tok/s) because the batched CPU expert matmuls are less
-  efficient than llama.cpp's; CPU-only prefill is also slower (32 vs 39-48
-  tok/s). The GGUF must be loaded whole in RAM+VRAM (about 11.5 GiB of
+* GPT-OSS-20B hybrid placement now matches llama.cpp decode (37.0 vs 36.8
+  tok/s) and reaches 0.89x prefill (244 vs 274 tok/s) with `--op-offload auto`
+  (was 93 tok/s prefill). CPU-only prefill is still slower (32 vs 39-48
+  tok/s). The op-offload probe uploads CPU expert weights on every large-batch
+  ubatch, so it wins only when the batch gain pays for the upload: it helps
+  GPT-OSS and Granite `--cpu-moe`, and it loses on Qwen3-30B-A3B (auto keeps
+  it off). The probe adds its timing cost to startup for hybrid models. The GGUF must be loaded whole in RAM+VRAM (about 11.5 GiB of
   weights); `--fit` chooses 13 CPU expert layers and ~12k context on this
   card. The chat (harmony) template is not built in: the tokenizer loads it
   from the GGUF but nyala does not apply chat templates yet (issue #16), so
@@ -454,9 +498,12 @@ head to the GPU, Qwen3 Q4 prompt 0 differed at a near tie after 64 chars
   flip there too (observed on prose with a draft model).
 * Only tested on this laptop; other hardware, OSes and GPUs are unverified.
 * Implemented architectures: `qwen3`, `qwen2`, `llama` (3.x dense),
-  `qwen3moe`, `granitemoe`, `gemma3` and `gpt-oss`. `qwen4exp` and other
-  architectures are not implemented; per-layer head-count arrays are not
-  supported yet.
+  `qwen3moe`, `granitemoe`, `gemma3`, `gemma2`, `olmo2` and `gpt-oss`.
+  `qwen4exp` and other architectures are not implemented; per-layer head-count
+  arrays are not supported yet. Gemma 2 27B's attention scale rule is coded
+  from llama.cpp (46 layers) but only 2B was tested. OLMo 2 sliding-window
+  layers and YaRN are coded from llama.cpp but the tested 1B model has no
+  sliding window.
 
 ## Tests and benchmarks
 

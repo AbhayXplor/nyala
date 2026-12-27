@@ -14,8 +14,27 @@
 
 ## Architectures
 
-`src/model.cpp` parses the architecture and validates shapes; `src/engine.cpp`
-builds layers per architecture:
+`src/model.cpp` parses the architecture metadata and validates shapes. It sets
+feature flags on `HParams`, and `src/engine.cpp` builds every layer through one
+generic builder (`build_layer_generic`) that reads those flags. A new dense or
+softmax-routed MoE architecture needs only an arch entry, a metadata block and
+validation flags, not new layer code. `gpt-oss` keeps its own builder
+(attention sinks, `swiglu_oai`, biased top-k router).
+
+Flags: `f_attn_norm` (pre-attention norm; off for `olmo2`), `f_qk_norm`
+(per-head Q/K RMS norm), `f_qk_norm_full` (RMS norm over the whole Q/K
+projection before the head split), `f_geglu` (GeGLU tanh instead of SwiGLU),
+`f_post_attn_norm` / `f_post_ffn_norm` (sandwich norms on sublayer outputs
+before the residual add), `attn_logit_softcap` and `final_logit_softcap`
+(`cap * tanh(x / cap)`), plus the existing `embedding_scale`, `residual_scale`,
+`logit_scale`, `swa_window` / `swa_pattern`, MoE counts and `n_ff_shexp`.
+Q/K/V/O biases are detected from tensors. The pre-FFN norm is used when
+`ffn_norm.weight` exists (`olmo2` has none). Attention softcap is passed to
+`ggml_flash_attn_ext`; on the manual path it is `scale -> tanh -> scale ->
+softmax`. Any architecture with `swa_window > 0 && swa_pattern > 1` gets the
+window mask and ring cache on local layers (`is_swa(il)`).
+
+Architecture entries:
 
 * `qwen3`: RMSNorm + GQA attention with QK-norm and RoPE NEOX, SwiGLU FFN.
 * `qwen2`: same attention without QK-norm, with q/k/v biases, optional output
@@ -35,7 +54,17 @@ builds layers per architecture:
   GeGLU (`geglu_split`, tanh approximation), embedding scale sqrt(n_embd).
   The engine builds two mask inputs (causal and sliding-window) and picks one
   per layer.
-* Sliding-window ring cache (Gemma 3 and `gpt-oss`): every layer has its own
+* `gemma2`: embedding scale sqrt(n_embd), no QK-norm, GeGLU, sandwich norms,
+  attention logit softcap (50) and final logit softcap (30), sliding window
+  (pattern 2 default: even layers local; key
+  `attention.sliding_window_pattern` if present), RoPE NEOX. Attention scale
+  1/sqrt(head_dim); 46-layer (27B) models use 1/sqrt(n_embd/n_head).
+* `olmo2`: no pre-attention norm and no pre-FFN norm; RMS norm over the full Q
+  and K projections (`attn_q_norm` width n_embd, `attn_k_norm` width
+  kv_heads*head_dim) before the head split; post-attention and post-FFW norms
+  on the sublayer outputs before the residual add; SwiGLU, RoPE NEOX; optional
+  sliding window (default pattern 4).
+* Sliding-window ring cache (Gemma 3, Gemma 2, OLMo 2 with SWA, `gpt-oss`): every layer has its own
   row count `kv_rows[il]`: global layers keep `n_ctx_pad` rows, sliding-window
   layers keep a ring of `R = min(n_ctx_pad, pad(swa_window + max(n_batch,128) -
   1, 256))` rows. Position `p` is written to row `p % R` (a second index input
@@ -96,6 +125,9 @@ version).
 * Manual path (`--flash-attn off`): `ggml_mul_mat(k, q)` (with
   `ggml_prec_set_acc(..., GGML_PREC_F32)`), `ggml_soft_max_ext` with the mask,
   `ggml_mul_mat(v, kq)`. Useful as a reference and when FA is unavailable.
+  Attention logit softcap (`gemma2`) uses the `logit_softcap` argument of
+  `ggml_flash_attn_ext` on the flash path and explicit `scale -> tanh -> scale`
+  before `softmax(scale=1)` on the manual path.
 
 ## Memory and placement
 
@@ -114,8 +146,18 @@ version).
 * KV cache: one GPU buffer and one CPU buffer; each layer's K and V tensors are
   allocated on the device of the layer's weights. KV size uses
   `ggml_row_size` per type.
-* Scheduler: created with `op_offload=false`. nyala does its own placement, so
-  the scheduler must not copy host weights to VRAM behind the memory budget.
+* Scheduler: `ggml_backend_sched` with `op_offload` chosen per model by
+  `Engine::autotune` (`--op-offload auto`, default). With `op_offload` on, the
+  scheduler copies host weights (CPU expert tensors) to the GPU for large-batch
+  ops such as prefill; this is the same mechanism llama.cpp uses for hybrid
+  MoE prefill. It costs one upload per ubatch, so the autotune probe runs a real
+  prefill batch of `min(256, n_batch, n_ctx)` tokens (warm-up + two timed runs,
+  faster kept, with `op_offload` off and on) and picks on only when it is at
+  least 3% faster (`on < off * 0.97`). Models with single-device placement skip
+  the probe.
+  `--op-offload on|off` fixes the choice; `NYALA_OP_OFFLOAD=1|0` overrides the
+  probe. The probe runs after model load and KV allocation; its time is part
+  of the startup time.
 * GPU host I/O: inputs use `ggml_backend_tensor_set_async` on the backend
   stream. Logits use `ggml_backend_tensor_get_async` into a pinned host buffer
   (`ggml_backend_dev_host_buffer_type`, grown on demand) plus one

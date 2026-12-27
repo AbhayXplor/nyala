@@ -45,6 +45,10 @@ CASES = [
       # ~870 tokens (> 768 ring rows, fits the 1024-token test context):
       # exercises the sliding-window ring cache wrap.
       "The quick brown fox jumps over the lazy dog. " * 60 + "Question: what colour is the sky? Answer:"]),
+    ("gemma2-2b-Q4_K_M", "models/gemma-2-2b/gemma-2-2b-it-Q4_K_M.gguf", ["cpu", "cuda"],
+     ["The capital of France is", "def add(a, b):\n    return"]),
+    ("olmo2-1b-Q4_K_M", "models/olmo2-1b/OLMo-2-0425-1B-Instruct-Q4_K_M.gguf", ["cpu", "cuda"],
+     ["The capital of France is", "def add(a, b):\n    return"]),
 ]
 
 
