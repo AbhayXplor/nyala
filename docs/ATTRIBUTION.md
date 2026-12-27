@@ -45,6 +45,18 @@ What nyala reuses from these binaries:
 * Nyala's own code in `src/image.cpp` handles the subprocess lifecycle,
   HTTP client, request mapping, job polling, recipes, downloads and CLI.
 
+## llama.cpp server fallback (MIT)
+
+* **llama-server.exe** (with its `llama-server-impl.dll`, `llama-common.dll`,
+  `ggml*.dll` and CUDA runtime DLLs) from the same llama.cpp
+  `b13656-mix-68a3149` prebuilt runtime bundle, MIT licence (see
+  `runtime/ggml/THIRD_PARTY_LICENSES.txt` and `BUILD_INFO.txt`).
+* Not committed. Nyala looks for it at `runtime/llama/llama-server.exe` (or
+  `--llama-server PATH`, or env `NYALA_LLAMA_SERVER`). When present, `serve`
+  starts it as a separate managed subprocess if the built-in engine cannot load
+  a model (or with `--text-backend llama`) and proxies the OpenAI text endpoints
+  to it. No llama.cpp server code is linked into Nyala.
+
 ## Toolchain
 
 * **w64devkit** 2.12.1 (https://github.com/skeeto/w64devkit), with GCC, binutils,

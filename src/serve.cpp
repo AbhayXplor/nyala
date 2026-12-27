@@ -2,6 +2,7 @@
 // Endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions.
 // One request is handled at a time. Completions support "stream": true via SSE.
 #include "nyala.h"
+#include "ui_html.h"
 
 #include <algorithm>
 #include <ctime>
@@ -203,6 +204,8 @@ struct ServeState {
     Tokenizer tok;
     Engine eng;
     std::string model_id;
+    AutoPlan plan;  // automatic plan shown by GET /v1/system
+    int threads = 0;
     bool prefix_cache = true;
     int spec = 0;  // greedy n-gram speculation: max draft tokens (0 = off)
     int spec_min_match = 3;
@@ -210,11 +213,23 @@ struct ServeState {
     bool kv_valid = false;
     std::vector<int> kv_tokens;
     ImageManager img;  // managed sd-server subprocess (lazy start)
+    // Text fallback: managed llama-server subprocess used when the built-in
+    // engine cannot load the model (e.g. an architecture it does not support).
+    struct Fallback {
+        bool active = false;
+        void* proc = nullptr;
+        int port = 0;
+        int ctx = 0;
+        int batch = 256;
+        std::string log_path;
+        std::string reason;  // why the built-in engine was not used
+    } fb;
 };
 
 struct Reply {
     int status = 200;
     std::string body;
+    std::string ctype = "application/json";
     bool streamed = false;  // response already written to the socket (SSE)
 };
 
@@ -230,6 +245,7 @@ static std::string reason(int status) {
         case 409: return "Conflict";
         case 410: return "Gone";
         case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
         case 503: return "Service Unavailable";
         default: return "Error";
     }
@@ -594,8 +610,408 @@ static Reply handle_image(ServeState& S, const std::string& path, const std::str
     return r;
 }
 
+// ---------------------------------------------------------------------------
+// Managed llama.cpp fallback (llama-server.exe, MIT, separate subprocess).
+// Used by serve when the built-in engine cannot load a model (unsupported
+// architecture or load failure). Nyala keeps the API, UI, image routes and
+// model store; text requests are proxied to the local llama-server.
+// ---------------------------------------------------------------------------
+static bool local_file_exists(const std::string& p) {
+    FILE* f = fopen(p.c_str(), "rb");
+    if (f) {
+        fclose(f);
+        return true;
+    }
+    return false;
+}
+
+static std::string qarg(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else out += c;
+    }
+    out += "\"";
+    return out;
+}
+
+static std::string find_llama_server(const ServeOptions& o) {
+    if (!o.llama_server.empty()) return local_file_exists(o.llama_server) ? o.llama_server : "";
+    const char* env = getenv("NYALA_LLAMA_SERVER");
+    if (env && *env) return local_file_exists(env) ? std::string(env) : "";
+    std::string gd = o.ggml_dir;
+    for (char& c : gd)
+        if (c == '\\') c = '/';
+    while (!gd.empty() && gd.back() == '/') gd.pop_back();
+    const std::string cands[] = {gd + "/../llama/llama-server.exe", gd + "/llama-server.exe"};
+    for (const auto& c : cands)
+        if (local_file_exists(c)) return c;
+    return "";
+}
+
+static int fallback_free_port() {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return 0;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    int port = 0;
+    if (bind(s, (sockaddr*) &a, sizeof(a)) == 0) {
+        sockaddr_in b{};
+        int len = sizeof(b);
+        if (getsockname(s, (sockaddr*) &b, &len) == 0) port = ntohs(b.sin_port);
+    }
+    closesocket(s);
+    return port;
+}
+
+static std::string read_tail(const std::string& path, size_t max_bytes = 1200) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return "";
+    fseek(f, 0, SEEK_END);
+    const long sz = ftell(f);
+    const long start = sz > (long) max_bytes ? sz - (long) max_bytes : 0;
+    fseek(f, start, SEEK_SET);
+    std::string s((size_t) (sz - start), '\0');
+    if (!s.empty()) {
+        const size_t n = fread(&s[0], 1, s.size(), f);
+        s.resize(n);
+    }
+    fclose(f);
+    for (char& c : s)
+        if (c == '\r' || c == '\n') c = ' ';
+    return s;
+}
+
+static SOCKET connect_local(int port, int timeout_s) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+    DWORD tv = (DWORD) timeout_s * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*) &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*) &tv, sizeof(tv));
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((u_short) port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (connect(s, (sockaddr*) &a, sizeof(a)) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+static bool send_upstream(SOCKET s, const std::string& method, const std::string& path, const std::string& body, const std::string& accept) {
+    std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    if (!body.empty() || method == "POST") {
+        req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    if (!accept.empty()) req += "Accept: " + accept + "\r\n";
+    req += "Connection: close\r\n\r\n";
+    req += body;
+    size_t off = 0;
+    while (off < req.size()) {
+        const int n = send(s, req.data() + off, (int) std::min<size_t>(req.size() - off, 1 << 20), 0);
+        if (n <= 0) return false;
+        off += (size_t) n;
+    }
+    return true;
+}
+
+static int recv_some(SOCKET s, std::string& buf) {
+    char tmp[16384];
+    const int n = recv(s, tmp, sizeof(tmp), 0);
+    if (n > 0) buf.append(tmp, (size_t) n);
+    return n;
+}
+
+struct UpHead {
+    int status = 0;
+    std::string ctype;
+    bool chunked = false;
+    long long content_length = -1;
+};
+
+static bool parse_up_head(const std::string& head, UpHead& h) {
+    const size_t sp = head.find(' ');
+    if (sp == std::string::npos) return false;
+    h.status = atoi(head.c_str() + sp + 1);
+    std::string low = head;
+    for (char& c : low) c = (char) tolower((unsigned char) c);
+    const size_t ct = low.find("\r\ncontent-type:");
+    if (ct != std::string::npos) {
+        size_t s = ct + 15;
+        while (s < head.size() && head[s] == ' ') s++;
+        const size_t e = head.find("\r\n", s);
+        h.ctype = head.substr(s, e == std::string::npos ? std::string::npos : e - s);
+    }
+    h.chunked = low.find("transfer-encoding: chunked") != std::string::npos;
+    const size_t cl = low.find("\r\ncontent-length:");
+    if (cl != std::string::npos) {
+        size_t s = cl + 17;
+        while (s < low.size() && low[s] == ' ') s++;
+        h.content_length = strtoll(low.c_str() + s, nullptr, 10);
+    }
+    return h.status > 0;
+}
+
+static UpHead upstream_get(int port, const std::string& path, std::string& body, bool& ok) {
+    ok = false;
+    UpHead h;
+    SOCKET s = connect_local(port, 2);
+    if (s == INVALID_SOCKET) return h;
+    if (!send_upstream(s, "GET", path, "", "")) {
+        closesocket(s);
+        return h;
+    }
+    std::string data;
+    while (data.find("\r\n\r\n") == std::string::npos) {
+        if (recv_some(s, data) <= 0) break;
+    }
+    const size_t he = data.find("\r\n\r\n");
+    if (he == std::string::npos || !parse_up_head(data.substr(0, he), h)) {
+        closesocket(s);
+        return h;
+    }
+    body = data.substr(he + 4);
+    for (;;) {
+        const int n = recv_some(s, body);
+        if (n <= 0) break;
+    }
+    closesocket(s);
+    ok = true;
+    return h;
+}
+
+static std::string decode_chunked_body(const std::string& in) {
+    std::string out;
+    size_t i = 0;
+    while (i < in.size()) {
+        const size_t le = in.find("\r\n", i);
+        if (le == std::string::npos) break;
+        const size_t sz = (size_t) strtoull(in.substr(i, le - i).c_str(), nullptr, 16);
+        if (sz == 0) break;
+        if (le + 2 + sz > in.size()) {
+            out.append(in, le + 2, in.size() - (le + 2));
+            break;
+        }
+        out.append(in, le + 2, sz);
+        i = le + 2 + sz + 2;
+    }
+    return out;
+}
+
+// Relay an upstream chunked body (SSE) to the client as soon as data arrives.
+static void relay_chunked_stream(SOCKET up, SOCKET down, std::string buf) {
+    size_t want = std::string::npos;
+    for (;;) {
+        if (want == std::string::npos) {
+            const size_t le = buf.find("\r\n");
+            if (le == std::string::npos) {
+                if (buf.size() > (1u << 20)) return;
+                if (recv_some(up, buf) <= 0) return;
+                continue;
+            }
+            const std::string line = buf.substr(0, le);
+            buf.erase(0, le + 2);
+            const size_t semi = line.find(';');
+            const size_t sz = (size_t) strtoull((semi == std::string::npos ? line : line.substr(0, semi)).c_str(), nullptr, 16);
+            if (sz == 0) return;
+            want = sz;
+        }
+        if (buf.size() < want) {
+            if (recv_some(up, buf) <= 0) return;
+            continue;
+        }
+        const std::string chunk = buf.substr(0, want);
+        buf.erase(0, want);
+        want = std::string::npos;
+        while (buf.size() < 2) {
+            if (recv_some(up, buf) <= 0) break;
+        }
+        if (buf.size() >= 2) buf.erase(0, 2);
+        if (!send_all(down, chunk)) return;  // client closed the stream
+    }
+}
+
+static Reply proxy_text_request(ServeState& S, SOCKET fd, const std::string& path, const std::string& body) {
+    Reply r;
+    bool stream = false;
+    {
+        JVal req;
+        JParser p(body);
+        if (p.parse(req) && req.type == JVal::OBJ) {
+            if (const JVal* st = req.get("stream"); st && st->type == JVal::BOOL) stream = st->b;
+        }
+    }
+    SOCKET up = connect_local(S.fb.port, 600);
+    if (up == INVALID_SOCKET) return make_error(502, "llama.cpp fallback server is not reachable");
+    if (!send_upstream(up, "POST", path, body, stream ? "text/event-stream" : "*/*")) {
+        closesocket(up);
+        return make_error(502, "cannot send request to llama.cpp fallback server");
+    }
+    std::string buf;
+    while (buf.find("\r\n\r\n") == std::string::npos) {
+        if (recv_some(up, buf) <= 0) break;
+        if (buf.size() > (1u << 20)) break;
+    }
+    const size_t he = buf.find("\r\n\r\n");
+    UpHead h;
+    if (he == std::string::npos || !parse_up_head(buf.substr(0, he), h)) {
+        closesocket(up);
+        return make_error(502, "invalid response from llama.cpp fallback server");
+    }
+    std::string rest = buf.substr(he + 4);
+    if (h.ctype.rfind("text/event-stream", 0) == 0) {
+        std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+        if (!send_all(fd, hdr)) {
+            closesocket(up);
+            r.streamed = true;
+            return r;
+        }
+        if (h.chunked) {
+            relay_chunked_stream(up, fd, rest);
+        } else {
+            if (!rest.empty()) send_all(fd, rest);
+            char tmp[16384];
+            for (;;) {
+                const int n = recv(up, tmp, sizeof(tmp), 0);
+                if (n <= 0) break;
+                if (!send_all(fd, std::string(tmp, (size_t) n))) break;
+            }
+        }
+        closesocket(up);
+        r.streamed = true;
+        return r;
+    }
+    std::string payload = rest;
+    if (h.content_length >= 0) {
+        while ((long long) payload.size() < h.content_length) {
+            if (recv_some(up, payload) <= 0) break;
+        }
+        if ((long long) payload.size() > h.content_length) payload.resize((size_t) h.content_length);
+    } else {
+        for (;;) {
+            if (recv_some(up, payload) <= 0) break;
+        }
+    }
+    closesocket(up);
+    if (h.chunked) payload = decode_chunked_body(payload);
+    r.status = h.status;
+    r.body = payload;
+    r.ctype = h.ctype.empty() ? "application/json" : h.ctype;
+    return r;
+}
+
+static HANDLE g_text_job = nullptr;
+
+static void text_fallback_stop(ServeState& S) {
+    if (S.fb.proc) {
+        HANDLE h = (HANDLE) S.fb.proc;
+        TerminateProcess(h, 0);
+        WaitForSingleObject(h, 3000);
+        CloseHandle(h);
+        S.fb.proc = nullptr;
+    }
+    if (g_text_job) {
+        CloseHandle(g_text_job);
+        g_text_job = nullptr;
+    }
+    S.fb.active = false;
+    S.fb.port = 0;
+}
+
+static bool text_fallback_start(ServeState& S, const ServeOptions& o, const std::string& exe, int ctx, const std::string& reason, std::string& err) {
+    std::string root = o.models_dir;
+    for (char& c : root)
+        if (c == '\\') c = '/';
+    CreateDirectoryA(root.c_str(), nullptr);
+    const std::string cache = root + "/.cache";
+    CreateDirectoryA(cache.c_str(), nullptr);
+    S.fb.log_path = cache + "/llama-server.log";
+    const int port = fallback_free_port();
+    if (port <= 0) {
+        err = "cannot find a free local port for the llama.cpp fallback server";
+        return false;
+    }
+    const int batch = o.batch > 0 ? o.batch : 256;
+    const int ngl = (o.device == "cpu") ? 0 : (o.n_gpu_layers < 0 ? 99 : o.n_gpu_layers);
+    const int threads = o.threads > 0 ? o.threads : 6;
+    std::string cmd = qarg(exe) + " -m " + qarg(o.model) + " --host 127.0.0.1 --port " + std::to_string(port) + " -c " + std::to_string(ctx) + " -t " + std::to_string(threads) +
+                      " -ngl " + std::to_string(ngl) + " -b " + std::to_string(batch) + " -np 1 --no-webui -a " + qarg(S.model_id);
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE logf = CreateFileA(S.fb.log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = logf;
+    si.hStdError = logf;
+    PROCESS_INFORMATION pi{};
+    std::vector<char> cmdbuf(cmd.begin(), cmd.end());
+    cmdbuf.push_back('\0');
+    NYALA_LOG("[serve] llama.cpp fallback: starting %s (log: %s)", exe.c_str(), S.fb.log_path.c_str());
+    const BOOL ok = CreateProcessA(exe.c_str(), cmdbuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (logf != INVALID_HANDLE_VALUE) CloseHandle(logf);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) {
+        err = "cannot start llama-server.exe (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    g_text_job = CreateJobObjectA(nullptr, nullptr);
+    if (g_text_job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (SetInformationJobObject(g_text_job, JobObjectExtendedLimitInformation, &li, sizeof(li))) AssignProcessToJobObject(g_text_job, pi.hProcess);
+    }
+    S.fb.proc = pi.hProcess;
+    S.fb.port = port;
+    const double t0 = now_ms();
+    while (now_ms() - t0 < 180000.0) {
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+            const std::string tail = read_tail(S.fb.log_path);
+            text_fallback_stop(S);
+            err = "llama-server exited during startup: " + tail;
+            return false;
+        }
+        std::string b;
+        bool got = false;
+        const UpHead h = upstream_get(port, "/health", b, got);
+        if (got && h.status == 200) {
+            S.fb.active = true;
+            S.fb.ctx = ctx;
+            S.fb.batch = batch;
+            S.fb.reason = reason;
+            S.plan.gpu = false;
+            S.plan.fallback = true;
+            S.plan.device = "llama.cpp";
+            S.plan.ctx = ctx;
+            S.plan.reason = "built-in engine unavailable; using llama.cpp fallback: " + reason;
+            NYALA_LOG("[serve] text backend: llama.cpp fallback (port=%d, ctx=%d, ngl=%d, threads=%d)", port, ctx, ngl, threads);
+            return true;
+        }
+        Sleep(150);
+    }
+    const std::string tail = read_tail(S.fb.log_path);
+    text_fallback_stop(S);
+    err = "llama.cpp fallback server did not become ready in 180 s: " + tail;
+    return false;
+}
+
 static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method, const std::string& path, const std::string& body) {
     if (method == "GET" && path == "/health") return {200, "{\"status\":\"ok\"}"};
+    if (method == "GET" && (path == "/" || path == "/index.html" || path == "/ui")) {
+        Reply r;
+        r.body = kNyalaUiHtml;
+        r.ctype = "text/html; charset=utf-8";
+        return r;
+    }
+    if (method == "GET" && path == "/favicon.ico") return {204, "", "image/x-icon"};
+    if (method == "GET" && path == "/v1/models/local") return {200, models_json(S.img.models_dir)};
     if (method == "GET" && path == "/v1/models") {
         Reply r;
         r.body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(S.model_id) + "\",\"object\":\"model\",\"owned_by\":\"nyala\",\"modalities\":[\"text\"]}";
@@ -612,8 +1028,14 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
             const char* ext = getenv("NYALA_SD_URL");
             img_url = (ext && *ext) ? std::string(ext) : "http://127.0.0.1:" + std::to_string(S.img.port);
         }
-        r.body = "{\"version\":\"" + json_escape(version()) + "\",\"text_model\":\"" + json_escape(S.model_id) + "\",\"device\":\"" + json_escape(ggml_backend_dev_name(S.env.dev)) +
-                 "\",\"context\":" + std::to_string(S.eng.n_ctx) + ",\"models_dir\":\"" + json_escape(S.img.models_dir) + "\",\"image\":{\"running\":" + (running ? "true" : "false") +
+        const bool fb = S.fb.active;
+        const std::string dev = fb ? std::string("llama.cpp") : std::string(ggml_backend_dev_name(S.env.dev));
+        const int ctx = fb ? S.fb.ctx : S.eng.n_ctx;
+        const int batch = fb ? S.fb.batch : S.eng.n_batch;
+        r.body = "{\"version\":\"" + json_escape(version()) + "\",\"text_model\":\"" + json_escape(S.model_id) + "\",\"text_backend\":\"" + (fb ? "llama.cpp" : "nyala") + "\"" +
+                 (fb ? ",\"fallback_reason\":\"" + json_escape(S.fb.reason) + "\"" : "") + ",\"device\":\"" + json_escape(dev) +
+                 "\",\"context\":" + std::to_string(ctx) + ",\"threads\":" + std::to_string(S.threads) + ",\"batch\":" + std::to_string(batch) +
+                 ",\"plan\":" + plan_json(S.plan) + ",\"models_dir\":\"" + json_escape(S.img.models_dir) + "\",\"image\":{\"running\":" + (running ? "true" : "false") +
                  ",\"url\":\"" + json_escape(img_url) + "\",\"idle_ttl_s\":" + std::to_string(S.img.idle_ttl) + ",\"recipes\":" + image_recipes_json(S.img.models_dir) + "}}";
         return r;
     }
@@ -643,6 +1065,7 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
     }
     if (path != "/v1/completions" && path != "/v1/chat/completions") return make_error(404, "unknown endpoint: " + path);
     if (method != "POST") return make_error(405, "use POST for " + path);
+    if (S.fb.active) return proxy_text_request(S, fd, path, body);
     // One Engine and one KV cache: text requests run one at a time. Health,
     // model listing, system info and image routes do not take this lock.
     struct EngineLock {
@@ -706,7 +1129,12 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
         // and [DONE]. Headers go out before generation starts; a failure after
         // that is reported as an error chunk.
         std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-        if (!send_all(fd, hdr)) return {204, "", true};
+        if (!send_all(fd, hdr)) {
+            Reply r;
+            r.status = 204;
+            r.streamed = true;
+            return r;
+        }
         auto chunk = [&](const std::string& piece, const char* finish_reason) {
             std::string s = "data: {\"id\":\"nyala-" + std::to_string(rid) + "\",\"object\":\"" +
                             (is_chat ? "chat.completion.chunk" : "text_completion") + "\",\"created\":" + std::to_string(created) +
@@ -734,7 +1162,9 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
             chunk("", finish.c_str());
         }
         send_all(fd, "data: [DONE]\n\n");
-        return {200, "", true};
+        Reply r;
+        r.streamed = true;
+        return r;
     }
 
     if (!run_generate(S, prompt_tokens, max_tokens, samp, nullptr, text, n_gen, cached_tokens, finish, err)) {
@@ -792,7 +1222,7 @@ static DWORD WINAPI conn_thread(LPVOID arg) {
 
 static void send_reply(SOCKET fd, const Reply& r) {
     std::string out = "HTTP/1.1 " + std::to_string(r.status) + " " + reason(r.status) + "\r\n";
-    out += "Content-Type: application/json\r\n";
+    out += "Content-Type: " + r.ctype + "\r\n";
     out += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
     out += "Access-Control-Allow-Origin: *\r\n";
     out += "Connection: close\r\n\r\n";
@@ -803,29 +1233,15 @@ static void send_reply(SOCKET fd, const Reply& r) {
 int serve_run(const ServeOptions& o) {
     ServeState S;
     std::string err;
-    if (!env_init(S.env, o.ggml_dir, o.device, o.threads, err)) {
-        NYALA_LOG("error: %s", err.c_str());
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        NYALA_LOG("error: WSAStartup failed");
         return 1;
     }
-    S.model.n_gpu_layers = o.n_gpu_layers;
-    S.model.n_cpu_moe = o.n_cpu_moe;
-    if (!model_load(S.model, S.env, o.model, err)) {
-        NYALA_LOG("error: %s", err.c_str());
-        env_free(S.env);
-        return 1;
-    }
-    if (!S.tok.load(o.model, err)) {
-        NYALA_LOG("error: %s", err.c_str());
-        model_free(S.model);
-        env_free(S.env);
-        return 1;
-    }
-    S.eng.n_batch = o.batch > 0 ? o.batch : 256;
-    S.eng.flash_attn = o.flash_attn;
-    S.eng.op_offload = o.op_offload;
-    S.eng.kv_type_k = o.kv_type_k;
-    S.eng.kv_type_v = o.kv_type_v;
-    S.eng.kv_rot = o.kv_rot;
+#endif
+    S.plan = o.plan;
+    S.threads = o.threads;
     S.prefix_cache = o.prefix_cache;
     S.spec = o.spec;
     S.spec_min_match = o.spec_min_match;
@@ -833,14 +1249,6 @@ int serve_run(const ServeOptions& o) {
     S.img.sd_dir = o.sd_dir;
     S.img.idle_ttl = o.image_idle_ttl;
     S.img.attn = o.image_attn;
-    const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
-    if (!S.eng.init(S.model, S.env, ctx, err) || !S.eng.autotune(err)) {
-        NYALA_LOG("error: %s", err.c_str());
-        S.tok.free();
-        model_free(S.model);
-        env_free(S.env);
-        return 1;
-    }
     {
         std::string id = o.model;
         for (char& c : id)
@@ -849,12 +1257,75 @@ int serve_run(const ServeOptions& o) {
         S.model_id = sl == std::string::npos ? id : id.substr(sl + 1);
     }
 
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        NYALA_LOG("error: WSAStartup failed");
-        return 1;
+    // Try the built-in engine first (unless --text-backend llama). On failure,
+    // --text-backend auto starts the managed llama.cpp fallback if available.
+    bool own_ok = true;
+    std::string own_err;
+    if (o.text_backend != "llama") {
+        if (!env_init(S.env, o.ggml_dir, o.device, o.threads, err)) {
+            own_ok = false;
+            own_err = err;
+        }
+        if (own_ok) {
+            S.model.n_gpu_layers = o.n_gpu_layers;
+            S.model.n_cpu_moe = o.n_cpu_moe;
+            if (!model_load(S.model, S.env, o.model, err)) {
+                own_ok = false;
+                own_err = err;
+            }
+        }
+        if (own_ok && !S.tok.load(o.model, err)) {
+            own_ok = false;
+            own_err = err;
+        }
+        if (own_ok) {
+            S.eng.n_batch = o.batch > 0 ? o.batch : 256;
+            S.eng.flash_attn = o.flash_attn;
+            S.eng.op_offload = o.op_offload;
+            S.eng.kv_type_k = o.kv_type_k;
+            S.eng.kv_type_v = o.kv_type_v;
+            S.eng.kv_rot = o.kv_rot;
+            const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
+            if (!S.eng.init(S.model, S.env, ctx, err) || !S.eng.autotune(err)) {
+                own_ok = false;
+                own_err = err;
+            }
+        }
+        if (!own_ok) {
+            NYALA_LOG("[serve] built-in engine unavailable: %s", own_err.c_str());
+            S.eng.free();
+            S.tok.free();
+            model_free(S.model);
+            env_free(S.env);
+            S.env = GgmlEnv();
+            S.model = Model();
+            S.tok = Tokenizer();
+            S.eng = Engine();
+        }
+    } else {
+        own_ok = false;
+        own_err = "selected by --text-backend llama";
     }
+    if (!own_ok) {
+        if (o.text_backend == "nyala") {
+            NYALA_LOG("error: %s", own_err.c_str());
+            return 1;
+        }
+        const std::string exe = find_llama_server(o);
+        if (exe.empty()) {
+            if (o.text_backend == "llama") NYALA_LOG("error: llama-server.exe not found (pass --llama-server PATH or place it in runtime/llama/)");
+            else NYALA_LOG("error: %s", own_err.c_str());
+            NYALA_LOG("hint: automatic fallback to llama.cpp needs llama-server.exe (pass --llama-server PATH or place it in runtime/llama/)");
+            return 1;
+        }
+        const int fctx = std::max(256, o.ctx > 0 ? o.ctx : 4096);
+        if (!text_fallback_start(S, o, exe, fctx, own_err, err)) {
+            NYALA_LOG("error: %s", err.c_str());
+            return 1;
+        }
+    }
+
+#ifdef _WIN32
     SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (srv == INVALID_SOCKET) {
         NYALA_LOG("error: socket() failed");
@@ -877,9 +1348,14 @@ int serve_run(const ServeOptions& o) {
         WSACleanup();
         return 1;
     }
-    NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
-               ggml_backend_dev_name(S.env.dev), S.eng.n_ctx, (int) S.eng.flash_attn);
-    NYALA_LOG("[serve] endpoints: GET /health, /v1/models, /v1/system, /v1/jobs/{id}; POST /v1/completions, /v1/chat/completions (SSE when stream=true), /v1/images/generations, /v1/images/edits; prefix_cache=%d, spec=%d", (int) S.prefix_cache, S.spec);
+    if (S.fb.active) {
+        NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, backend=llama.cpp fallback, ctx=%d)", version(), o.host.c_str(), o.port, S.model_id.c_str(), S.fb.ctx);
+    } else {
+        NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
+                   ggml_backend_dev_name(S.env.dev), S.eng.n_ctx, (int) S.eng.flash_attn);
+    }
+    NYALA_LOG("[serve] UI: http://%s:%d/  (browser chat, image generation, system status)", o.host.c_str(), o.port);
+    NYALA_LOG("[serve] endpoints: GET /health, /v1/models, /v1/models/local, /v1/system, /v1/jobs/{id}; POST /v1/completions, /v1/chat/completions (SSE when stream=true), /v1/images/generations, /v1/images/edits; prefix_cache=%d, spec=%d", (int) S.prefix_cache, S.spec);
 
     for (;;) {
         SOCKET c = accept(srv, nullptr, nullptr);

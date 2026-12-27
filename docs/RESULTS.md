@@ -1172,3 +1172,83 @@ Larger prefill batches gain +2.5% (512) and +8.8% (1024) on a 2048-token
 prompt but need more compute memory and change the SWA ring sizing (which
 assumes n_batch >= 256), so the default stays 256. The batch-size gain is
 small next to the attention/context work, so it was not adopted this round.
+
+## 14. Product direction: automatic planning, web UI, multi-engine fallback
+
+Dec 27, 2026. Goal of this round: shift from inference research to a product:
+zero-config optimization, one local UI/API for text and images, and using
+another engine where the built-in one cannot do the job.
+
+### 14a. Automatic planning and `nyala plan`
+
+Environment: RTX 4060 Laptop 8 GB (7099 MiB free at plan time), i7-13620H,
+threads 6 when passed explicitly, `--max-vram-mib` caps used for small-plan
+checks.
+
+| Model / flags | Result |
+| --- | --- |
+| Qwen3-0.6B Q4_K_M, `--device cuda` (no flags) | auto: 29/29 layer units on GPU, 0/28 experts on CPU, f16/f16 KV, ctx **8192** (was 4096), est GPU weights 373 + KV 896 MiB, spare 5318 MiB |
+| Qwen3-0.6B Q4_K_M, `--max-vram-mib 800` | auto: 10/29 units on GPU, q8_0/q8_0 KV (rotation auto), ctx 4096, est 203.9 + 76.5 MiB |
+| Qwen3-30B-A3B Q4_K_M, `--device cuda` (no flags) | auto: 49/49 units on GPU, 34/48 expert layers on CPU, f16 KV, ctx 4096, est 5933 + 384 MiB, spare 270 MiB (previously needed `--fit`; plain load fails on 8 GB) |
+| Granite-3.1-3B-A800M, `--device auto --max-vram-mib 100` | auto: budget too small, falls back to CPU, generate succeeds on CPU |
+| Qwen3-0.6B, `--device cpu` | auto: CPU only, ctx 4096, f16 KV |
+
+Greedy text from the auto run (`-c 1024`, 8 tokens) equals an explicit run with
+the planned flags (`-ngl`, `--n-cpu-moe`, `--kv-type`, `-c`): both produced
+`" Paris. The capital of France is also"`. `--no-auto` and explicit `-ngl`
+skip the planner (no `[auto]` line). `tests/auto_plan.py`: 9/9 PASS.
+`tests/auto_fit.py` (existing `--fit` checks): 15/15 PASS. The planner only
+reads GGUF metadata and tensor directories; its time is small next to model
+load and was not measured separately.
+
+### 14b. Built-in web UI and product API
+
+One self-contained HTML page (24 KB, inline CSS/JS, no external requests) is
+served at `GET /` (also `/ui`, `/index.html`; `/favicon.ico` returns 204).
+Checked in desktop Chromium (dark scheme, 1600x900):
+
+* Chat tab: sent "Say hello in five words."; the reply streamed into the
+  assistant bubble (Qwen3-0.6B Q4_K_M, CUDA, ctx 1024). No console errors.
+* Image tab: 512x512, 4 steps, prompt "A red cube on a white table"; async job
+  completed in 4.6 s and the PNG rendered in the result pane with a Download
+  link. FLUX.2 klein 4B Q4_0, sage2++ attention.
+* System tab: showed text model, engine, device, context, KV, plan reason
+  ("model fits fully on the GPU (29/29 layer units, f16 KV, ctx 1024, 6102 MiB
+  spare)"), placement, memory estimate, runtime, image models, local models.
+
+API checks (`tests/product_api.py`, 11/11 PASS): UI aliases and self-contained
+page; `/v1/system` plan fields; `/v1/models/local` (17 GGUFs, 2 recipes, 6
+catalog entries); streaming chat SSE concatenation equals the non-stream greedy
+content (8 chunks, finish `length`); async image submit returns 202 with
+`status_url` and polling returns a completed job with valid PNG bytes; bad JSON
+returns 400, wrong method 405. Also fixed `nyala models --json`, which emitted
+invalid JSON before (`"files":3/3` without quotes). `nyala pull <name>` aliases
+were resolved from the Hugging Face tree (`qwen3-0.6b`, `gemma3-1b`,
+`qwen3-4b`, `qwen3-30b-a3b`, `gpt-oss-20b`, `lfm2-350m`); `pull lfm2-350m`
+reused the already downloaded files.
+
+### 14c. Automatic llama.cpp fallback for text in `serve`
+
+LFM2-350M Q4_K_M (`arch=lfm2`, 216 MiB) is rejected by the built-in engine
+(`unsupported architecture 'lfm2'`). With `llama-server.exe` from the same
+`b13656-mix-68a3149` bundle available (local `runtime/llama/` copy, 1.2 GB, not
+committed), `nyala serve -m LFM2-350M-Q4_K_M.gguf -c 1024 -t 6` started the
+fallback automatically:
+
+* `/v1/system` reported `text_backend: llama.cpp`,
+  `fallback_reason: "unsupported architecture 'lfm2'"`, `context: 1024`.
+* `/v1/chat/completions` (greedy, max_tokens 6): `"Hi! How can I help"`.
+  llama-server timings for that request: prompt 12 tokens at 409 tok/s,
+  generation 6 tokens at 474 tok/s (RTX 4060, `-ngl 17` from the plan).
+* Streaming SSE returned the same text as the non-stream request; `/v1/completions`
+  and `/v1/models/local` worked; the UI stayed available.
+* Killing `nyala` also terminated the fallback child (Job Object); no
+  llama-server process remained.
+* `--text-backend nyala` on LFM2 fails with the built-in error and no fallback;
+  a missing `--llama-server` path fails with a hint naming the binary and paths.
+
+`tests/fallback.py`: 13/13 PASS (auto fallback, forced `--text-backend llama`
+with Qwen3-0.6B, built-in-only rejection, missing binary hint). The forced
+Qwen3-0.6B completion check compares non-stream text with streamed text and both
+were non-empty. Limits: fallback is `serve`-only; it ignores Nyala's prefix
+cache, n-gram speculation and `--n-cpu-moe` split, and uses one server slot.

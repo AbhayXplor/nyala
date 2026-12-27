@@ -29,7 +29,7 @@ for s in "${SRCS[@]}"; do
     src="$ENG/src/$s"
     obj="$OBJ/${s%.cpp}.o"
     OBJS+=("$obj")
-    if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ] || [ "$ENG/src/nyala.h" -nt "$obj" ]; then
+    if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ] || [ "$ENG/src/nyala.h" -nt "$obj" ] || [ "$ENG/src/ui_html.h" -nt "$obj" ]; then
         "$CXX" "${CXXFLAGS[@]}" -c "$src" -o "$obj" &
         PIDS+=($!)
         if [ "${#PIDS[@]}" -ge "$JOBS" ]; then

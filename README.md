@@ -1,11 +1,15 @@
 # Nyala
 
-**An inference engine that runs large language models in tight memory, at speed.**
+**A local AI inference product: text and image generation with automatic optimization.**
 
-Nyala is our own inference runtime for GGUF models on CPU and CUDA. It does its own
-weight loading, hyper-parameter parsing, KV-cache management, compute-graph
-construction, scheduling, sampling, CLI and HTTP API, on top of the ggml
-tensor/backend layer. It is not a wrapper around another engine.
+Nyala runs GGUF language models and diffusion image models on your own machine.
+It chooses the device, placement, KV cache type, context, scheduler and image
+kernels from the model and free memory, so users do not need to tune inference
+settings. It keeps its own ggml runtime and combines proven open-source
+components where that is better: llama.cpp vocabulary code, stable-diffusion.cpp
+for images, and a managed llama.cpp server fallback for architectures the
+built-in engine does not support yet. One command gives a local web UI and an
+OpenAI-compatible API for text and images.
 
 > The nyala is a small, agile antelope that moves easily through dense bush.
 > The name matches the goal: capable models in a small memory budget.
@@ -16,10 +20,44 @@ the project-local MinGW toolchain; tested on one laptop (RTX 4060 Laptop 8 GB,
 i7-13620H, 64 GB RAM). Other hardware is not tested yet.
 
 Roadmap: partial GPU offload, KV cache quantization, KV rotation, a server
-prefix cache, the auto-fit planner and greedy n-gram speculative decoding are
-in (see below); next are an expert cache in VRAM, mmap zero-copy loading, a
-standalone tokenizer, more architectures (MLA and hybrid GDN models), and a concurrent
-API. See the GitHub issues and milestones.
+prefix cache, automatic planning (default on), the built-in web UI, text and
+image generation, a llama.cpp fallback engine and greedy n-gram speculative
+decoding are in (see below); next are an expert cache in VRAM, mmap zero-copy
+loading, a standalone tokenizer, more native architectures, concurrent text
+requests, and more model/image engine integrations. See the GitHub issues and
+milestones.
+
+## Quick start (zero config)
+
+```bash
+cd inference-engine
+bash scripts/build.sh
+bash scripts/nyala.sh pull qwen3-0.6b        # catalog short names; `nyala pull` lists them
+bash scripts/nyala.sh serve -m models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf
+# open http://127.0.0.1:8080/ for chat, image generation and system status
+```
+
+`serve` prints the UI URL and exposes the OpenAI-style API at `/v1`. If the
+model is larger than the GPU, the planner splits experts (MoE) or moves layers
+to the CPU; if it still does not fit on `--device auto`, it uses the CPU; if
+the built-in engine cannot load the architecture and `llama-server.exe` is
+present, Nyala starts it as a managed fallback engine. `nyala plan -m MODEL`
+shows the choices and the reason for each one without loading weights.
+
+What Nyala chooses automatically:
+
+| Decision | Automatic behavior | Override |
+|---|---|---|
+| Device | `auto`: GPU when present, CPU otherwise; CPU fallback if the plan does not fit | `--device cpu\|cuda` |
+| GPU placement | Full GPU when it fits; else hybrid with routed experts on CPU; 512 MiB margin | `-ngl`, `--n-cpu-moe`, `--no-auto` |
+| Context | 4096 baseline; 8192 when placement and KV type stay the same and >= 768 MiB remains spare | `-c N`, `-c 0` (grow into spare) |
+| KV cache | f16, then q8_0 (with Hadamard rotation) when memory is tight, q4_0 only as last resort | `--kv-type`, `--kv-k`, `--kv-v` |
+| Scheduler op-offload | Load-time prefill probe; on only when >= 3% faster | `--op-offload on\|off` |
+| CPU threads | Physical core count at startup | `-t N` |
+| Text engine | Built-in engine first; managed llama.cpp fallback when the model cannot load | `--text-backend auto\|nyala\|llama`, `--llama-server PATH` |
+| Image attention | `sage2++` default; one-time fallback to the backend default if the kernel fails | `--image-attn TYPE` |
+| Image VAE memory | Tiling auto-enabled above 2.5 MP; retry with tiling on allocation failure | `--vae-tiling auto\|on\|off`, `"vae_tiling"` |
+| Image VRAM | Weights unloaded after 300 s idle so text keeps the GPU | `--image-idle-ttl SEC` |
 
 ## Supported models
 
@@ -35,19 +73,27 @@ API. See the GitHub issues and milestones.
 | `olmo2` (dense: no pre-attention/pre-FFN norms, full-vector Q/K RMS norm, post-attention/post-FFW norms, SwiGLU, RoPE NEOX, optional sliding window) | OLMo-2-0425-1B-Instruct Q4_K_M | yes | yes |
 | `gpt-oss` (also `gptoss`) (MXFP4 MoE 32 experts top-4 with expert biases, Q/K/V/O biases, attention sinks, alternating sliding-window 128 / full attention, YaRN RoPE, `swiglu_oai`, post-attention norm) | GPT-OSS-20B MXFP4 | yes (prefill slower than llama.cpp) | yes (needs `--fit`; experts split CPU/GPU, op-offload auto) |
 
+Any other architecture supported by llama.cpp can run in `serve` through the
+fallback engine when `llama-server.exe` is present. LFM2-350M (`lfm2`) is
+tested this way; the built-in engine rejects it and the server proxies text
+requests to a managed llama-server subprocess.
+
 ## Layout
 
 ```
 inference-engine/
   src/            nyala runtime (C++17) + CLI + HTTP server
     ggml_env.cpp  backend DLL loading, device selection, thread setup
-    model.cpp     GGUF parsing, weight buffers, CPU_REPACK placement, validation
+    model.cpp     GGUF parsing, weight buffers, CPU_REPACK placement, validation, fit planner
     tokenizer.cpp vocabulary + chat template (llama.cpp vocab code, see below)
     engine.cpp    sampler, KV cache, graph builders, scheduler, persistent graphs
-    main.cpp      CLI: devices, info, generate/gen, bench, serve
-    serve.cpp     HTTP server: /health, /v1/models, /v1/completions, /v1/chat/completions (SSE)
+    image.cpp     image recipes, pull/model store, managed sd-server subprocess, jobs
+    ui_html.h     built-in web UI (self-contained HTML/CSS/JS, no external assets)
+    main.cpp      CLI: devices, info, plan, generate/gen, bench, serve, image, pull, models
+    serve.cpp     HTTP server + web UI + OpenAI-style text/image routes + llama.cpp fallback proxy
   tools/          gguf_dump.py, ref_logits.cpp (llama.cpp reference logits oracle)
-  tests/          verify.py (greedy + logits vs llama.cpp), serve_prefix.py, auto_fit.py, spec_decode.py; results/ (not committed)
+  tests/          verify.py, serve_prefix.py, auto_fit.py, auto_plan.py, spec_decode.py,
+                  product_api.py, fallback.py, image_api.py, serve_concurrent.py; results/ (not committed)
   bench/          run_bench.py (nyala vs llama-bench), compete.py (nyala vs llama.cpp vs Ollama), results/ (not committed)
   scripts/        build.sh, build_tools.sh, nyala.sh
   reference/llama_b13656_mix/  pinned ABI headers + MIT licence for the runtime bundle
@@ -129,9 +175,19 @@ bash scripts/nyala.sh --device cuda -c 1024 generate \
     -p "Explain why the sky is blue in two sentences." -n 64 --temp 0 \
     --spec 2 --spec-model models/qwen3-0.6b/Qwen3-0.6B-Q8_0.gguf
 
-# HTTP API (OpenAI-style, SSE streaming with "stream": true)
+# show the automatic plan without loading weights (human text or --json)
+bash scripts/nyala.sh --device cuda plan -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf
+
+# HTTP API + web UI at http://127.0.0.1:8080/ (OpenAI-style, SSE with "stream": true)
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 serve \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
+
+# serve a model the built-in engine does not support via the llama.cpp fallback
+# (needs runtime/llama/llama-server.exe or --llama-server PATH; see below)
+bash scripts/nyala.sh serve -m models/LFM2-350M-GGUF/LFM2-350M-Q4_K_M.gguf --port 8080
+
+# text models also download by short name: qwen3-0.6b, gemma3-1b, qwen3-4b, qwen3-30b-a3b, gpt-oss-20b, lfm2-350m
+bash scripts/nyala.sh pull qwen3-4b
 
 # image models: download a recipe, then generate or edit from the CLI
 bash scripts/nyala.sh pull flux2-klein-4b
@@ -159,7 +215,10 @@ Options:
 | `--kv-type T`, `--kv-k T`, `--kv-v T` | KV cache type `f16` (default), `q8_0` or `q4_0`; `--kv-type` sets both sides |
 | `--kv-rot on\|off` | orthogonal Hadamard rotation for quantized KV caches (default `on`; applies only when KV is quantized) |
 | `--prefix-cache on\|off` | `serve`: reuse KV rows for the common prefix of consecutive requests (default `on`) |
-| `--fit`, `--max-vram-mib N` | auto-fit GPU layers, routed experts, KV type and context to device memory; `--max-vram-mib` caps the budget for testing |
+| `--auto`, `--no-auto` | automatic planning (default on) when no `-ngl`/`--n-cpu-moe`/`--kv-*` flags are given; `--no-auto` keeps the old manual defaults |
+| `--fit`, `--max-vram-mib N` | force the fit planner (same planner as automatic mode); `--max-vram-mib` caps the budget for testing or small cards |
+| `--text-backend auto\|nyala\|llama` | `serve`: `auto` (default) uses the built-in engine and falls back to llama.cpp if the model cannot load; `nyala` disables the fallback; `llama` always uses llama-server.exe |
+| `--llama-server PATH` | `serve`: llama-server.exe for the fallback engine (default `runtime/llama/llama-server.exe`, or env `NYALA_LLAMA_SERVER`) |
 | `--op-offload auto\|on\|off` | scheduler copies host (CPU expert) weights to the GPU for large-batch ops; `auto` (default) probes a prefill of up to 256 tokens at load time and picks on only when it is at least 3% faster; `NYALA_OP_OFFLOAD=1\|0` overrides the probe |
 | `--spec N`, `--spec-min-match M` | greedy speculative decoding with up to `N` draft tokens (default 0 = off): n-gram drafter with suffix length `M` (default 3), also used by `serve` for greedy requests |
 | `--spec-model PATH` | greedy speculation with a draft model GGUF that has the same vocabulary as the target (`generate` and `bench`; needs `--spec N`, at least 1); the draft model loads on the same device when it fits, else CPU |
@@ -183,7 +242,14 @@ Options:
 worker threads, so text requests stay responsive while an image generates.
 Endpoints:
 
+* `GET /` -> built-in web UI (also `/ui`, `/index.html`): chat with streaming,
+  image generation/editing with async jobs and cancel, system/plan/model status.
+  Self-contained page, no external assets.
 * `GET /health` -> `{"status":"ok"}`
+* `GET /v1/models` (text model plus installed image recipes), `GET /v1/models/local`
+  (local GGUF list, image recipe readiness and the `pull` catalog)
+* `GET /v1/system` -> runtime, text model, text backend (`nyala` or `llama.cpp`),
+  device, context, threads, batch, `plan` object, image status and recipes
 * `GET /v1/models`
 * `POST /v1/completions`: `{"prompt": "...", "max_tokens": 64, "temperature": 0.7, "top_p": 0.95, "seed": 1}`
 * `POST /v1/chat/completions`: `{"messages":[{"role":"user","content":"..."}], "max_tokens": 64}`
@@ -195,6 +261,17 @@ Endpoints:
 Image generation and editing run through a managed stable-diffusion.cpp
 subprocess (MIT) that starts on first use. See [docs/IMAGE.md](docs/IMAGE.md)
 for setup, the full request/response shapes, measured times and limits.
+
+**Text fallback (`--text-backend auto`):** if the built-in engine cannot load
+the model (for example an architecture it does not implement), `serve` starts
+`llama-server.exe` from the same llama.cpp bundle as a managed subprocess and
+proxies `/v1/completions` and `/v1/chat/completions` (JSON and SSE streaming) to
+it. The UI, `/v1/system`, `/v1/models/local` and all image routes stay Nyala's.
+`/v1/system` reports `"text_backend":"llama.cpp"` with `fallback_reason`. The
+fallback process gets `-np 1`, the planned context and `-ngl`, a log at
+`models/.cache/llama-server.log`, and is killed when `nyala` exits (Windows Job
+Object). It is not in git: copy `llama-server.exe` and its DLLs into
+`runtime/llama/` (or pass `--llama-server PATH`). LFM2-350M is tested this way.
 
 `serve` keeps a single-entry KV prefix cache. It tracks the tokens whose KV
 rows are live (prompt plus generated tokens that were evaluated) and, on the
@@ -303,15 +380,28 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
 * **CPU weight repacking:** on CPU, quantized matmul weights are allocated in the
   backend's `CPU_REPACK` extra buffer type (`q4_K_8x8` etc.), which the CPU backend
   uses for faster matmuls.
-* **Auto-fit planner (`--fit`):** reads the GGUF metadata and tensor directory
-  without loading weights, sums per-layer dense and routed-expert bytes, and
-  picks GPU layer units, `--n-cpu-moe`, KV type and context to fit
-  `min(free device memory, --max-vram-mib)` minus a 512 MiB margin. It keeps
-  more GPU layers first, prefers the requested KV type (q8_0 only if needed,
-  q4_0 as a last resort), then fewer experts on CPU; `-c 0` grows the context
-  into spare memory. The chosen plan is logged as `[fit] ...` and used by
-  `generate`, `bench` and `serve`. With `--device auto`, a model that does not
-  fit falls back to CPU.
+* **Automatic planning (default; `--auto`), `--fit` and `nyala plan`:** reads
+  the GGUF metadata and tensor directory without loading weights, sums
+  per-layer dense and routed-expert bytes, and picks GPU layer units,
+  `--n-cpu-moe`, KV type and context to fit `min(free device memory,
+  --max-vram-mib)` minus a 512 MiB margin. It keeps more GPU layers first,
+  prefers the requested KV type (q8_0 only if needed, q4_0 as a last resort),
+  then fewer experts on CPU; `-c 0` grows the context into spare memory. Auto
+  mode runs by default when no placement flags are given, uses 4096 as the
+  context baseline and raises it to 8192 only when placement, KV type and
+  >= 768 MiB spare stay the same. The plan is logged as `[auto]` / `[fit]`,
+  shown by `nyala plan` and included in `GET /v1/system`. With `--device auto`,
+  a model that does not fit falls back to CPU. Explicit `-ngl`, `--n-cpu-moe`
+  or `--kv-*` flags skip automatic planning.
+* **Text fallback engine:** `serve` tries the built-in engine first. If the
+  model cannot load (e.g. `unsupported architecture 'lfm2'`), it starts
+  `llama-server.exe` (MIT, same prebuilt bundle) as a managed subprocess on a
+  free loopback port and proxies the OpenAI text endpoints to it, including
+  streaming SSE. A kill-on-close Job Object cleans up the child. Image routes,
+  `/v1/system`, the UI and the model store remain Nyala-managed.
+* **Built-in web UI:** `GET /` returns one self-contained page for chat
+  (streaming SSE), image generation and reference edits (async jobs, cancel,
+  download) and system status (plan, models, image recipes, API summary).
 * **Memory guard:** load fails with a clear message if weights or KV cache do not
   fit in free device memory; `-c 0` auto-fits the KV size to free memory.
 * **Sampling:** greedy or temperature / top-k / top-p / repeat penalty.
@@ -548,6 +638,20 @@ head to the GPU, Qwen3 Q4 prompt 0 differed at a near tie after 64 chars
   greedy text can differ from llama.cpp after a few tokens because of the
   same flash-attention vs softmax rounding (matching each llama.cpp setting on
   its own path); CUDA greedy text is exact.
+* The llama.cpp fallback is `serve`-only: `generate` and `bench` still need a
+  natively supported model. The fallback does not use Nyala's prefix cache,
+  n-gram speculation or expert split (`--n-cpu-moe` is not mapped onto
+  llama-server flags), runs one slot (`-np 1`) so text requests are serialized,
+  and needs a local `llama-server.exe` + DLLs in `runtime/llama/` (or
+  `--llama-server PATH`). The model's plan/placement shown in `/v1/system` for a
+  fallback model is approximate.
+* The web UI has no authentication and is meant for localhost use. It was
+  checked in desktop Chromium only; chat history is kept in page memory (not
+  persisted), and chat does not upload files. Image editing uses one reference
+  image.
+* The automatic planner trusts the device's reported free memory and a fixed
+  512 MiB margin; it approximates KV growth and does not know architecture
+  metadata for models it cannot run natively (for example `lfm2`).
 * Tokenizer and chat template still come from `llama.dll` vocabulary code; the
   goal is an own BPE/SPM tokenizer + template engine (issues #13, #16).
 * CPU weights are copied into a buffer; mmap zero-copy is not implemented yet
@@ -584,7 +688,10 @@ cd inference-engine
 python tests/verify.py              # correctness vs llama.cpp, writes tests/results/<stamp>/
 python tests/serve_prefix.py cuda   # server prefix cache check (cuda or cpu)
 python tests/auto_fit.py            # auto-fit planner checks against real plans
+python tests/auto_plan.py           # default auto planning, overrides, CPU fallback, /v1/system plan
 python tests/spec_decode.py         # n-gram speculation correctness and speedup checks
+python tests/product_api.py         # web UI page, streaming chat, async image job, models API
+python tests/fallback.py            # llama.cpp fallback proxy and automatic fallback (LFM2)
 python bench/run_bench.py           # nyala vs llama-bench, writes bench/results/<stamp>/
 python bench/compete.py             # nyala vs llama.cpp vs Ollama (same GGUF weights)
 python tests/image_api.py           # unified text + image API (needs `nyala serve` running)
@@ -596,7 +703,8 @@ python bench/image_compete.py       # image engine benchmark vs sd-server direct
 
 See [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md). Summary: ggml and llama.cpp
 (MIT, from the `b13656-mix-68a3149` prebuilt runtime bundle, including its CPU
-variant DLLs and matching headers), stable-diffusion.cpp (MIT) as a managed
-image subprocess, w64devkit/MinGW toolchain, and model files under their own
-licences. The `nyala` source code is MIT licensed (see
+variant DLLs and matching headers), llama-server.exe (MIT, same bundle) as an
+optional managed fallback text subprocess, stable-diffusion.cpp (MIT) as a
+managed image subprocess, w64devkit/MinGW toolchain, and model files under
+their own licences. The `nyala` source code is MIT licensed (see
 [LICENSE](LICENSE)).

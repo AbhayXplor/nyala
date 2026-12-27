@@ -206,9 +206,36 @@ struct FitPlan {
     size_t est_gpu_weights = 0;
     size_t est_gpu_kv = 0;
     size_t spare_bytes = 0;
+    int n_units = 0;     // total layer units (blocks + output head)
+    int n_layer = 0;     // transformer blocks
+    bool full_gpu = false;  // all layer units on the GPU
     std::string note;
 };
 bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOptions& opt, FitPlan& plan, std::string& err);
+
+// Result of automatic planning: what Nyala chose for this model and device,
+// and why. Printed by `nyala plan` and included in GET /v1/system.
+struct AutoPlan {
+    std::string mode = "manual";  // auto | fit | manual
+    std::string device;           // ggml device name (or a device string in manual mode)
+    bool gpu = false;
+    bool fallback = false;        // GPU unavailable or too small; using CPU
+    int n_gpu_layers = 0;
+    int n_units = 0;
+    int n_cpu_moe = 0;
+    int n_layer = 0;
+    int ctx = 0;
+    std::string kv_k = "f16";
+    std::string kv_v = "f16";
+    size_t weights_bytes = 0;
+    size_t est_gpu_weights = 0;
+    size_t est_gpu_kv = 0;
+    size_t spare_bytes = 0;
+    std::string reason;  // short human-readable explanation
+    std::string note;    // detailed planner line
+};
+// JSON object for an AutoPlan (no trailing newline).
+std::string plan_json(const AutoPlan& p);
 bool model_validate(const Model& m, std::string& err);
 std::string model_summary(const Model& m);
 
@@ -425,6 +452,9 @@ struct ServeOptions {
     std::string sd_dir = "runtime/sd";  // directory that holds sd-server.exe
     int image_idle_ttl = 300;           // idle seconds before image weights leave VRAM (<=0: never)
     std::string image_attn = "sage2++";  // sd-server --attn-type; "auto" = backend default
+    AutoPlan plan;                       // automatic plan chosen before startup
+    std::string text_backend = "auto";   // auto | nyala | llama (llama.cpp fallback subprocess)
+    std::string llama_server;            // optional llama-server.exe path for the fallback engine
 };
 int serve_run(const ServeOptions& o);
 
@@ -498,6 +528,8 @@ bool base64_decode(const std::string& text, std::string& out);
 // CLI commands: `nyala pull <target>`, `nyala models`, `nyala image ...`.
 int cmd_pull(const std::string& target, const std::string& models_dir);
 int cmd_models(const std::string& models_dir, bool json);
+// JSON summary of local text models and image recipes (same shape as `models --json`).
+std::string models_json(const std::string& models_dir);
 // Image CLI entry. argv-style: recipe, prompt, output, and optional params.
 struct ImageCliOptions {
     std::string recipe, prompt, negative, output;
