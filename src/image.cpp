@@ -1022,10 +1022,31 @@ static int pull_generic(const std::string& target, const std::string& models_dir
     return 0;
 }
 
+// Short names for common text models: `nyala pull qwen3-4b` etc.
+struct TextCatalogEntry {
+    const char* id;
+    const char* target;
+    const char* size;
+    const char* note;
+};
+static const std::vector<TextCatalogEntry>& text_catalog() {
+    static const std::vector<TextCatalogEntry> c = {
+        {"qwen3-0.6b", "hf://unsloth/Qwen3-0.6B-GGUF:Q4_K_M", "~0.4 GB", "fast small chat model (built-in engine)"},
+        {"gemma3-1b", "hf://unsloth/gemma-3-1b-it-GGUF:Q4_K_M", "~0.8 GB", "small Gemma model (built-in engine)"},
+        {"qwen3-4b", "hf://unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M", "~2.5 GB", "balanced quality and speed (built-in engine)"},
+        {"qwen3-30b-a3b", "hf://unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M", "~17 GB", "MoE model; the auto planner splits experts on 8 GB cards"},
+        {"gpt-oss-20b", "hf://ggml-org/gpt-oss-20b-GGUF:MXFP4", "~12 GB", "MoE model; hybrid expert split on 8 GB cards"},
+        {"lfm2-350m", "hf://LiquidAI/LFM2-350M-GGUF:Q4_K_M", "~0.2 GB", "tiny model; runs via the llama.cpp fallback engine"},
+    };
+    return c;
+}
+
 int cmd_pull(const std::string& target, const std::string& models_dir) {
     if (target.empty()) {
-        NYALA_LOG("error: pull needs a target: a recipe id, hf://user/repo:QUANT, or a URL");
-        NYALA_LOG("recipes: flux2-klein-4b (Apache-2.0, ~5 GiB), z-image-turbo (Apache-2.0)");
+        NYALA_LOG("error: pull needs a target: a text model name, image recipe, hf://user/repo:QUANT, or a URL");
+        NYALA_LOG("text models:");
+        for (const auto& c : text_catalog()) NYALA_LOG("  %-14s %-8s %s", c.id, c.size, c.note);
+        NYALA_LOG("image recipes: flux2-klein-4b (Apache-2.0, ~5 GiB), z-image-turbo (Apache-2.0)");
         return 2;
     }
     if (const Recipe* r = find_recipe(target)) {
@@ -1033,8 +1054,14 @@ int cmd_pull(const std::string& target, const std::string& models_dir) {
             const std::string dest = sd_root(models_dir) + "/" + f.rel;
             if (!download_verified(f.url, dest, f.bytes)) return 1;
         }
-        NYALA_LOG("[pull] done: image model '%s' ready; start: nyala serve -m <text-model> -p ... then POST /v1/images/generations", r->id);
+        NYALA_LOG("[pull] done: image model '%s' ready; start: nyala serve -m <text-model> then open the web UI", r->id);
         return 0;
+    }
+    for (const auto& c : text_catalog()) {
+        if (target == c.id) {
+            NYALA_LOG("[pull] %s (%s): %s", c.id, c.size, c.note);
+            return pull_generic(c.target, models_dir);
+        }
     }
     return pull_generic(target, models_dir);
 }
@@ -1058,30 +1085,45 @@ static void list_gguf(const std::string& dir, int depth, std::vector<std::pair<s
     FindClose(h);
 }
 
-int cmd_models(const std::string& models_dir, bool json) {
+std::string models_json(const std::string& models_dir) {
     const std::string root = slashify(models_dir);
     std::vector<std::pair<std::string, unsigned long long>> files;
     list_gguf(root, 0, files);
     std::sort(files.begin(), files.end());
+    std::string out = "{\"models\":[";
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (i) out += ",";
+        out += "{\"path\":\"" + jq_escape(files[i].first) + "\",\"bytes\":" + std::to_string(files[i].second) + "}";
+    }
+    out += "],\"image_recipes\":[";
+    bool first = true;
+    for (const auto& r : recipes()) {
+        int p = 0, t = 0;
+        const bool ok = recipe_available(r, models_dir, &p, &t);
+        if (!first) out += ",";
+        first = false;
+        out += "{\"id\":\"" + std::string(r.id) + "\",\"ready\":" + (ok ? "true" : "false") + ",\"files\":\"" + std::to_string(p) + "/" + std::to_string(t) + "\"}";
+    }
+    out += "],\"catalog\":[";
+    bool first_c = true;
+    for (const auto& c : text_catalog()) {
+        if (!first_c) out += ",";
+        first_c = false;
+        out += "{\"id\":\"" + jq_escape(c.id) + "\",\"target\":\"" + jq_escape(c.target) + "\",\"size\":\"" + jq_escape(c.size) + "\",\"note\":\"" + jq_escape(c.note) + "\"}";
+    }
+    out += "]}";
+    return out;
+}
+
+int cmd_models(const std::string& models_dir, bool json) {
+    const std::string root = slashify(models_dir);
     if (json) {
-        std::string out = "{\"models\":[";
-        for (size_t i = 0; i < files.size(); ++i) {
-            if (i) out += ",";
-            out += "{\"path\":\"" + jq_escape(files[i].first) + "\",\"bytes\":" + std::to_string(files[i].second) + "}";
-        }
-        out += "],\"image_recipes\":[";
-        bool first = true;
-        for (const auto& r : recipes()) {
-            int p = 0, t = 0;
-            const bool ok = recipe_available(r, models_dir, &p, &t);
-            if (!first) out += ",";
-            first = false;
-            out += "{\"id\":\"" + std::string(r.id) + "\",\"ready\":" + (ok ? "true" : "false") + ",\"files\":" + std::to_string(p) + "/" + std::to_string(t) + "}";
-        }
-        out += "]}";
-        printf("%s\n", out.c_str());
+        printf("%s\n", models_json(models_dir).c_str());
         return 0;
     }
+    std::vector<std::pair<std::string, unsigned long long>> files;
+    list_gguf(root, 0, files);
+    std::sort(files.begin(), files.end());
     printf("models in %s:\n", root.c_str());
     if (files.empty()) printf("  (none)\n");
     for (const auto& f : files) printf("  %6.2f GiB  %s\n", f.second / 1073741824.0, f.first.c_str());

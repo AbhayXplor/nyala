@@ -191,10 +191,67 @@ version).
 Greedy (`--temp 0`) or top-k / top-p sampling with repeat penalty. The RNG is a
 xorshift-based generator seeded by `--seed`.
 
+## Automatic planning
+
+`apply_plan()` in `src/main.cpp` runs before weights load for `generate`,
+`bench`, `serve` and `plan`. It runs the fit planner (`src/model.cpp`,
+`model_fit_plan`) when `--fit` is given, or by default when no placement flag
+(`-ngl`, `--n-cpu-moe`, `--kv-*`) was set and `--no-auto` was not given.
+
+* Budget: `min(free device memory, --max-vram-mib) - 512 MiB` margin.
+* Objective: maximize GPU layer units, then keep the requested KV type, then
+  minimize routed experts kept on CPU. KV quality tiers: requested/f16, then
+  q8_0 (safe with Hadamard rotation), then q4_0 as a last resort. If the
+  requested context does not fit, context shrinks by halves down to 256.
+* Auto context: 4096 baseline. If `-c` was not set, the planner tries 8192 and
+  accepts it only when the placement, expert split and KV types are unchanged
+  and at least 768 MiB stays spare. `-c 0` keeps the grow-into-spare behavior.
+* Fallback: on `--device auto`, if device init fails or no plan fits, the
+  device becomes CPU. On an explicit `--device cuda`, the error is returned.
+* Output: the selected flags are applied to the options; the plan (mode,
+  device, placement, KV, context, estimates, reason) is logged as `[auto]` or
+  `[fit]`, printed by `nyala plan`, sent to `serve` and exposed as `plan` in
+  `GET /v1/system`.
+
+After load, `Engine::autotune()` still probes scheduler op-offload with a real
+prefill batch (kept only when >= 3% faster), so the two automatic decisions
+compose: placement first, then op-offload for that placement.
+
+## Text fallback via llama.cpp
+
+`serve_run()` first tries the built-in engine unless `--text-backend llama`.
+On load failure (or immediately for `llama`) with `--text-backend auto` it
+looks for `llama-server.exe` (`--llama-server`, `NYALA_LLAMA_SERVER`,
+`runtime/llama/llama-server.exe`, or beside the ggml dir) and starts it with
+`-m`, `-c`, `-t`, `-ngl` (from the plan/device), `-b`, `-np 1`, `--no-webui`,
+`-a <model id>`. The child gets a kill-on-close Job Object, log file
+`models/.cache/llama-server.log`, and stderr/stdout redirected to that log.
+Readiness is polled on `GET /health` for up to 180 s (ready = HTTP 200).
+
+When active, `GET /v1/system` reports `text_backend: llama.cpp` and
+`fallback_reason`, and `/v1/completions` and `/v1/chat/completions` are proxied
+over loopback to llama-server. The proxy forwards the raw request body, reads
+the upstream status/headers, relays chunked SSE incrementally as
+`text/event-stream` with `Connection: close`, and buffers JSON responses
+(honoring `Content-Length`). Image routes, UI, model listing and system info
+are unchanged; the built-in engine state is freed before the fallback starts.
+
+## Web UI
+
+`src/ui_html.h` holds one self-contained HTML page (inline CSS/JS, no external
+fetches). `GET /` (and `/ui`, `/index.html`) returns it with
+`Content-Type: text/html; charset=utf-8`. The page calls only the public API:
+`/v1/system`, `/v1/models/local`, `/v1/chat/completions` (SSE via `fetch`
+stream), `/v1/images/generations|edits` (async submit), `/v1/jobs/{id}` and
+`/v1/jobs/{id}/cancel`. It uses system fonts and a light/dark color scheme.
+
 ## API server
 
 `src/serve.cpp` implements a small Winsock HTTP/1.1 server with a tiny JSON
-parser. It loads the model once and resets the engine KV between requests.
-Requests are handled sequentially. Completions support SSE streaming
+parser. Every connection runs on its own worker thread. Text requests use the
+built-in engine and serialize on `g_engine_cs`; image, job, model-listing,
+system, health and UI routes do not take that lock. When the llama.cpp fallback
+is active, text requests are proxied to it instead (it runs one slot, so they
+serialize upstream). Completions and chat support SSE streaming
 (`stream: true`): one JSON chunk per token, then a finish chunk and `[DONE]`.
 Errors after the stream headers are sent become an error chunk.

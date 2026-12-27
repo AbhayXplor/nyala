@@ -26,9 +26,11 @@ static void print_usage() {
         "  generate -m MODEL.gguf -p PROMPT [-n N]   generate text (alias: gen)\n"
         "  bench   -m MODEL.gguf [--bench-tokens N]  measure prefill/decode speed (synthetic tokens when -p is omitted)\n"
         "  serve   -m MODEL.gguf [--port 8080] [--host 127.0.0.1]  unified HTTP API for text and images\n"
+        "  plan    -m MODEL.gguf [--json]  show the automatic plan without loading weights\n"
         "  image   --recipe RECIPE -p PROMPT [-o out.png] [--width W --height H] [--steps N] [--seed N]\n"
         "          [--cfg-scale F] [--negative TEXT] [--image PATH] [--mask PATH] [--strength F]\n"
-        "  pull    TARGET  download a model: recipe id (flux2-klein-4b, z-image-turbo), hf://user/repo:QUANT, or URL\n"
+        "  pull    TARGET  download a model: text model name (qwen3-0.6b, qwen3-4b, ...), image recipe\n"
+        "                  (flux2-klein-4b, z-image-turbo), hf://user/repo:QUANT, or URL\n"
         "  models  [--json]  list local text models and image recipes\n"
         "\n"
         "global options:\n"
@@ -62,8 +64,11 @@ static void print_usage() {
         "                    drafter unless --spec-model is given)\n"
         "  --spec-min-match M  n-gram suffix length used for draft lookup (default: 3)\n"
         "  --spec-model PATH   draft model GGUF with the same vocabulary (greedy generate/bench)\n"
+        "  --auto            automatic planning (default on): device, GPU layers, routed experts, KV type\n"
+        "                    and context chosen from free memory; explicit -ngl/--n-cpu-moe/--kv-* flags skip it\n"
+        "  --no-auto         disable automatic planning and use the manual defaults\n"
         "  --fit             auto-fit GPU layers, routed experts, KV type and ctx to device memory\n"
-        "  --max-vram-mib N  memory budget cap for --fit (testing; default: free device memory)\n"
+        "  --max-vram-mib N  memory budget cap for automatic planning / --fit (default: free device memory)\n"
         "  --logits-out FILE   dump last prompt logits (binary: u32 count + f32[n])\n"
         "  --bench-tokens N    synthetic prompt length for bench when -p is omitted (default: 256)\n"
         "  --port N          port for serve (default: 8080)\n"
@@ -72,6 +77,10 @@ static void print_usage() {
         "  --image-idle-ttl SEC  serve: unload image weights from VRAM after SEC idle seconds (default 300; <=0 never)\n"
         "  --image-attn TYPE     image attention kernel: sage2++ (default), auto, flash, sage, sage2, int8, spark, off\n"
         "  --vae-tiling MODE     image VAE decode tiling: auto (default; on above 2.5 MP), on, off\n"
+        "  --text-backend MODE   serve: auto (default: built-in engine, fall back to llama.cpp if it cannot load the model),\n"
+        "                        nyala (built-in only), llama (always use llama-server.exe)\n"
+        "  --llama-server PATH   llama-server.exe for the fallback engine (default: runtime/llama/llama-server.exe,\n"
+        "                        or env NYALA_LLAMA_SERVER)\n"
         "  --recipe NAME     image recipe for `image` (alias for -m)\n"
         "  --negative TEXT   negative prompt for `image`\n"
         "  --cfg-scale F     CFG / guidance scale for `image`\n"
@@ -106,7 +115,11 @@ struct Options {
     int kv_rot = 1;          // 1 = Hadamard rotation for quantized KV (auto), 0 = off
     bool prefix_cache = true;  // serve: reuse KV rows for a shared prompt prefix
     bool fit = false;          // auto-fit placement/ctx/kv type to device memory
-    int max_vram_mib = 0;      // --fit budget cap in MiB (0 = free device memory)
+    bool auto_plan = true;     // automatic planning unless explicit placement flags are given
+    bool explicit_placement = false;  // user set -ngl, --n-cpu-moe or --kv-*
+    bool ctx_set = false;      // user passed -c
+    int max_vram_mib = 0;      // --fit / auto plan budget cap in MiB (0 = free device memory)
+    AutoPlan plan;             // plan chosen by apply_plan()
     int spec = 0;              // greedy speculation: max draft tokens (0 = off)
     int spec_min_match = 3;    // n-gram suffix length for draft lookup
     std::string spec_model;    // draft model GGUF (empty = n-gram drafter)
@@ -118,6 +131,8 @@ struct Options {
     int image_idle_ttl = 300;
     std::string image_attn = "sage2++";  // sd-server --attn-type ("auto" = backend default)
     int vae_tiling = -1;                  // image VAE tiling: -1 auto, 0 off, 1 on
+    std::string text_backend = "auto";   // serve: auto | nyala | llama
+    std::string llama_server;            // serve: path to llama-server.exe for fallback
     std::string output_path;
     std::string negative;
     float cfg_scale = -1.0f;
@@ -181,6 +196,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--ctx");
             if (!v) return false;
             o.ctx = atoi(v);
+            o.ctx_set = true;
         } else if (a == "-b" || a == "--batch") {
             const char* v = need("--batch");
             if (!v) return false;
@@ -189,12 +205,15 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--n-gpu-layers");
             if (!v) return false;
             o.n_gpu_layers = atoi(v);
+            o.explicit_placement = true;
         } else if (a == "--n-cpu-moe" || a == "-ncmoe") {
             const char* v = need("--n-cpu-moe");
             if (!v) return false;
             o.n_cpu_moe = atoi(v);
+            o.explicit_placement = true;
         } else if (a == "--cpu-moe" || a == "-cmoe") {
             o.n_cpu_moe = 9999;
+            o.explicit_placement = true;
         } else if (a == "-m" || a == "--model") {
             const char* v = need("--model");
             if (!v) return false;
@@ -259,6 +278,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const bool is_k = a == "--kv-k" || a == "--cache-type-k";
             if (!is_v) o.kv_type_k = t;
             if (!is_k) o.kv_type_v = t;
+            o.explicit_placement = true;
         } else if (a == "--kv-rot") {
             const char* v = need("--kv-rot");
             if (!v) return false;
@@ -281,6 +301,10 @@ static bool parse_args(int argc, char** argv, Options& o) {
             o.spec_model = v;
         } else if (a == "--fit") {
             o.fit = true;
+        } else if (a == "--auto") {
+            o.auto_plan = true;
+        } else if (a == "--no-auto") {
+            o.auto_plan = false;
         } else if (a == "--max-vram-mib") {
             const char* v = need("--max-vram-mib");
             if (!v) return false;
@@ -323,6 +347,18 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--vae-tiling");
             if (!v) return false;
             o.vae_tiling = (strcmp(v, "on") == 0 || strcmp(v, "1") == 0 || strcmp(v, "true") == 0) ? 1 : (strcmp(v, "auto") == 0 ? -1 : 0);
+        } else if (a == "--text-backend") {
+            const char* v = need("--text-backend");
+            if (!v) return false;
+            if (strcmp(v, "auto") != 0 && strcmp(v, "nyala") != 0 && strcmp(v, "llama") != 0) {
+                NYALA_LOG("error: --text-backend takes auto, nyala or llama");
+                return false;
+            }
+            o.text_backend = v;
+        } else if (a == "--llama-server") {
+            const char* v = need("--llama-server");
+            if (!v) return false;
+            o.llama_server = v;
         } else if (a == "--recipe") {
             const char* v = need("--recipe");
             if (!v) return false;
@@ -864,24 +900,75 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
     return 0;
 }
 
-// Resolve --fit before loading the model: scan the GGUF directory, choose GPU
-// placement, KV type and context to fit the device budget and update options.
-static bool apply_fit(Options& o) {
-    if (!o.fit) {
-        if (o.max_vram_mib > 0) NYALA_LOG("warning: --max-vram-mib is only used with --fit (ignored)");
+static void fill_auto_plan(const FitPlan& p, const std::string& dev_name, const std::string& mode, AutoPlan& ap) {
+    ap = AutoPlan();
+    ap.mode = mode;
+    ap.device = dev_name;
+    ap.gpu = p.ok && p.gpu;
+    ap.n_gpu_layers = ap.gpu ? p.n_gpu_layers : 0;
+    ap.n_units = p.n_units;
+    ap.n_cpu_moe = ap.gpu ? p.n_cpu_moe : 0;
+    ap.n_layer = p.n_layer;
+    ap.ctx = p.ctx;
+    ap.kv_k = ggml_type_name(p.kv_k);
+    ap.kv_v = ggml_type_name(p.kv_v);
+    ap.weights_bytes = p.weights_bytes;
+    ap.est_gpu_weights = ap.gpu ? p.est_gpu_weights : 0;
+    ap.est_gpu_kv = ap.gpu ? p.est_gpu_kv : 0;
+    ap.spare_bytes = ap.gpu ? p.spare_bytes : 0;
+    ap.note = p.note;
+    char buf[320];
+    if (!p.gpu) {
+        ap.reason = "no GPU placement: running on the CPU";
+    } else if (p.full_gpu && p.n_cpu_moe == 0) {
+        snprintf(buf, sizeof(buf), "model fits fully on the GPU (%d/%d layer units, %s KV, ctx %d, %.0f MiB spare)", p.n_gpu_layers, p.n_units,
+                 ggml_type_name(p.kv_k), p.ctx, p.spare_bytes / 1048576.0);
+        ap.reason = buf;
+    } else {
+        snprintf(buf, sizeof(buf), "model is larger than the GPU budget: %d/%d layer units on GPU, %d/%d expert layers on CPU, %s KV, ctx %d",
+                 p.n_gpu_layers, p.n_units, p.n_cpu_moe, p.n_layer, ggml_type_name(p.kv_k), p.ctx);
+        ap.reason = buf;
+    }
+}
+
+// Resolve the automatic plan before loading the model. Runs for --fit and, by
+// default, when the user gave no placement flags (-ngl, --n-cpu-moe, --kv-*).
+// Explicit flags keep manual control. On --device auto, a model that does not
+// fit the GPU budget falls back to CPU.
+static bool apply_plan(Options& o) {
+    const bool auto_mode = !o.fit && o.auto_plan && !o.explicit_placement;
+    if (!o.fit && !auto_mode) {
+        if (o.max_vram_mib > 0) NYALA_LOG("warning: --max-vram-mib is only used with automatic planning or --fit (ignored)");
+        o.plan = AutoPlan();
+        o.plan.mode = "manual";
+        o.plan.device = o.device;
+        o.plan.ctx = o.ctx;
+        o.plan.kv_k = ggml_type_name(o.kv_type_k);
+        o.plan.kv_v = ggml_type_name(o.kv_type_v);
+        o.plan.reason = "explicit placement settings: automatic planning skipped";
         return true;
     }
+    const std::string mode = o.fit ? "fit" : "auto";
+    const char* tag = o.fit ? "[fit]" : "[auto]";
+    const char* ename = o.fit ? "--fit" : "auto-plan";
+    o.plan = AutoPlan();
+    o.plan.mode = mode;
+    o.plan.ctx = o.ctx;
     GgmlEnv env;
     std::string err;
     if (!env_init(env, o.ggml_dir, o.device, o.threads, err)) {
         if (o.device == "auto") {
-            NYALA_LOG("[fit] device init failed (%s); using CPU", err.c_str());
+            NYALA_LOG("%s device init failed (%s); using CPU", tag, err.c_str());
             o.device = "cpu";
+            o.plan.device = "CPU";
+            o.plan.fallback = true;
+            o.plan.reason = "GPU unavailable; using CPU: " + err;
             return true;
         }
-        NYALA_LOG("error: --fit: %s", err.c_str());
+        NYALA_LOG("error: %s: %s", ename, err.c_str());
         return false;
     }
+    const std::string dev_name = ggml_backend_dev_name(env.dev);
     FitOptions fo;
     fo.max_vram_bytes = o.max_vram_mib > 0 ? (size_t) o.max_vram_mib << 20 : 0;
     fo.ctx = o.ctx;
@@ -893,23 +980,91 @@ static bool apply_fit(Options& o) {
     if (!model_fit_plan(o.model, env, fo, plan, err)) {
         env_free(env);
         if (o.device == "auto") {
-            NYALA_LOG("[fit] %s; falling back to CPU", err.c_str());
+            NYALA_LOG("%s %s; using CPU", tag, err.c_str());
             o.device = "cpu";
+            o.plan.device = "CPU";
+            o.plan.fallback = true;
+            o.plan.reason = "model does not fit the GPU budget; using CPU: " + err;
             return true;
         }
-        NYALA_LOG("error: --fit: %s", err.c_str());
+        NYALA_LOG("error: %s: %s", ename, err.c_str());
         return false;
     }
+    // Auto mode without an explicit -c: 4096 is the baseline. Try 8192 only
+    // when it keeps the same placement, the same KV types and >= 768 MiB spare.
+    if (!o.fit && !o.ctx_set && plan.ok && plan.gpu && plan.ctx < 8192) {
+        FitOptions fo8 = fo;
+        fo8.ctx = 8192;
+        FitPlan p8;
+        std::string err8;
+        if (model_fit_plan(o.model, env, fo8, p8, err8) && p8.ok && p8.gpu && p8.ctx > plan.ctx && p8.n_gpu_layers == plan.n_gpu_layers &&
+            p8.n_cpu_moe == plan.n_cpu_moe && p8.kv_k == plan.kv_k && p8.kv_v == plan.kv_v && p8.spare_bytes >= (768ull << 20)) {
+            plan = p8;
+        }
+    }
     env_free(env);
-    if (plan.gpu) {
+    fill_auto_plan(plan, dev_name, mode, o.plan);
+    if (plan.ok && plan.gpu) {
         o.n_gpu_layers = plan.n_gpu_layers;
         o.n_cpu_moe = plan.n_cpu_moe;
         o.kv_type_k = plan.kv_k;
         o.kv_type_v = plan.kv_v;
         o.ctx = plan.ctx;
+    } else if (plan.ok) {
+        o.ctx = plan.ctx;
     }
-    NYALA_LOG("[fit] %s", plan.note.c_str());
+    NYALA_LOG("%s %s", tag, plan.note.c_str());
     return true;
+}
+
+static std::string esc_json(const std::string& in) {
+    std::string out;
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out += (char) c; break;
+        }
+    }
+    return out;
+}
+
+static int cmd_plan(Options& o) {
+    if (o.model.empty()) {
+        NYALA_LOG("error: plan needs -m MODEL.gguf");
+        return 2;
+    }
+    if (o.explicit_placement && !o.fit) {
+        NYALA_LOG("note: explicit placement flags are set; plan shows the manual settings");
+    }
+    if (!apply_plan(o)) return 1;
+    const AutoPlan& p = o.plan;
+    const char* tile = o.vae_tiling > 0 ? "on" : (o.vae_tiling == 0 ? "off" : "auto (>2.5 MP)");
+    if (o.json) {
+        printf("{\"model\":\"%s\",\"plan\":%s,\"image\":{\"attention\":\"%s\",\"vae_tiling\":\"%s\",\"idle_ttl_s\":%d},\"threads\":%d,\"batch\":%d}", esc_json(o.model).c_str(), plan_json(p).c_str(),
+               esc_json(o.image_attn).c_str(), tile, o.image_idle_ttl, o.threads, o.batch);
+        return 0;
+    }
+    printf("Nyala plan\n");
+    printf("  model      %s\n", o.model.c_str());
+    printf("  mode       %s\n", p.mode.c_str());
+    printf("  device     %s\n", p.device.c_str());
+    if (p.gpu) {
+        printf("  placement  %d/%d layer units on GPU, %d/%d expert layers on CPU\n", p.n_gpu_layers, p.n_units, p.n_cpu_moe, p.n_layer);
+        printf("  kv cache   %s / %s\n", p.kv_k.c_str(), p.kv_v.c_str());
+        printf("  context    %d\n", p.ctx);
+        printf("  memory     weights %.0f MiB; est GPU weights %.0f MiB + KV %.0f MiB; spare %.0f MiB\n", p.weights_bytes / 1048576.0, p.est_gpu_weights / 1048576.0,
+               p.est_gpu_kv / 1048576.0, p.spare_bytes / 1048576.0);
+    } else {
+        printf("  placement  CPU only, context %d, kv cache %s / %s\n", p.ctx, p.kv_k.c_str(), p.kv_v.c_str());
+    }
+    printf("  runtime    threads %d, batch %d, flash attention %s, speculative drafts %d (n-gram)\n", o.threads, o.batch, o.flash_attn ? "on" : "off", o.spec);
+    printf("  image      attention %s, VAE tiling %s, idle unload %d s\n", o.image_attn.c_str(), tile, o.image_idle_ttl);
+    printf("  reason     %s\n", p.reason.c_str());
+    return 0;
 }
 
 int main(int argc, char** argv) {
@@ -938,13 +1093,15 @@ int main(int argc, char** argv) {
     if (o.cmd == "devices") return cmd_devices(o);
     if (o.cmd == "info") return cmd_info(o);
     if (o.cmd == "pull") {
+        if (o.extra.empty()) return cmd_pull("", o.models_dir);
         if (o.extra.size() != 1) {
-            NYALA_LOG("error: usage: nyala pull <recipe|hf://user/repo:QUANT|URL>");
+            NYALA_LOG("error: usage: nyala pull <text-model|recipe|hf://user/repo:QUANT|URL>");
             return 2;
         }
         return cmd_pull(o.extra[0], o.models_dir);
     }
     if (o.cmd == "models") return cmd_models(o.models_dir, o.json);
+    if (o.cmd == "plan") return cmd_plan(o);
     if (o.cmd == "image" || o.cmd == "img") {
         ImageCliOptions io;
         io.recipe = o.model;
@@ -972,7 +1129,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (!o.spec_model.empty()) NYALA_LOG("warning: --spec-model is not used by serve (use --spec for n-gram speculation)");
-        if (!apply_fit(o)) return 1;
+        if (!apply_plan(o)) return 1;
         ServeOptions so;
         so.ggml_dir = o.ggml_dir;
         so.device = o.device;
@@ -996,6 +1153,9 @@ int main(int argc, char** argv) {
         so.sd_dir = o.sd_dir;
         so.image_idle_ttl = o.image_idle_ttl;
         so.image_attn = o.image_attn;
+        so.plan = o.plan;
+        so.text_backend = o.text_backend;
+        so.llama_server = o.llama_server;
         return serve_run(so);
     }
     if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {
@@ -1003,6 +1163,7 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
+    if (o.text_backend != "auto" || !o.llama_server.empty()) NYALA_LOG("warning: --text-backend/--llama-server apply to serve (ignored for %s)", o.cmd.c_str());
     if (o.model.empty()) {
         NYALA_LOG("error: -m MODEL.gguf is required");
         return 2;
@@ -1011,7 +1172,7 @@ int main(int argc, char** argv) {
         NYALA_LOG("error: -p PROMPT is required");
         return 2;
     }
-    if (!apply_fit(o)) return 1;
+    if (!apply_plan(o)) return 1;
 
     const bool bench_mode = o.cmd == "bench";
     if (bench_mode && o.samp.temp <= 0.0f) o.samp.temp = 0.0f;  // greedy by default for benchmarks

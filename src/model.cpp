@@ -908,6 +908,9 @@ bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOption
         plan.ok = true;
         plan.gpu = false;
         plan.ctx = ctx;
+        plan.n_units = (int) n_layer + 1;
+        plan.n_layer = (int) n_layer;
+        plan.full_gpu = false;
         char buf[256];
         snprintf(buf, sizeof(buf), "device=%s (CPU): no GPU placement needed, weights=%.0f MiB, ctx=%d", ggml_backend_dev_name(env.dev), total_bytes / 1048576.0, ctx);
         plan.note = buf;
@@ -1076,6 +1079,9 @@ bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOption
     plan.est_gpu_weights = best.gw;
     plan.est_gpu_kv = best.gkv;
     plan.spare_bytes = allowed > best.gw + best.gkv ? allowed - best.gw - best.gkv : 0;
+    plan.n_units = units;
+    plan.n_layer = (int) n_layer;
+    plan.full_gpu = best.ngl == units && (n_expert == 0 || best.ncmoe == 0);
     char buf[768];
     const std::string cap_str = opt.max_vram_bytes > 0 ? std::to_string(opt.max_vram_bytes >> 20) + " MiB" : std::string("none");
     snprintf(buf, sizeof(buf),
@@ -1086,6 +1092,40 @@ bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOption
              plan.spare_bytes / 1048576.0);
     plan.note = buf;
     return true;
+}
+
+static std::string plan_json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char b[8];
+                    snprintf(b, sizeof(b), "\\u%04x", c);
+                    out += b;
+                } else {
+                    out += (char) c;
+                }
+        }
+    }
+    return out;
+}
+
+std::string plan_json(const AutoPlan& p) {
+    char buf[768];
+    snprintf(buf, sizeof(buf),
+             "{\"mode\":\"%s\",\"device\":\"%s\",\"gpu\":%s,\"fallback\":%s,\"gpu_layers\":%d,\"units\":%d,\"n_cpu_moe\":%d,\"layers\":%d,\"context\":%d,"
+             "\"kv_k\":\"%s\",\"kv_v\":\"%s\",\"weights_mib\":%.1f,\"est_gpu_weights_mib\":%.1f,\"est_gpu_kv_mib\":%.1f,\"spare_mib\":%.1f,\"reason\":\"%s\"}",
+             plan_json_escape(p.mode).c_str(), plan_json_escape(p.device).c_str(), p.gpu ? "true" : "false", p.fallback ? "true" : "false", p.n_gpu_layers, p.n_units, p.n_cpu_moe, p.n_layer, p.ctx,
+             plan_json_escape(p.kv_k).c_str(), plan_json_escape(p.kv_v).c_str(), p.weights_bytes / 1048576.0, p.est_gpu_weights / 1048576.0, p.est_gpu_kv / 1048576.0,
+             p.spare_bytes / 1048576.0, plan_json_escape(p.reason).c_str());
+    return buf;
 }
 
 int model_auto_ctx(const Model& m, const GgmlEnv& env, ggml_type kv_type_k, ggml_type kv_type_v) {

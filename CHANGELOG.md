@@ -3,6 +3,42 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Product direction: intelligent automatic optimization, one local API/UI for
+  text and images, and multi-engine fallback where it helps.
+- Automatic planning by default (issue #55): without placement flags, `generate`,
+  `bench` and `serve` run the fit planner (`--auto`, default on; explicit
+  `-ngl`/`--n-cpu-moe`/`--kv-*` flags skip it; `--no-auto` restores old manual
+  defaults). Full GPU when it fits; hybrid experts on CPU when not; q8_0 KV (with
+  rotation) before q4_0; context 4096 baseline raised to 8192 only when placement,
+  KV type and >= 768 MiB spare stay the same; CPU fallback on `--device auto`
+  when the GPU budget is too small. New `nyala plan -m MODEL [--json]` shows the
+  decisions and reason without loading weights. `GET /v1/system` now includes
+  `plan`, `threads`, `batch`. On the 8 GB laptop: Qwen3-0.6B plans 29/29 units,
+  f16 KV, ctx 8192 (5318 MiB spare); Qwen3-30B-A3B plans 49/49 + 34/48 experts
+  on CPU with no flags (it needed `--fit` before); granite with a 100 MiB cap
+  falls back to CPU cleanly. Greedy text matches the equivalent explicit-flag
+  run; `tests/auto_plan.py` 9/9, `tests/auto_fit.py` 15/15.
+- Built-in web UI (issue #56): `nyala serve` serves one self-contained page at
+  `GET /` (also `/ui`, `/index.html`) with streaming chat, image generation and
+  reference edits (async jobs, cancel, download), and system/plan/model status.
+  No external assets, works offline. New `GET /v1/models/local` (local GGUF list,
+  image recipe readiness, pull catalog). Fixed `models --json` emitting invalid
+  JSON (`files` value was unquoted). Text model short names for `nyala pull`:
+  `qwen3-0.6b`, `gemma3-1b`, `qwen3-4b`, `qwen3-30b-a3b`, `gpt-oss-20b`,
+  `lfm2-350m`. Checked in desktop Chromium: chat streamed a reply, a 512x512
+  4-step image generated in 4.6 s and rendered in the Image tab, System tab
+  showed the plan and models. `tests/product_api.py` 11/11.
+- Automatic llama.cpp fallback for text in `serve` (issue #57): when the built-in
+  engine cannot load the model (e.g. unsupported architecture), `serve` starts a
+  managed `llama-server.exe` subprocess and proxies `/v1/completions` and
+  `/v1/chat/completions` (JSON and SSE streaming) to it. Image routes, UI,
+  `/v1/models/local` and `/v1/system` stay Nyala's (`text_backend: llama.cpp`,
+  `fallback_reason`). Flags: `--text-backend auto|nyala|llama`, `--llama-server
+  PATH`, env `NYALA_LLAMA_SERVER`, default `runtime/llama/llama-server.exe`;
+  child log at `models/.cache/llama-server.log`; killed on exit via Job Object.
+  LFM2-350M Q4_K_M (arch `lfm2`, unsupported by the built-in engine) served and
+  streamed through the fallback on the RTX 4060; greedy stream equals non-stream.
+  `tests/fallback.py` 13/13.
 - MoE comparison on 8 GB (hybrid CPU experts): nyala `--fit` picks the same
   split as hand-tuned llama-bench flags for gpt-oss-20b (13/24 layers on CPU:
   nyala 235.9 pp / 23.4 tg vs llama 283.6 / 20.3 tok/s) and Qwen3-30B-A3B

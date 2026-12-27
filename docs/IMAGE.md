@@ -87,6 +87,9 @@ true|false` in the HTTP body.
 
 ## Unified HTTP API
 
+`GET /` serves the built-in web UI (Image tab: prompt, model, size, steps,
+seed, optional reference image, async job status, cancel and download).
+
 Start the normal server with a text model:
 
 ```bash
