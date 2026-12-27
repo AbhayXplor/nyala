@@ -176,7 +176,9 @@ Options:
 
 ### HTTP API
 
-`serve` handles one request at a time. Endpoints:
+`serve` handles one text request at a time. Image and job routes run on
+worker threads, so text requests stay responsive while an image generates.
+Endpoints:
 
 * `GET /health` -> `{"status":"ok"}`
 * `GET /v1/models`

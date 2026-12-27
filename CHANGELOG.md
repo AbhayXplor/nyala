@@ -3,6 +3,11 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Concurrent text + image serving: image and job routes in `serve` run on
+  worker threads; lazy sd-server startup is serialized, and sd-server queues
+  concurrent image jobs. A chat request answered in 0.15 s while a 768x768
+  6-step image job was generating (5.8 s wall) on the same server.
+  `tests/image_api.py` now has 12 checks (adds async timing and overlap).
 - Image platform (text + image from one binary and API): `src/image.cpp` runs
   stable-diffusion.cpp `sd-server.exe` (MIT, separate managed subprocess) with
   lazy startup, job-object cleanup, HTTP job polling and recipes. Unified

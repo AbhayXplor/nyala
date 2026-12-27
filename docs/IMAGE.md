@@ -154,9 +154,10 @@ Same fields, plus an input image as base64, data URL or a local file path in
 * The text model stays resident in VRAM. sd-server loads image components on
   demand and keeps the last selected recipe loaded. On small GPUs, plan VRAM
   for both models; a 0.6B-4B text model plus FLUX.2 klein 4B Q4 fits in 8 GB.
-* Both share one API and one process lifetime. While a synchronous completion
-  or image request is running, the single-threaded HTTP loop serves no other
-  request (see issue #18).
+* Both share one API and one process lifetime. Image and job routes run on
+  worker threads: while an image generates (sync or async), the main loop keeps
+  serving text requests. Text requests themselves are still handled one at a
+  time (see issue #18). The image server queues concurrent image jobs.
 
 ## Measured on the RTX 4060 Laptop (8 GB), Dec 27 2026
 
@@ -169,7 +170,8 @@ Same fields, plus an input image as base64, data URL or a local file path in
 | `POST /v1/images/generations` (warm) | 512x512, 4 steps | 2.2 s |
 | `POST /v1/images/edits` (warm reference edit) | 512x512 | 3.7 s |
 | `POST /v1/images/edits` with `mask` (inpaint) | 512x512, strength 0.75 | 2.3 s |
-| `tests/image_api.py` | 10 checks (text + image + edit + jobs + errors) | 10/10 pass |
+| text chat while a 768x768 image generates (6 steps) | mixed in one server | chat 0.15 s; image 5.8 s; true overlap |
+| `tests/image_api.py` | 12 checks (text + image + edit + jobs + concurrency + errors) | 12/12 pass |
 
 Quality spot checks: the watercolor lighthouse and the studio teapot keep
 coherent composition and text-prompt fidelity at 4 steps. The reference edit
@@ -187,7 +189,8 @@ sd.cpp CLI, ComfyUI and other engines) is still open; see issue #45.
 * Windows only in this build (sd-server is launched with `CreateProcess`).
 * Only recipes validated here are listed; the full sd.cpp catalog (108
   recipes) is not exposed yet.
-* The single-connection HTTP server blocks other requests while one runs.
+* Text requests are serialized (one at a time); image requests run in worker
+  threads alongside text, and concurrent image jobs serialize in sd-server.
 * `response_format: "url"` is not supported; images return as base64.
 * sd-server model errors (missing component, OOM) come back as HTTP 500 with the
   upstream message.
