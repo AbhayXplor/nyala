@@ -1092,3 +1092,83 @@ Still not re-run: a fresh multi-GB image-model download through `nyala pull`
 (recipe metadata and the presence check are verified; URLs of both recipes
 were checked with HTTP HEAD, and the bad FLUX.1-schnell VAE URL in
 `z-image-turbo` was replaced with the public Comfy-Org file).
+
+## 13. Phase: image speed, high-resolution accessibility, MoE and prefill checks
+
+### 13a. Image attention kernel, tiling and high resolution
+
+sd-server was probed directly with one flag per process (FLUX.2 klein 4B Q4_0,
+1024x1024, 4 steps, same seed; second generation per process, warm):
+
+| `--attn-type` | sample (warm) | `vae_decode` | image mean abs diff vs auto |
+| --- | ---: | ---: | ---: |
+| auto (flash) | 4.89 s | 1.40 s | 0 |
+| flash | 4.95 s | 1.54 s | 0.00 |
+| spark | 4.96 s | 1.47 s | 0.00 |
+| sage | 4.39 s | 1.42 s | 2.46 / 255 |
+| sage2 | 4.47 s | 1.48 s | 2.78 / 255 |
+| sage2++ | 4.42 s | 1.47 s | 2.46 / 255 |
+| int8 | 4.47 s | 1.47 s | 13.58 / 255 |
+| off | 10.62 s | 1.41 s | 4.25 / 255 |
+| sage3 | failed: needs SM120a kernels | - | - |
+
+The sage2++ output keeps the same composition and prompt fidelity by eye
+(mean diff 2.5/255 is mostly fur/texture micro-detail). int8 changes pixels
+more (13.6/255) for the same sample time, so sage2++ is the default. Other
+flags: `--segmented-compute off` and `--offload-to-cpu` did not help (6.52 s
+vs 6.39 s, 7.16 s vs 6.39 s DGL total); `--max-vram 5` forced weight
+streaming and took 15.6 s (cold) for 1024x1024.
+
+High resolution (warm wall, 4 steps):
+
+| Settings | 1536x1536 | 2048x2048 |
+| --- | ---: | ---: |
+| auto attention | 19.75 s, 7477 MiB peak | failed in VAE decode (needs ~10.8 GB) |
+| sage2++ | 17.14 s (-13%), 7477 MiB | sampling only 31.6 s, decode OOM |
+| sage2++ + VAE tiling | 21.28 s, 6405 MiB | 46.2 s, 6108 MiB peak |
+
+Nyala now sends `--attn-type sage2++` by default, falls back once to the
+backend default attention if the kernel fails (tested with `--image-attn
+sage3`: warning logged, retry succeeded, 5.60 s cold CLI), retries once with
+VAE tiling on a decode/allocation failure, and enables VAE tiling
+automatically above 2.5 megapixels (override `"vae_tiling": true|false` in
+the HTTP body). 1600x1600 through `serve` with Qwen3-0.6B resident (1.36 GB)
+succeeded in 23.4 s via automatic tiling. Final `bench/image_compete.py`
+(3 reps): nyala API 1.88 s (512), 6.57 s (1024), 16.41 s (1536), 3.39 s
+(edit 512); sd-server default 2.02 / 7.23 s; sd-server with sage2++ 1.95 /
+6.65 / 16.42 s; nyala CLI cold 5.66 s vs sd-cli 5.94 s (5.79 s with sage2++).
+`tests/image_api.py` 12/12 pass with the new defaults.
+
+### 13b. MoE larger-model accessibility vs llama.cpp (8 GB, hybrid offload)
+
+Both engines run the same GGUF with routed expert layers on CPU, t=6,
+b=256/ub=256, p=256, n=64, greedy. Nyala uses `--fit`; llama-bench uses
+`-ngl 99 -ncmoe N -fa 1` (llama-bench has no explicit context flag).
+
+| Model | Plan / placement | nyala pp / tg | llama-bench pp / tg | nyala ratio |
+| --- | --- | ---: | ---: | ---: |
+| gpt-oss-20b MXFP4 (20.9 B) | nyala 13/24 expert layers CPU, op_offload on; llama ncmoe 13 | 235.9 / 23.4 | 283.6 ± 29.3 / 20.3 ± 2.5 | 0.83x / 1.15x |
+| Qwen3-30B-A3B Q4_K_M (30.5 B) | nyala 34/48 expert layers CPU, op_offload on; llama ncmoe 34 | 113.4 / 26.1 | 146.6 ± 12.8 / 21.4 ± 1.9 | 0.77x / 1.22x |
+
+Nyala's `--fit` picks the same expert split as the hand-tuned llama-bench
+flags and runs both 20-30 B MoE models on the 8 GB card. Decode is faster than
+llama.cpp in these single nyala runs; prefill is still 17-23% slower. The
+prefill gap is inside the op-offload/CPU expert GEMM path (autotune measured
+off 5199 ms vs on 1043 ms for a 256-token gpt-oss prefill, so `on` is already
+used). No prefill change was made this round; the gap stays an open item.
+
+### 13c. Text prefill batch sweep (noise finding)
+
+Qwen3-4B-Instruct-2507 Q4_K_M, CUDA, t=6, 2048-token synthetic prompt, 8
+decode tokens:
+
+| `-b` | prefill tok/s | decode tok/s |
+| ---: | ---: | ---: |
+| 256 | 3108.9 | 71.4 |
+| 512 | 3186.4 | 71.2 |
+| 1024 | 3383.6 | 70.5 |
+
+Larger prefill batches gain +2.5% (512) and +8.8% (1024) on a 2048-token
+prompt but need more compute memory and change the SWA ring sizing (which
+assumes n_batch >= 256), so the default stays 256. The batch-size gain is
+small next to the attention/context work, so it was not adopted this round.

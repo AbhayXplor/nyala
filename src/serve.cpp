@@ -515,6 +515,10 @@ static Reply handle_image(ServeState& S, const std::string& path, const std::str
     if (const JVal* v = req.get("flow_shift"); v && v->type == JVal::NUM) ir.flow_shift = (float) v->n;
     if (const JVal* v = req.get("distilled_guidance"); v && v->type == JVal::NUM) ir.distilled_guidance = (float) v->n;
     if (const JVal* v = req.get("clip_skip"); v && v->type == JVal::NUM) ir.clip_skip = (int) v->n;
+    if (const JVal* v = req.get("vae_tiling")) {
+        if (v->type == JVal::BOOL) ir.vae_tiling = v->b ? 1 : 0;
+        else if (v->type == JVal::NUM) ir.vae_tiling = v->n > 0 ? 1 : 0;
+    }
     if (ir.width < 0 || ir.height < 0 || ir.width > 4096 || ir.height > 4096) return make_error(400, "width and height must be 1..4096");
     if (ir.steps < 0 || ir.steps > 1000) return make_error(400, "steps must be 1..1000");
     if (const JVal* v = req.get("output_format"); v && v->type == JVal::STR) ir.output_format = v->s;
@@ -828,6 +832,7 @@ int serve_run(const ServeOptions& o) {
     S.img.models_dir = o.models_dir;
     S.img.sd_dir = o.sd_dir;
     S.img.idle_ttl = o.image_idle_ttl;
+    S.img.attn = o.image_attn;
     const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
     if (!S.eng.init(S.model, S.env, ctx, err) || !S.eng.autotune(err)) {
         NYALA_LOG("error: %s", err.c_str());

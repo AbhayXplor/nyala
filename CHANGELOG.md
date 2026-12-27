@@ -3,6 +3,23 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- MoE comparison on 8 GB (hybrid CPU experts): nyala `--fit` picks the same
+  split as hand-tuned llama-bench flags for gpt-oss-20b (13/24 layers on CPU:
+  nyala 235.9 pp / 23.4 tg vs llama 283.6 / 20.3 tok/s) and Qwen3-30B-A3B
+  (34/48 layers: nyala 113.4 / 26.1 vs llama 146.6 / 21.4). Nyala decode is
+  faster; prefill remains 17-23% slower (op-offload/CPU expert GEMM gap, open).
+- Text batch sweep: Qwen3-4B 2048-token prompt prefill 3109 tok/s at `-b 256`,
+  3186 at 512, 3384 at 1024 (+8.8%), decode flat (71.4 -> 70.5); default kept
+  at 256 (small gain, higher compute memory, SWA ring assumes 256).
+- Image speed and high-resolution accessibility: `--image-attn` (default
+  `sage2++`; `auto` = sd.cpp default) with automatic one-time fallback to the
+  backend default if a kernel is unsupported, and automatic VAE tiling for
+  images above 2.5 megapixels (per-request `"vae_tiling": true|false`
+  override; retry with tiling if a decode/allocation fails). Measured on 8 GB:
+  1024x1024 warm wall 6.57 s vs 7.23 s sd-server default (-9%), 1536x1536
+  16.4 s vs 19.8 s (-17%), 2048x2048 now completes (46.2 s, 6.1 GB peak;
+  fails at VAE decode without tiling). `--image-attn sage3` on sm_89 logs a
+  warning and succeeds via fallback. Tests: `tests/image_api.py` 12/12 pass.
 - Hardware default: CPU threads auto-detect physical cores at startup when `-t`
   is omitted (i7-13620H: 10 cores). CPU Qwen3-0.6B Q4: decode 86.0/78.7 vs
   80.9/75.8 tok/s at the old `-t 6`, prefill 755/698 vs 686/637; the sweep

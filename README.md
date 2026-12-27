@@ -171,6 +171,8 @@ Options:
 | `--models-dir DIR` | models root (default `models`); image models live in `DIR/sd` |
 | `--sd-dir DIR` | directory with `sd-server.exe` for image generation (default `runtime/sd`) |
 | `--image-idle-ttl SEC` | `serve`: unload image weights from VRAM/RAM after `SEC` idle seconds (default 300; `<=0` never); the next image request reloads (~2 s) |
+| `--image-attn TYPE` | image attention kernel: `sage2++` (default), `auto`, `flash`, `sage`, `sage2`, `int8`, `spark`, `off`; falls back to `auto` once if the kernel fails |
+| `--vae-tiling MODE` | image VAE decode tiling: `auto` (default; on above 2.5 MP), `on`, `off`; also `"vae_tiling"` per HTTP request |
 | `--recipe NAME` | image recipe for `image` (alias for `-m`) |
 | `-o, --output PATH`, `--width W`, `--height H`, `--steps N`, `--cfg-scale F`, `--negative TEXT` | `image` output and sampling options |
 | `--image PATH`, `--mask PATH`, `--strength F` | `image` input: reference edit, or inpaint when `--mask` is given |
