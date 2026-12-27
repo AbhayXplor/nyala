@@ -27,6 +27,7 @@ const char* arch_name(Arch a) {
         case Arch::LLAMA: return "llama";
         case Arch::QWEN2: return "qwen2";
         case Arch::QWEN3_MOE: return "qwen3moe";
+        case Arch::GEMMA3: return "gemma3";
         default: return "unknown";
     }
 }
@@ -184,9 +185,13 @@ bool model_validate(const Model& m, std::string& err) {
         if (!need_blk(i, "attn_v.weight", hp.n_embd, vdim, -1)) return false;
         if (!need_blk(i, "attn_output.weight", qdim, hp.n_embd, -1)) return false;
         if (!need_blk(i, "ffn_norm.weight", hp.n_embd, -1, -1)) return false;
-        if (hp.arch == Arch::QWEN3 || hp.arch == Arch::QWEN3_MOE) {
+        if (hp.arch == Arch::QWEN3 || hp.arch == Arch::QWEN3_MOE || hp.arch == Arch::GEMMA3) {
             if (!need_blk(i, "attn_q_norm.weight", hp.head_dim, -1, -1)) return false;
             if (!need_blk(i, "attn_k_norm.weight", hp.head_dim, -1, -1)) return false;
+        }
+        if (hp.arch == Arch::GEMMA3) {
+            if (!need_blk(i, "post_attention_norm.weight", hp.n_embd, -1, -1)) return false;
+            if (!need_blk(i, "post_ffw_norm.weight", hp.n_embd, -1, -1)) return false;
         }
         if (hp.arch == Arch::QWEN3) {
             if (!need_blk(i, "ffn_gate.weight", hp.n_embd, hp.n_ff, -1)) return false;
@@ -294,6 +299,8 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         hp.arch = Arch::QWEN2;
     } else if (hp.arch_str == "qwen3moe") {
         hp.arch = Arch::QWEN3_MOE;
+    } else if (hp.arch_str == "gemma3") {
+        hp.arch = Arch::GEMMA3;
     } else {
         err = "unsupported architecture '" + hp.arch_str + "'";
         cleanup(false);
@@ -330,6 +337,20 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         hp.embedding_scale = kr.f32(key("embedding_scale").c_str(), 0.0f);
         hp.residual_scale = kr.f32(key("residual_scale").c_str(), 0.0f);
         hp.logit_scale = kr.f32(key("logit_scale").c_str(), 0.0f);
+    }
+
+    if (hp.arch == Arch::GEMMA3) {
+        hp.rope_type = GGML_ROPE_TYPE_NEOX;
+        hp.embedding_scale = std::sqrt((float) hp.n_embd);
+        hp.swa_window = kr.u32(key("attention.sliding_window").c_str(), 0);
+        hp.swa_pattern = kr.u32(key("attention.sliding_window_pattern").c_str(), 6);
+        if (hp.swa_pattern < 2) hp.swa_pattern = 6;
+        hp.rope_freq_base_swa = kr.f32(key("rope.freq_base_swa").c_str(), 10000.0f);
+        // Optional linear RoPE scaling on the global layers (Gemma 3 4B/12B).
+        const std::string rs = kr.str(key("rope.scaling.type").c_str());
+        const float factor = kr.f32(key("rope.scaling.factor").c_str(), 0.0f);
+        if (rs == "linear" && factor > 1.0f) hp.rope_freq_scale = 1.0f / factor;
+        if (hp.swa_window == 0) hp.swa_pattern = 0;  // no window: all layers global
     }
 
     if (hp.arch == Arch::QWEN3_MOE) {

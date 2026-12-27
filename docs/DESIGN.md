@@ -26,6 +26,15 @@ builds layers per architecture:
   SwiGLU FFN.
 * `qwen3moe`: Qwen3 attention + MoE FFN (128 experts, top-8, softmax over all
   experts, renormalize, `mul_mat_id` + `swiglu_split`, no shared expert).
+* `gemma3`: QK-norm attention with a per-layer sliding-window mask on 5 of
+  every 6 layers (window from `attention.sliding_window`); sliding-window layers
+  use `rope.freq_base_swa` (default 1e4) and scale 1, global layers use
+  `rope.freq_base` with optional linear `rope.scaling.factor` (applied as
+  `freq_scale = 1/factor`, e.g. 4B/12B); four RMS norms per layer (post-attn
+  and post-FFW norm applied to the sublayer output before the residual add),
+  GeGLU (`geglu_split`, tanh approximation), embedding scale sqrt(n_embd).
+  The engine builds two mask inputs (causal and sliding-window) and picks one
+  per layer; the KV cache stays full-size for all layers.
 * `granitemoe`: attention without QK-norm, RoPE NORM, scales, shared expert,
   MoE FFN.
 

@@ -3,6 +3,20 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- `gemma3` architecture (Gemma-3-1B-It Q4_K_M, Gemma-3-4B-It Q4_K_M):
+  QK-norm, GeGLU, four norms per layer, sliding-window mask on 5 of 6 layers
+  with per-layer RoPE base and optional linear RoPE scaling on global layers,
+  embedding scale sqrt(n_embd). `tests/verify.py` now includes gemma3-1b
+  (PASS: 11 PASS / 11 INFO / 0 FAIL, stamp `20261227_162616`; CPU logits
+  bit-identical, CUDA KLD 0.000004/0.000011, text exact). Gemma3-4B greedy text
+  equals llama-completion on CPU and CUDA. Bench pp256/tg64 (single run):
+  Gemma3-1B CPU 165.7/47.4 vs llama.cpp 187.4/34.5; CUDA 11843/201.3 vs
+  10350/200.4. Gemma3-4B CPU 101.7/15.4 vs 56.5/11.8; CUDA --fit 3970/77.1 vs
+  4142/77.8. SWA layers keep a full KV cache (mask-only window).
+- Fix: KV cache buffer packing now uses `ggml_backend_buft_get_alloc_size`.
+  CUDA quantized buffers reserve a guard row per tensor, so quantized KV (q8_0
+  with rotation) could overflow and hit an assert on CUDA for some shapes
+  (found with Gemma3 head_dim 256); q8_0 KV + CUDA now works.
 - Hybrid speculative drafter for `--spec-model`: the n-gram drafter is tried
   first (free) and the draft model runs only when no n-gram match exists; after
   n-gram steps the draft engine catches up on committed tokens in one batch.

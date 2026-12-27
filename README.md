@@ -18,7 +18,7 @@ i7-13620H, 64 GB RAM). Other hardware is not tested yet.
 Roadmap: partial GPU offload, KV cache quantization, KV rotation, a server
 prefix cache, the auto-fit planner and greedy n-gram speculative decoding are
 in (see below); next are an expert cache in VRAM, mmap zero-copy loading, a
-standalone tokenizer, more architectures (Gemma and others), and a concurrent
+standalone tokenizer, more architectures (MLA and hybrid GDN models), and a concurrent
 API. See the GitHub issues and milestones.
 
 ## Supported models
@@ -30,6 +30,7 @@ API. See the GitHub issues and milestones.
 | `llama` (dense: RMSNorm, GQA, RoPE NORM with optional `rope_freqs` factors, optional attention biases, SwiGLU, tied or untied output) | Llama-3.2-1B-Instruct Q4_K_M | yes | yes |
 | `qwen2` (dense: RMSNorm, GQA, q/k/v attention biases, optional output bias, RoPE NEOX, SwiGLU, tied or untied output) | Qwen2-0.5B-Instruct Q4_K_M | yes | yes |
 | `qwen3moe` (Qwen3 attention with QK-norm, RoPE NEOX + MoE FFN, 128 experts top-8, no shared expert) | Qwen3-30B-A3B-Instruct-2507 Q4_K_M | yes | yes (needs `--fit` / `--n-cpu-moe` on an 8 GB card) |
+| `gemma3` (dense: RMSNorm, GQA, QK-norm, GeGLU, 4 norms per layer, sliding-window pattern 5:1 with per-layer RoPE base, optional linear RoPE scaling on global layers, tied output) | Gemma-3-1B-It Q4_K_M, Gemma-3-4B-It Q4_K_M | yes | yes |
 
 ## Layout
 
@@ -369,17 +370,21 @@ Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
   prefix cache).
 
 Correctness against llama.cpp (`tests/verify.py`, 24 greedy tokens and
-last-prompt-token logits; latest run `tests/results/20261227_150242`:
-9 PASS, 9 INFO, 0 FAIL, covering qwen3, granite, llama-3.2-1b and qwen2):
+last-prompt-token logits; latest run `tests/results/20261227_162616`:
+11 PASS, 11 INFO, 0 FAIL, covering qwen3, granite, llama-3.2-1b, qwen2 and
+gemma3-1b):
 
 * CPU logits are bit-identical to llama.cpp (`maxdiff 0.00000`, `KLD 0`) for
-  all 6 models on both prompts; greedy text is exact.
+  all 7 models on both prompts; greedy text is exact.
 * CUDA logits are very close to llama.cpp: Qwen3 Q4 `KLD 0.000000/0.000000`
   (max diff 0.0011/0.0169), Qwen3 Q8 `KLD 0.000003`, Granite MoE
   `KLD 0.000001/0.000008`, Llama-3.2-1B `KLD 0.000063/0.000002` (max diff
-  0.077/0.066), Qwen2-0.5B max diff 0.00000; all argmax same and all 9 CUDA
-  greedy texts exact. Before moving the tied embedding head to the GPU, Qwen3 Q4
-  prompt 0 differed at a near tie after 64 chars (`KLD 0.0010`).
+  0.077/0.066), Qwen2-0.5B max diff 0.00000, Gemma3-1B `KLD 0.000004/0.000011`;
+  all argmax same and all CUDA greedy texts exact. Gemma-3-4B Q4_K_M greedy
+text was checked against llama-completion on CPU and CUDA (exact, including the
+linear RoPE scaling on the global layers). Before moving the tied embedding
+head to the GPU, Qwen3 Q4 prompt 0 differed at a near tie after 64 chars
+(`KLD 0.0010`).
 * Qwen3-30B-A3B (qwen3moe) is not in `verify.py` (full CUDA does not fit an
   8 GB card); greedy text was checked against llama-completion CPU on the
   default prompt (exact) and hybrid `--fit` output equals explicit flags.
@@ -401,6 +406,11 @@ last-prompt-token logits; latest run `tests/results/20261227_150242`:
   hold VRAM).
 * Quantized KV needs flash attention, and CUDA needs matching K/V types; q4_0
   KV remains lossy even with rotation and can change outputs (use q8_0).
+* Gemma 3 sliding-window layers use a window mask over the full KV cache (no
+  separate windowed cache), so KV memory at long context is larger than
+  llama.cpp's SWA cache (4B f16 KV is 136 KiB per token; 4096 ctx is 544 MiB).
+  Gemma 3 27B's different attention scale (`query_pre_attn_scalar` 168) is not
+  handled; 1B/4B/12B use the standard 1/sqrt(head_dim).
 * Tokenizer and chat template still come from `llama.dll` vocabulary code; the
   goal is an own BPE/SPM tokenizer + template engine (issues #13, #16).
 * CPU weights are copied into a buffer; mmap zero-copy is not implemented yet
@@ -419,7 +429,7 @@ last-prompt-token logits; latest run `tests/results/20261227_150242`:
   flip there too (observed on prose with a draft model).
 * Only tested on this laptop; other hardware, OSes and GPUs are unverified.
 * Implemented architectures: `qwen3`, `qwen2`, `llama` (3.x dense),
-  `qwen3moe` and `granitemoe`. Gemma, `qwen4exp` and other architectures are
+  `qwen3moe`, `granitemoe` and `gemma3`. `qwen4exp` and other architectures are
   not implemented; per-layer sliding windows, YaRN/linear rope scaling and
   per-layer head-count arrays are not supported yet.
 

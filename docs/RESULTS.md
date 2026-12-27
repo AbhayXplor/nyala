@@ -558,6 +558,49 @@ keeps 14 expert layers in VRAM. Auto-fit with `--max-vram-mib 4000` (allowed
 2819 + 384, actual 2818.8 + 384.0). Partial offload on llama (`-ngl 8`) works
 (447 MiB GPU + 316 MiB CPU weights) and keeps the greedy text exact.
 
+## 5b-bis. Gemma 3 (issue #15): 1B and 4B, sliding-window attention
+
+Added `gemma3`: QK-norm, GeGLU, four norms per layer, sliding-window pattern
+5 local : 1 global with per-layer RoPE base (1e4 local, 1e6 global) and linear
+RoPE scaling on global layers when `rope.scaling.type = linear` (4B/12B
+factor 8). SWA is implemented with a second mask input per graph (causal mask
+for global layers, windowed mask for local layers); the KV cache itself stays
+full-context for all layers.
+
+Correctness: `tests/verify.py` now has gemma3-1b-Q4_K_M (stamp
+`20261227_162616`, 11 PASS / 11 INFO / 0 FAIL). Gemma3-1B CPU logits are
+bit-identical to llama.cpp and greedy text is exact; CUDA KLD 0.000004 /
+0.000011, text exact. Gemma3-4B Q4_K_M 24-token greedy text equals
+llama-completion on CPU and on CUDA (including the linear RoPE scaling on the
+global layers).
+
+Bench (pp256/tg64, single run; nyala `bench --bench-tokens 256` decodes at
+depth 256 while llama-bench `tg64` runs at depth 0, so the tg ratios below are
+slightly pessimistic for nyala):
+
+| model | device | nyala pp / tg | llama.cpp pp / tg | nyala ratio |
+|---|---|---:|---:|---|
+| gemma3-1b Q4_K_M | CPU | 165.7 / 47.4 | 187.4 / 34.5 | 0.88x / 1.37x |
+| gemma3-1b Q4_K_M | CUDA | 11843 / 201.3 | 10350 / 200.4 | 1.14x / 1.00x |
+| gemma3-4b Q4_K_M | CPU | 101.7 / 15.4 | 56.5 / 11.8 | 1.80x / 1.30x |
+| gemma3-4b Q4_K_M | CUDA `--fit` | 3970 / 77.1 | 4142 / 77.8 | 0.96x / 0.99x |
+
+Gemma 3 has a large share of sliding-window layers. llama.cpp's CPU path is
+notably slower than nyala on this architecture (1.3-1.8x here), while CUDA is
+at parity. Single runs, so treat as indicative; CPU gemma3 prefill at 1B was
+0.88x.
+
+`--fit` on Gemma3-4B: 35/35 units, f16 KV, ctx 512 est 2368 + 68 MiB, spare
+4151 MiB. KV is 136 KiB per token (34 layers, 4 KV heads, head_dim 256); not
+compressed by the sliding window, unlike llama.cpp's SWA cache.
+
+Bug fixed while testing: CUDA quantized KV buffers reserve one guard row per
+tensor (`ggml_backend_buft_get_alloc_size` > `ggml_nbytes`). The engine packed
+KV tensors by raw nbytes, so quantized KV + CUDA could overflow the last tensor
+(assert in `ggml_backend_tensor_alloc`). KV placement now uses the buffer type's
+alloc size; q8_0 KV with rotation works on Gemma3-1B CUDA (decode 156.9 tok/s
+on a short prompt) and Qwen3-0.6B CUDA.
+
 ## 5c. Larger dense model: Qwen3-4B-Instruct-2507 on the 8 GB card
 
 Weights 2.32 GiB (4.02 B params). `--fit`: 37/37 units, f16 KV ctx 4096, est

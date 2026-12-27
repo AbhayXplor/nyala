@@ -40,6 +40,8 @@ CASES = [
      ["The capital of France is", "def add(a, b):\n    return"]),
     ("qwen2-0.5b-Q4_K_M", "models/qwen2-0.5b/Qwen2-0.5B-Instruct-Q4_K_M.gguf", ["cpu", "cuda"],
      ["The capital of France is", "def add(a, b):\n    return"]),
+    ("gemma3-1b-Q4_K_M", "models/gemma-3-1b/gemma-3-1b-it-Q4_K_M.gguf", ["cpu", "cuda"],
+     ["The capital of France is", "def add(a, b):\n    return"]),
 ]
 
 
