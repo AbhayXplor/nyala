@@ -3,6 +3,30 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- `gpt-oss` architecture (GPT-OSS-20B MXFP4, 12.1 GB `ggml-org` GGUF; also
+  read as `gptoss`): attention sinks, alternating sliding-window 128 / full
+  attention, YaRN RoPE, Q/K/V/O biases, post-attention norm, MXFP4 MoE 32
+  experts top-4 with per-expert biases (`ggml_add_id`), top-4 softmax,
+  `ggml_swiglu_oai(1.702, 7.0)`. `tests/gpt_oss.py --long` PASS: CUDA greedy
+  text exact vs llama-completion (-ncmoe 13) for a short and a 345-token
+  prompt. `--fit -c 0`: 13/24 CPU expert layers, ctx 12032, 20.9B params on
+  the 8 GB card; bench pp256/tg64 nyala 92.5/33.6 vs llama 274.4/36.8
+  (prefill gap in batched CPU expert matmuls is open).
+- Sliding-window ring KV cache for local layers (Gemma 3, GPT-OSS): each layer
+  has its own row count; local layers use `R = min(n_ctx_pad, pad(swa_window +
+  max(n_batch,128) - 1, 256))` rows, row = `pos % R`, window mask maps ring row
+  to its latest position. Cuts local-layer KV and attention at long context:
+  Gemma3-4B ctx 8192 KV 305 MiB vs 1067 MiB (3.5x), decode at depth 4096
+  72.8 tok/s = 1.00x llama; `--fit -c 0` on Gemma3-4B reaches ctx 131072 on
+  the 8 GB card (2705 MiB KV). Fit planner and `-c 0` auto context account
+  for the ring. `verify.py` adds an ~870-token Gemma3-1B ring-wrap prompt:
+  PASS 12 PASS / 12 INFO / 0 FAIL (stamp `20261227_172834`, CPU bit-identical).
+- `tests/ref_logits.cpp` (logit reference) now feeds the prompt in batches of
+  64 instead of one batch, so prompts longer than one batch work.
+- Fix: `bench` no longer stops at EOS; it always generates all `-n` tokens
+  (Gemma 3 previously measured a single decode step).
+- Fix: `--fit -c 0` context growth double-counted `ngl-1` in the KV size for
+  non-SWA models (wrong printed `est gpu_kv`; growth now uses per-layer KV).
 - `gemma3` architecture (Gemma-3-1B-It Q4_K_M, Gemma-3-4B-It Q4_K_M):
   QK-norm, GeGLU, four norms per layer, sliding-window mask on 5 of 6 layers
   with per-layer RoPE base and optional linear RoPE scaling on global layers,

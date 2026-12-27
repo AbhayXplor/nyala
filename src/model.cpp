@@ -28,6 +28,7 @@ const char* arch_name(Arch a) {
         case Arch::QWEN2: return "qwen2";
         case Arch::QWEN3_MOE: return "qwen3moe";
         case Arch::GEMMA3: return "gemma3";
+        case Arch::OPENAI_MOE: return "gpt-oss";
         default: return "unknown";
     }
 }
@@ -184,7 +185,7 @@ bool model_validate(const Model& m, std::string& err) {
         if (!need_blk(i, "attn_k.weight", hp.n_embd, kdim, -1)) return false;
         if (!need_blk(i, "attn_v.weight", hp.n_embd, vdim, -1)) return false;
         if (!need_blk(i, "attn_output.weight", qdim, hp.n_embd, -1)) return false;
-        if (!need_blk(i, "ffn_norm.weight", hp.n_embd, -1, -1)) return false;
+        if (hp.arch != Arch::OPENAI_MOE && !need_blk(i, "ffn_norm.weight", hp.n_embd, -1, -1)) return false;
         if (hp.arch == Arch::QWEN3 || hp.arch == Arch::QWEN3_MOE || hp.arch == Arch::GEMMA3) {
             if (!need_blk(i, "attn_q_norm.weight", hp.head_dim, -1, -1)) return false;
             if (!need_blk(i, "attn_k_norm.weight", hp.head_dim, -1, -1)) return false;
@@ -193,11 +194,26 @@ bool model_validate(const Model& m, std::string& err) {
             if (!need_blk(i, "post_attention_norm.weight", hp.n_embd, -1, -1)) return false;
             if (!need_blk(i, "post_ffw_norm.weight", hp.n_embd, -1, -1)) return false;
         }
+        if (hp.arch == Arch::OPENAI_MOE) {
+            if (!need_blk(i, "post_attention_norm.weight", hp.n_embd, -1, -1)) return false;
+            if (!need_blk(i, "attn_sinks.weight", hp.n_head, -1, -1)) return false;
+            for (const char* bn : {"attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias"}) {
+                if (m.blk(i, bn) && !need_blk(i, bn, strcmp(bn, "attn_q.bias") == 0 ? qdim : strcmp(bn, "attn_output.bias") == 0 ? hp.n_embd : kdim, -1, -1)) return false;
+            }
+            if (!need_blk(i, "ffn_gate_inp.weight", hp.n_embd, hp.n_expert, -1)) return false;
+            if (!need_blk(i, "ffn_gate_inp.bias", hp.n_expert, -1, -1)) return false;
+            if (!need_blk(i, "ffn_gate_exps.weight", hp.n_embd, hp.n_ff_exp, hp.n_expert)) return false;
+            if (!need_blk(i, "ffn_up_exps.weight", hp.n_embd, hp.n_ff_exp, hp.n_expert)) return false;
+            if (!need_blk(i, "ffn_down_exps.weight", hp.n_ff_exp, hp.n_embd, hp.n_expert)) return false;
+            if (!need_blk(i, "ffn_gate_exps.bias", hp.n_ff_exp, hp.n_expert, -1)) return false;
+            if (!need_blk(i, "ffn_up_exps.bias", hp.n_ff_exp, hp.n_expert, -1)) return false;
+            if (!need_blk(i, "ffn_down_exps.bias", hp.n_embd, hp.n_expert, -1)) return false;
+        }
         if (hp.arch == Arch::QWEN3) {
             if (!need_blk(i, "ffn_gate.weight", hp.n_embd, hp.n_ff, -1)) return false;
             if (!need_blk(i, "ffn_up.weight", hp.n_embd, hp.n_ff, -1)) return false;
             if (!need_blk(i, "ffn_down.weight", hp.n_ff, hp.n_embd, -1)) return false;
-        } else if (hp.arch == Arch::GRANITE_MOE || hp.arch == Arch::QWEN3_MOE) {
+        } else if (hp.arch == Arch::GRANITE_MOE || hp.arch == Arch::QWEN3_MOE || hp.arch == Arch::OPENAI_MOE) {
             if (!need_blk(i, "ffn_gate_inp.weight", hp.n_embd, hp.n_expert, -1)) return false;
             if (!need_blk(i, "ffn_gate_exps.weight", hp.n_embd, hp.n_ff_exp, hp.n_expert)) return false;
             if (!need_blk(i, "ffn_up_exps.weight", hp.n_embd, hp.n_ff_exp, hp.n_expert)) return false;
@@ -301,6 +317,9 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         hp.arch = Arch::QWEN3_MOE;
     } else if (hp.arch_str == "gemma3") {
         hp.arch = Arch::GEMMA3;
+    } else if (hp.arch_str == "gpt-oss" || hp.arch_str == "gptoss") {
+        hp.arch = Arch::OPENAI_MOE;
+        hp.arch_str = "gpt-oss";
     } else {
         err = "unsupported architecture '" + hp.arch_str + "'";
         cleanup(false);
@@ -337,6 +356,32 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         hp.embedding_scale = kr.f32(key("embedding_scale").c_str(), 0.0f);
         hp.residual_scale = kr.f32(key("residual_scale").c_str(), 0.0f);
         hp.logit_scale = kr.f32(key("logit_scale").c_str(), 0.0f);
+    }
+
+    if (hp.arch == Arch::OPENAI_MOE) {
+        hp.rope_type = GGML_ROPE_TYPE_NEOX;
+        hp.n_expert = kr.u32(key("expert_count").c_str(), 0);
+        hp.n_expert_used = kr.u32(key("expert_used_count").c_str(), 0);
+        hp.n_ff_exp = kr.u32(key("expert_feed_forward_length").c_str(), hp.n_ff);
+        // Alternating sliding-window (even layers) / full attention (odd).
+        hp.swa_window = kr.u32(key("attention.sliding_window").c_str(), 0);
+        hp.swa_pattern = hp.swa_window > 0 ? 2 : 0;
+        hp.swa_window = hp.swa_window ? hp.swa_window : 128;
+        hp.swa_pattern = 2;
+        // YaRN RoPE: freq_scale = 1/factor, ext_factor = 1, attn_factor = 1
+        // (ggml applies mscale = 1 + 0.1*ln(factor) itself when ext_factor != 0).
+        const std::string rs = kr.str(key("rope.scaling.type").c_str());
+        const float factor = kr.f32(key("rope.scaling.factor").c_str(), 0.0f);
+        if (rs == "yarn" && factor > 1.0f) {
+            hp.rope_freq_scale = 1.0f / factor;
+            hp.rope_ext_factor = kr.f32(key("rope.scaling.yarn_ext_factor").c_str(), 1.0f);
+            const float mscale = 1.0f + 0.1f * logf(factor);
+            const float yarn_af = kr.f32(key("rope.scaling.yarn_attn_factor").c_str(), 0.0f);
+            hp.rope_attn_factor = (yarn_af > 0.0f ? yarn_af : mscale) / mscale * kr.f32(key("rope.scaling.attn_factor").c_str(), 1.0f);
+            hp.rope_n_ctx_orig = (int) kr.u32(key("rope.scaling.original_context_length").c_str(), hp.n_ctx_train);
+            hp.rope_beta_fast = kr.f32(key("rope.scaling.yarn_beta_fast").c_str(), 32.0f);
+            hp.rope_beta_slow = kr.f32(key("rope.scaling.yarn_beta_slow").c_str(), 1.0f);
+        }
     }
 
     if (hp.arch == Arch::GEMMA3) {
@@ -444,15 +489,20 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         return false;
     }
 
-    // On the CPU backend, quantized matmul weights can live in the backend's
-    // CPU_REPACK extra buffer type. The backend repacks them on upload and then
-    // uses its interleaved matmul kernels, which are much faster for prefill.
+    // Quantized matmul weights that run on the CPU (all weights in CPU mode,
+    // and CPU-resident expert/offloaded layers in GPU mode) can live in the
+    // CPU backend's CPU_REPACK extra buffer type. The backend repacks them on
+    // upload and then uses its interleaved matmul kernels, which are much
+    // faster for prefill (and slightly faster for decode).
     ggml_backend_buffer_type_t repack_buft = nullptr;
-    if (!env.gpu) {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(env.dev);
+    // Hybrid GPU/CPU runs keep CPU-resident tensors un-repacked: measured
+    // slower than plain CPU kernels for expert layers (see RESULTS).
+    ggml_backend_dev_t repack_dev = env.gpu ? nullptr : env.dev;
+    if (repack_dev) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(repack_dev);
         auto get_extra = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
         if (get_extra) {
-            for (ggml_backend_buffer_type_t* p = get_extra(env.dev); p && *p; ++p) {
+            for (ggml_backend_buffer_type_t* p = get_extra(repack_dev); p && *p; ++p) {
                 const char* nm = ggml_backend_buft_name(*p);
                 if (nm && strcmp(nm, "CPU_REPACK") == 0) {
                     repack_buft = *p;
@@ -476,7 +526,7 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         if (s.name.rfind("blk.", 0) == 0) {
             const int il = atoi(s.name.c_str() + 4);
             if (il >= 0 && il < (int) hp.n_layer) {
-                const bool is_exps = s.name.find("_exps.weight") != std::string::npos;
+                const bool is_exps = s.name.find("_exps.") != std::string::npos;
                 if (is_exps && il < m.n_cpu_moe_eff) return 0;
                 return m.layer_dev[(size_t) il];
             }
@@ -507,7 +557,7 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         }
         ggml_backend_buffer_t dummy = ggml_backend_buft_alloc_buffer(repack_buft, 0);
         w->buffer = dummy;
-        const bool ok = ggml_backend_dev_supports_op(env.dev, op);
+        const bool ok = ggml_backend_dev_supports_op(repack_dev, op);
         if (dummy) ggml_backend_buffer_free(dummy);
         w->buffer = nullptr;
         ggml_free(ctx);
@@ -745,6 +795,12 @@ bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOption
     const uint32_t head_dim_v = kr.u32(key("attention.value_length").c_str(), head_dim);
     const uint32_t n_ctx_train = kr.u32(key("context_length").c_str(), 0);
     const uint32_t n_expert = kr.u32(key("expert_count").c_str(), 0);
+    // Gemma 3 sliding-window pattern: local layers need only a ring cache.
+    const uint32_t swa_window = kr.u32(key("attention.sliding_window").c_str(), 0);
+    const bool is_gpt_oss = (arch == "gpt-oss" || arch == "gptoss");
+    uint32_t swa_pattern = is_gpt_oss ? 2 : kr.u32(key("attention.sliding_window_pattern").c_str(), 6);
+    if (swa_pattern < 2) swa_pattern = 6;
+    if (swa_window == 0) swa_pattern = 0;
     if (n_layer == 0 || n_embd == 0 || head_dim == 0 || head_dim_v == 0) {
         err = "incomplete hyper-parameters in GGUF metadata";
         gguf_free(g0);
@@ -836,6 +892,20 @@ bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOption
     // are tried before q4_0, which stays lossy even with rotation. Within a
     // tier the planner maximizes GPU layer units, then prefers the requested
     // KV type, then fewer routed experts on CPU.
+    // KV rows per layer: sliding-window layers keep a ring of
+    // pad(swa_window + 255, 256) rows (engine uses n_batch >= 256); global
+    // layers keep the full context. Approximated per layer for the planner.
+    const bool has_swa = swa_window > 0 && swa_pattern > 1;
+    int n_swa_layers = 0;
+    if (has_swa) for (uint32_t il = 0; il < n_layer; ++il) if ((il % swa_pattern) != (swa_pattern - 1)) n_swa_layers++;
+    const size_t swa_ring_fit = has_swa ? (size_t) (((int) swa_window + 255 + 255) / 256 * 256) : 0;
+    auto kv_rows_avg = [&](int ctx) -> double {
+        const size_t cp = (size_t) ((ctx + 255) / 256 * 256);
+        const size_t sw = std::min(cp, swa_ring_fit);
+        return ((double) (n_layer - n_swa_layers) * (double) cp + (double) n_swa_layers * (double) sw) / (double) n_layer;
+    };
+    auto gkv_for = [&](int ctx, int ngl, size_t per) -> size_t { return (size_t) ((double) (ngl - 1) * (double) per * kv_rows_avg(ctx)); };
+
     std::vector<std::pair<ggml_type, ggml_type>> kvs_good, kvs_poor;
     kvs_good.push_back({opt.kv_k, opt.kv_v});
     if (opt.kv_k == opt.kv_v && opt.kv_k == GGML_TYPE_F16) kvs_good.push_back({GGML_TYPE_Q8_0, GGML_TYPE_Q8_0});
@@ -854,7 +924,7 @@ bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOption
             const size_t v_per = ggml_row_size(p.second, (int64_t) n_embd_v);
             for (int ngl = max_ngl; ngl >= 1; --ngl) {
                 const int first_gpu = units - ngl;
-                const size_t gkv = (size_t) (ngl - 1) * (k_per + v_per) * (size_t) ctx;
+                const size_t gkv = gkv_for(ctx, ngl, k_per + v_per);
                 const int ncmoe_end = n_expert > 0 ? (int) n_layer : min_ncmoe;
                 bool any = false;
                 for (int ncmoe = min_ncmoe; ncmoe <= ncmoe_end; ++ncmoe) {
@@ -912,17 +982,34 @@ bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOption
 
     bool grown = false;
     if (opt.ctx == 0) {
-        const size_t gkv_tok = (size_t) (best.ngl - 1) * (ggml_row_size(best.kk, (int64_t) n_embd_k) + ggml_row_size(best.kv, (int64_t) n_embd_v));
+        const size_t per_layer = ggml_row_size(best.kk, (int64_t) n_embd_k) + ggml_row_size(best.kv, (int64_t) n_embd_v);
+        const size_t gkv_tok = (size_t) (best.ngl - 1) * per_layer;
         if (gkv_tok > 0) {
             const size_t avail = allowed > best.gw ? allowed - best.gw : 0;
-            int c = (int) (avail / gkv_tok);
-            c = (c / 256) * 256;
+            int cap = 32768;
+            if (has_swa) cap = n_ctx_train > 0 ? std::min<int>((int) n_ctx_train, 131072) : 65536;
+            if (n_ctx_train > 0 && cap > (int) n_ctx_train) cap = (int) n_ctx_train / 256 * 256;
+            int c;
+            if (has_swa && per_layer > 0) {
+                // Largest context whose KV fits: sliding-window rows are capped
+                // at the ring size, so long contexts cost much less.
+                int lo = best.ctx / 256, hi = cap / 256;
+                while (lo < hi) {
+                    const int mid = (lo + hi + 1) / 2;
+                    if (gkv_for(mid * 256, best.ngl, per_layer) <= avail) lo = mid;
+                    else hi = mid - 1;
+                }
+                c = lo * 256;
+            } else {
+                c = (int) (avail / gkv_tok);
+                c = (c / 256) * 256;
+            }
             if (c < 256) c = 256;
             if (n_ctx_train > 0 && c > (int) n_ctx_train) c = (int) n_ctx_train / 256 * 256;
-            if (c > 32768) c = 32768;
+            if (c > cap) c = cap;
             if (c > best.ctx) {
                 best.ctx = c;
-                best.gkv = gkv_tok * (size_t) c;
+                best.gkv = gkv_for(c, best.ngl, per_layer);
                 grown = true;
             }
         }
@@ -969,11 +1056,28 @@ int model_auto_ctx(const Model& m, const GgmlEnv& env, ggml_type kv_type_k, ggml
     const size_t headroom = 256ull << 20;
     const size_t used = used_gpu + headroom;
     const size_t avail = free_mem > used ? free_mem - used : 0;
-    int ctx = kv_per_tok ? (int) (avail / kv_per_tok) : 4096;
+    // Gemma 3 sliding-window layers hold a fixed-size ring, so only the global
+    // layers grow with the context.
+    const bool has_swa = hp.has_swa();
+    int n_swa_layers = 0;
+    if (has_swa) for (uint32_t il = 0; il < hp.n_layer; ++il) if (hp.is_swa(il)) n_swa_layers++;
+    const size_t swa_ring = has_swa ? (size_t) (((int) hp.swa_window + 255 + 255) / 256 * 256) : 0;
+    int ctx;
+    int cap = has_swa ? (hp.n_ctx_train > 0 ? std::min<int>((int) hp.n_ctx_train, 131072) : 65536) : 32768;
+    if (hp.n_ctx_train > 0 && cap > (int) hp.n_ctx_train) cap = (int) hp.n_ctx_train / 256 * 256;
+    if (has_swa && hp.n_layer > 0) {
+        const double s_tok = (double) kv_per_tok * (double) n_swa_layers / (double) hp.n_layer;
+        const double g_tok = (double) kv_per_tok * (double) (hp.n_layer - n_swa_layers) / (double) hp.n_layer;
+        const size_t fixed = (size_t) (s_tok * (double) swa_ring);
+        if (avail <= fixed || g_tok <= 0.0) ctx = (int) ((double) avail / (s_tok + g_tok));
+        else ctx = (int) ((double) (avail - fixed) / g_tok);
+    } else {
+        ctx = kv_per_tok ? (int) (avail / kv_per_tok) : 4096;
+    }
     ctx = (ctx / 256) * 256;
     if (ctx < 256) ctx = 256;
     if (hp.n_ctx_train > 0 && (uint32_t) ctx > hp.n_ctx_train) ctx = (int) (hp.n_ctx_train / 256 * 256);
-    if (ctx > 32768) ctx = 32768;
+    if (ctx > cap) ctx = cap;
     NYALA_LOG("[mem] -c auto: context=%d (free=%.0f MiB, gpu weights=%.0f MiB, gpu kv/token=%.0f KiB)", ctx, free_mem / 1048576.0, used_gpu / 1048576.0, kv_per_tok / 1024.0);
     return ctx;
 }

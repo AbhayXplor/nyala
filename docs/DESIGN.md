@@ -34,7 +34,33 @@ builds layers per architecture:
   and post-FFW norm applied to the sublayer output before the residual add),
   GeGLU (`geglu_split`, tanh approximation), embedding scale sqrt(n_embd).
   The engine builds two mask inputs (causal and sliding-window) and picks one
-  per layer; the KV cache stays full-size for all layers.
+  per layer.
+* Sliding-window ring cache (Gemma 3 and `gpt-oss`): every layer has its own
+  row count `kv_rows[il]`: global layers keep `n_ctx_pad` rows, sliding-window
+  layers keep a ring of `R = min(n_ctx_pad, pad(swa_window + max(n_batch,128) -
+  1, 256))` rows. Position `p` is written to row `p % R` (a second index input
+  `k_idxs_swa` carries the ring rows for local layers). `R >= W + batch - 1`
+  is required because all `set_rows` writes of a batch run before attention
+  reads; it also makes speculative rollback safe (stale rows from rejected
+  drafts always map to positions outside the window). The window mask spans
+  `min(bucket, R)` rows: row `r` holds the latest position `p = r +
+  floor((q - r)/R)*R`; the key is visible iff `q - p < W`. This keeps local
+  layers' KV memory and attention cost constant at long context (Gemma 3 4B at
+  8192 ctx: 305 MiB KV vs 1067 MiB full-context; ring 1280 rows). The fit
+  planner and `-c 0` auto context use the same per-layer row counts.
+* `gpt-oss`: RMSNorm + post-attention norm; GQA (64 heads / 8 KV heads, head
+  dim 64) with Q/K/V/O biases and attention sinks (`blk.N.attn_sinks.weight`,
+  one logit per query head added to the softmax denominator via
+  `ggml_flash_attn_ext_add_sinks` / `ggml_soft_max_add_sinks`); even layers are
+  sliding-window 128 (pattern 2, ring cache 512 rows at batch 256), odd layers
+  are full attention; RoPE NEOX over all 64 dims with YaRN (`freq_scale =
+  1/factor`, `ext_factor = 1`, `n_ctx_orig = 4096`, beta 32/1; ggml applies the
+  `1 + 0.1*ln(factor)` mscale itself, `attn_factor` is passed as 1); MoE FFN
+  with 32 experts top-4, MXFP4 expert weights plus per-expert biases
+  (`ggml_add_id`), router logits + bias, top-4 chosen on the raw logits and
+  softmax over only those 4 logits, `ggml_swiglu_oai(gate, up, 1.702, 7.0)`;
+  expert tensors (weights and biases) follow `--n-cpu-moe`. The architecture
+  string is read as `gpt-oss` or `gptoss`.
 * `granitemoe`: attention without QK-norm, RoPE NORM, scales, shared expert,
   MoE FFN.
 

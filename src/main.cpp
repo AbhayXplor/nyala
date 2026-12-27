@@ -517,7 +517,9 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
     int decode_seen = 0;
     std::string output;
     while (generated < o.n_predict) {
-        if (L.tok.is_eog(next)) break;
+        // bench always runs the full n_predict tokens, even past EOS, so the
+        // decode timing covers many steps and is not a single-token sample.
+        if (!bench_mode && L.tok.is_eog(next)) break;
         const std::string piece = L.tok.piece(next, false);
         output += piece;
         if (!bench_mode) {
