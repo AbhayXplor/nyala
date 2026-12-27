@@ -12,6 +12,23 @@
    the graph on first use and replays it (`CUDA Graph id ... reused`), removing
    per-kernel launch overhead (~1150 nodes per token for Qwen3-0.6B).
 
+## Architectures
+
+`src/model.cpp` parses the architecture and validates shapes; `src/engine.cpp`
+builds layers per architecture:
+
+* `qwen3`: RMSNorm + GQA attention with QK-norm and RoPE NEOX, SwiGLU FFN.
+* `qwen2`: same attention without QK-norm, with q/k/v biases, optional output
+  bias, RoPE NEOX.
+* `llama`: same attention without QK-norm, RoPE NORM, Llama 3.x frequency
+  factors from `rope_freqs.weight` (copied to `blk.N.rope_freqs.weight` so the
+  factor follows the layer device), optional attention/output/FFN biases,
+  SwiGLU FFN.
+* `qwen3moe`: Qwen3 attention + MoE FFN (128 experts, top-8, softmax over all
+  experts, renormalize, `mul_mat_id` + `swiglu_split`, no shared expert).
+* `granitemoe`: attention without QK-norm, RoPE NORM, scales, shared expert,
+  MoE FFN.
+
 ## Why padded buckets and `set_rows`
 
 A naive decode graph rebuilds every token because the KV view width

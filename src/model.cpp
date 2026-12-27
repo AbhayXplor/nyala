@@ -24,6 +24,9 @@ const char* arch_name(Arch a) {
     switch (a) {
         case Arch::QWEN3: return "qwen3";
         case Arch::GRANITE_MOE: return "granitemoe";
+        case Arch::LLAMA: return "llama";
+        case Arch::QWEN2: return "qwen2";
+        case Arch::QWEN3_MOE: return "qwen3moe";
         default: return "unknown";
     }
 }
@@ -167,6 +170,7 @@ bool model_validate(const Model& m, std::string& err) {
     if (!need("token_embd.weight", hp.n_embd, hp.n_vocab, -1)) return false;
     if (!need("output_norm.weight", hp.n_embd, -1, -1)) return false;
     if (m.get("output.weight") && !need("output.weight", hp.n_embd, hp.n_vocab, -1)) return false;
+    if (m.get("output.bias") && !need("output.bias", hp.n_vocab, -1, -1)) return false;
 
     const int64_t qdim = (int64_t) hp.n_head * hp.head_dim;
     const int64_t kdim = (int64_t) hp.kv_heads() * hp.head_dim;
@@ -180,17 +184,28 @@ bool model_validate(const Model& m, std::string& err) {
         if (!need_blk(i, "attn_v.weight", hp.n_embd, vdim, -1)) return false;
         if (!need_blk(i, "attn_output.weight", qdim, hp.n_embd, -1)) return false;
         if (!need_blk(i, "ffn_norm.weight", hp.n_embd, -1, -1)) return false;
-        if (hp.arch == Arch::QWEN3) {
+        if (hp.arch == Arch::QWEN3 || hp.arch == Arch::QWEN3_MOE) {
             if (!need_blk(i, "attn_q_norm.weight", hp.head_dim, -1, -1)) return false;
             if (!need_blk(i, "attn_k_norm.weight", hp.head_dim, -1, -1)) return false;
+        }
+        if (hp.arch == Arch::QWEN3) {
             if (!need_blk(i, "ffn_gate.weight", hp.n_embd, hp.n_ff, -1)) return false;
             if (!need_blk(i, "ffn_up.weight", hp.n_embd, hp.n_ff, -1)) return false;
             if (!need_blk(i, "ffn_down.weight", hp.n_ff, hp.n_embd, -1)) return false;
-        } else if (hp.arch == Arch::GRANITE_MOE) {
+        } else if (hp.arch == Arch::GRANITE_MOE || hp.arch == Arch::QWEN3_MOE) {
             if (!need_blk(i, "ffn_gate_inp.weight", hp.n_embd, hp.n_expert, -1)) return false;
             if (!need_blk(i, "ffn_gate_exps.weight", hp.n_embd, hp.n_ff_exp, hp.n_expert)) return false;
             if (!need_blk(i, "ffn_up_exps.weight", hp.n_embd, hp.n_ff_exp, hp.n_expert)) return false;
             if (!need_blk(i, "ffn_down_exps.weight", hp.n_ff_exp, hp.n_embd, hp.n_expert)) return false;
+        } else {
+            // Dense llama / qwen2 layers: SwiGLU FFN plus optional attention biases.
+            if (!need_blk(i, "ffn_gate.weight", hp.n_embd, hp.n_ff, -1)) return false;
+            if (!need_blk(i, "ffn_up.weight", hp.n_embd, hp.n_ff, -1)) return false;
+            if (!need_blk(i, "ffn_down.weight", hp.n_ff, hp.n_embd, -1)) return false;
+            if (m.blk(i, "attn_q.bias") && !need_blk(i, "attn_q.bias", qdim, -1, -1)) return false;
+            if (m.blk(i, "attn_k.bias") && !need_blk(i, "attn_k.bias", kdim, -1, -1)) return false;
+            if (m.blk(i, "attn_v.bias") && !need_blk(i, "attn_v.bias", vdim, -1, -1)) return false;
+            if (m.blk(i, "attn_output.bias") && !need_blk(i, "attn_output.bias", hp.n_embd, -1, -1)) return false;
         }
     }
     return true;
@@ -273,6 +288,12 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         hp.arch = Arch::QWEN3;
     } else if (hp.arch_str == "granitemoe") {
         hp.arch = Arch::GRANITE_MOE;
+    } else if (hp.arch_str == "llama") {
+        hp.arch = Arch::LLAMA;
+    } else if (hp.arch_str == "qwen2") {
+        hp.arch = Arch::QWEN2;
+    } else if (hp.arch_str == "qwen3moe") {
+        hp.arch = Arch::QWEN3_MOE;
     } else {
         err = "unsupported architecture '" + hp.arch_str + "'";
         cleanup(false);
@@ -295,8 +316,10 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
     hp.head_dim_v = kr.u32(key("attention.value_length").c_str(), hp.head_dim);
     hp.n_rot = kr.u32(key("rope.dimension_count").c_str(), hp.head_dim);
 
-    if (hp.arch == Arch::QWEN3) {
+    if (hp.arch == Arch::QWEN3 || hp.arch == Arch::QWEN2 || hp.arch == Arch::QWEN3_MOE) {
         hp.rope_type = GGML_ROPE_TYPE_NEOX;
+    } else if (hp.arch == Arch::LLAMA) {
+        hp.rope_type = GGML_ROPE_TYPE_NORMAL;
     } else if (hp.arch == Arch::GRANITE_MOE) {
         hp.rope_type = GGML_ROPE_TYPE_NORMAL;
         hp.n_expert = kr.u32(key("expert_count").c_str(), 0);
@@ -307,6 +330,14 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         hp.embedding_scale = kr.f32(key("embedding_scale").c_str(), 0.0f);
         hp.residual_scale = kr.f32(key("residual_scale").c_str(), 0.0f);
         hp.logit_scale = kr.f32(key("logit_scale").c_str(), 0.0f);
+    }
+
+    if (hp.arch == Arch::QWEN3_MOE) {
+        hp.n_expert = kr.u32(key("expert_count").c_str(), 0);
+        hp.n_expert_used = kr.u32(key("expert_used_count").c_str(), 0);
+        hp.n_ff_exp = kr.u32(key("expert_feed_forward_length").c_str(), hp.n_ff);
+        hp.n_ff_shexp = 0;
+        if (hp.n_ff_exp == 0 && hp.n_expert_used > 0) hp.n_ff_exp = hp.n_ff / hp.n_expert_used;
     }
 
     if (hp.n_layer == 0 || hp.n_embd == 0 || hp.n_head == 0 || hp.head_dim == 0 || hp.head_dim_v == 0) {
@@ -358,6 +389,28 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
             s.shard = si;
             s.buf_off = 0;
             specs.push_back(std::move(s));
+        }
+    }
+
+    // Llama 3.x stores one global rope frequency-factor table (rope_freqs.weight,
+    // F32 [n_rot/2]) that divides the per-pair RoPE frequency. Copy it per layer
+    // so each layer's RoPE reads factors on the same device as its weights.
+    if (hp.arch == Arch::LLAMA) {
+        Spec rf;
+        bool has_rf = false;
+        for (const auto& s : specs) {
+            if (s.name == "rope_freqs.weight") {
+                rf = s;
+                has_rf = true;
+                break;
+            }
+        }
+        if (has_rf) {
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                Spec c = rf;
+                c.name = blk_name((int) il, "rope_freqs.weight");
+                specs.push_back(c);
+            }
         }
     }
 

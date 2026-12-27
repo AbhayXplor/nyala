@@ -23,6 +23,9 @@ GGML = ROOT / "runtime" / "ggml"
 LL = ROOT.parent / "work" / "runtime" / "unsloth_b13656"
 QWEN = ROOT / "models" / "qwen3-0.6b" / "Qwen3-0.6B-Q4_K_M.gguf"
 GRANITE = ROOT / "models" / "granite-3.1-3b-a800m" / "granite-3.1-3b-a800m-instruct-Q4_K_M.gguf"
+LLAMA = ROOT / "models" / "llama-3.2-1b" / "Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+QWEN2 = ROOT / "models" / "qwen2-0.5b" / "Qwen2-0.5B-Instruct-Q4_K_M.gguf"
+MOE = ROOT / "models" / "qwen3-30b-a3b" / "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf"
 PROMPT = "The capital of France is"
 
 
@@ -138,6 +141,16 @@ def main():
     ok &= check_plan("granite fit cap 900", rc, js, fit, {"gpu_layers": 33, "kv_k": "q8_0", "context": 4096})
     if js and js["n_cpu_moe"] < 30:
         print("FAIL granite cap 900: expected almost all experts on CPU, got", js["n_cpu_moe"]); ok = False
+    # 5b. Extra architectures: llama (tied head, rope_freqs), qwen2 (attention biases), qwen3moe (128 experts)
+    if LLAMA.exists():
+        rc, js, fit, _, _ = gen(LLAMA, "cuda", ["--fit"], n=8)
+        ok &= check_plan("llama-3.2-1b full fit", rc, js, fit, {"gpu_layers": 17, "n_cpu_moe": 0, "kv_k": "f16", "context": 4096})
+    if QWEN2.exists():
+        rc, js, fit, _, _ = gen(QWEN2, "cuda", ["--fit"], n=8)
+        ok &= check_plan("qwen2-0.5b full fit", rc, js, fit, {"gpu_layers": 25, "n_cpu_moe": 0, "kv_k": "f16", "context": 4096})
+    if MOE.exists():
+        rc, js, fit, _, _ = gen(MOE, "cuda", ["--fit", "--max-vram-mib", "4000"], n=1)
+        ok &= check_plan("qwen3-30b-a3b fit cap 4000", rc, js, fit, {"gpu_layers": 49, "n_cpu_moe": 43, "kv_k": "f16", "context": 4096})
     # 6. Explicit cuda with an impossible cap must fail cleanly; auto falls back to CPU
     rc, js, fit, out, err = gen(GRANITE, "cuda", ["--fit", "--max-vram-mib", "100"], n=1)
     fail_ok = rc != 0 and "error: --fit" in err
