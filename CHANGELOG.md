@@ -3,6 +3,12 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Hardware default: CPU threads auto-detect physical cores at startup when `-t`
+  is omitted (i7-13620H: 10 cores). CPU Qwen3-0.6B Q4: decode 86.0/78.7 vs
+  80.9/75.8 tok/s at the old `-t 6`, prefill 755/698 vs 686/637; the sweep
+  picked 10 (85.0) over 12 (81.2) and 6 (79.0).
+- Verified `nyala pull` with real downloads: direct URL (19 MB TinyLlama) and
+  `hf://ggml-org/tiny-llamas:q4_0` (tree listing + quant match + download).
 - Image API latency: job polling drops from 200 ms to 20 ms for the first 3 s
   (then 100 ms) and readiness polling from 150 ms to 40 ms. Same-GPU benchmark
   (`bench/image_compete.py`, 3 reps): nyala API 512x512 wall 2.33 -> 1.96 s and
