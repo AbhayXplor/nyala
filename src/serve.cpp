@@ -273,13 +273,14 @@ static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, i
     uint64_t rng = samp.seed ? samp.seed : (uint64_t) time(nullptr) * 0x9e3779b97f4a7c15ull;
     std::vector<int> history = prompt_tokens;
     int next = sample_token(logits.data(), (int) logits.size(), samp, history, rng);
+    const bool greedy = samp.temp <= 0.0f;
     // Greedy n-gram speculation (same verify path as the CLI).
-    const bool use_spec = S.spec > 0 && samp.temp <= 0.0f;
+    const bool use_spec = S.spec > 0 && greedy;
     const int spec_max = use_spec ? std::min(S.spec, 32) : 0;
     const int spec_M = spec_max + 1;
     const int spec_match = std::max(1, S.spec_min_match);
     int spec_drafts = 0, spec_accepted = 0, spec_steps = 0;
-    std::vector<float> row_logits;
+    int spec_zero_streak = 0, spec_cooldown = 0;
     auto drop = [&]() {
         S.kv_valid = false;
         S.kv_tokens.clear();
@@ -299,7 +300,8 @@ static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, i
         n_gen++;
         if (n_gen >= max_tokens) break;
         if (E.n_past >= E.n_ctx) break;
-        if (use_spec && E.n_past + spec_M <= E.n_ctx) {
+        if (use_spec && spec_cooldown > 0) --spec_cooldown;
+        if (use_spec && spec_cooldown == 0 && E.n_past + spec_M <= E.n_ctx) {
             const std::vector<int> drafts = ngram_draft(history, spec_max, spec_match);
             if (!drafts.empty()) {
                 std::vector<int> batch;
@@ -312,26 +314,34 @@ static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, i
                     drop();
                     return false;
                 }
-                row_logits.resize((size_t) S.model.hp.n_vocab);
                 int acc = 0;
                 bool row_ok = true;
                 for (; acc < (int) drafts.size(); ++acc) {
-                    if (!E.logits_row(acc, S.model.hp.n_vocab, row_logits.data())) {
+                    int a = -1;
+                    if (!E.argmax_row(acc, &a)) {
                         row_ok = false;
                         break;
                     }
-                    if (argmax_logits(row_logits.data(), (int) row_logits.size()) != drafts[(size_t) acc]) break;
+                    if (a != drafts[(size_t) acc]) break;
                 }
-                if (!row_ok || !E.logits_row(acc, S.model.hp.n_vocab, row_logits.data())) {
-                    err = "verify logits read failed";
+                int bonus = -1;
+                if (!row_ok || !E.argmax_row(acc, &bonus)) {
+                    err = "verify argmax read failed";
                     drop();
                     return false;
                 }
-                const int bonus = sample_token(row_logits.data(), (int) row_logits.size(), samp, history, rng);
                 E.n_past = base_past + 1 + acc;
                 spec_drafts += (int) drafts.size();
                 spec_accepted += acc;
                 spec_steps++;
+                if (acc == 0) {
+                    if (++spec_zero_streak >= 2) {
+                        spec_cooldown = 32;
+                        spec_zero_streak = 0;
+                    }
+                } else {
+                    spec_zero_streak = 0;
+                }
                 bool stop = false;
                 for (int i = 0; i < acc; ++i) {
                     const int tk = drafts[(size_t) i];
@@ -355,11 +365,12 @@ static bool run_generate(ServeState& S, const std::vector<int>& prompt_tokens, i
                 continue;
             }
         }
-        if (!E.eval({next}, logits, err)) {
+        int greedy_tok = -1;
+        if (!E.eval({next}, logits, err, greedy, greedy ? &greedy_tok : nullptr)) {
             drop();
             return false;
         }
-        next = sample_token(logits.data(), (int) logits.size(), samp, history, rng);
+        next = greedy ? greedy_tok : sample_token(logits.data(), (int) logits.size(), samp, history, rng);
     }
     if (use_spec && spec_steps > 0) {
         NYALA_LOG("[spec] drafts=%d accepted=%d steps=%d accept=%.3f", spec_drafts, spec_accepted, spec_steps, spec_drafts ? (double) spec_accepted / spec_drafts : 0.0);
