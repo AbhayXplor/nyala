@@ -3,6 +3,18 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Hybrid speculative drafter for `--spec-model`: the n-gram drafter is tried
+  first (free) and the draft model runs only when no n-gram match exists; after
+  n-gram steps the draft engine catches up on committed tokens in one batch.
+  Draft-length adaptation: K starts at 2, grows after two full-accept steps,
+  shrinks after a full reject, capped by `--spec N`. Measured CUDA, Qwen3-4B
+  target, bench -n 96: repeated code with Qwen3-0.6B Q4 draft and `--spec 8`:
+  76.5 -> 583 tok/s (was 127 draft-only); prose with `--spec 6`: Q8 draft
+  94.5-95.2 tok/s (fixed K=6: 77.5), Q4 draft 96.4-96.9 (fixed K=6: 79.8).
+  `[spec]` log adds `ngram_drafts`, `draft_drafts`, `draft_k`.
+- Fix: free the cached CPU graph plan whenever its graph is freed (the plan
+  cache from the CPU parity change could be reused after a decode/verify graph
+  switch on CPU, which crashed speculative runs; found by `tests/spec_decode.py`).
 - CPU decode parity work (issue #35): drop the F32->F16 cast before `set_rows`
   (the kernel converts inside; decode graph 1013 -> 957 nodes on Qwen3-0.6B) and
   cache the CPU graph plan (`ggml_backend_graph_plan_create/compute`; about

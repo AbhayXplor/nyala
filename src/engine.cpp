@@ -846,6 +846,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         // Prefill path: graph cached per (n_tokens, bucket), rebuilt when the shape changes.
         free_verify_graph(*this);
         if (dctx) {
+            free_plan(*this, d_plan);
             ggml_backend_sched_reset(sched);
             ggml_free(dctx);
             dctx = nullptr;
@@ -974,6 +975,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
             pgraph = nullptr;
         }
         if (dctx) {
+            free_plan(*this, d_plan);
             ggml_backend_sched_reset(sched);
             ggml_free(dctx);
             dctx = nullptr;
@@ -1066,6 +1068,7 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
     }
     if (!vgraph) {
         if (dctx) {
+            free_plan(*this, d_plan);
             ggml_backend_sched_reset(sched);
             ggml_free(dctx);
             dctx = nullptr;
