@@ -22,10 +22,38 @@ Method: `bench/run_bench.py`.
   CUDA through op-offload (~3380 tok/s pp256), so earlier CPU numbers in this
   file were wrong and are replaced here.
 
-Latest run `bench/results/20261227_145343/` (after the tied embedding head
-fix, 3g; other apps were active on the laptop during this run, so absolute
-CPU values are lower than the earlier run, but both engines are interleaved
-and hit the same load):
+Latest run `bench/results/20261227_151012/` (after the tied embedding head
+fix, with llama-3.2-1b and qwen2-0.5b added to the suite):
+
+| model | device | engine | flash | prefill tok/s | decode tok/s | nyala/llama prefill | nyala/llama decode |
+|---|---|---|---:|---:|---:|---:|---:|
+| qwen3-0.6b-Q4_K_M | cpu | nyala | 1 | 655.9 | 78.0 | 1.01x | 0.82x |
+| qwen3-0.6b-Q4_K_M | cpu | llama.cpp | 1 | 648.7 | 94.8 | 1.00x | 1.00x |
+| qwen3-0.6b-Q4_K_M | cpu | nyala | 0 | 548.3 | 52.7 | - | - |
+| qwen3-0.6b-Q4_K_M | cuda | nyala | 1 | 17272.7 | 339.1 | 1.03x | 0.90x |
+| qwen3-0.6b-Q4_K_M | cuda | llama.cpp | 1 | 16848.0 | 378.7 | 1.00x | 1.00x |
+| qwen3-0.6b-Q4_K_M | cuda | nyala | 0 | 13778.2 | 228.2 | - | - |
+| qwen3-0.6b-Q8_0 | cpu | nyala | 1 | 285.1 | 57.8 | 1.01x | 0.87x |
+| qwen3-0.6b-Q8_0 | cpu | llama.cpp | 1 | 282.9 | 66.8 | 1.00x | 1.00x |
+| qwen3-0.6b-Q8_0 | cuda | nyala | 1 | 18389.6 | 253.9 | 0.93x | 0.90x |
+| qwen3-0.6b-Q8_0 | cuda | llama.cpp | 1 | 19877.5 | 283.5 | 1.00x | 1.00x |
+| granite-3.1-3b-a800m-Q4_K_M | cpu | nyala | 1 | 175.6 | 54.2 | 1.00x | 0.89x |
+| granite-3.1-3b-a800m-Q4_K_M | cpu | llama.cpp | 1 | 175.2 | 60.6 | 1.00x | 1.00x |
+| granite-3.1-3b-a800m-Q4_K_M | cuda | nyala | 1 | 7410.6 | 249.8 | 0.90x | 0.96x |
+| granite-3.1-3b-a800m-Q4_K_M | cuda | llama.cpp | 1 | 8240.0 | 259.4 | 1.00x | 1.00x |
+| llama-3.2-1b-Q4_K_M | cpu | nyala | 1 | 343.6 | 47.2 | 0.96x | 0.94x |
+| llama-3.2-1b-Q4_K_M | cpu | llama.cpp | 1 | 357.1 | 50.4 | 1.00x | 1.00x |
+| llama-3.2-1b-Q4_K_M | cuda | nyala | 1 | 12227.6 | 237.2 | 0.95x | 0.95x |
+| llama-3.2-1b-Q4_K_M | cuda | llama.cpp | 1 | 12806.7 | 249.9 | 1.00x | 1.00x |
+| qwen2-0.5b-Q4_K_M | cpu | nyala | 1 | 288.4 | 89.7 | 0.95x | 0.93x |
+| qwen2-0.5b-Q4_K_M | cpu | llama.cpp | 1 | 304.1 | 96.3 | 1.00x | 1.00x |
+| qwen2-0.5b-Q4_K_M | cuda | nyala | 1 | 16287.8 | 369.1 | 0.91x | 0.93x |
+| qwen2-0.5b-Q4_K_M | cuda | llama.cpp | 1 | 17873.9 | 394.9 | 1.00x | 1.00x |
+
+Previous run `bench/results/20261227_145343/` (after the tied embedding head
+fix, 3g; before the new architectures were added; other apps were active on
+the laptop during this run, so absolute CPU values are lower, but both engines
+are interleaved and hit the same load):
 
 | model | device | engine | flash | prefill tok/s | decode tok/s | nyala/llama prefill | nyala/llama decode |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -73,10 +101,10 @@ graph changes; CUDA rows only, CPU rows were measured incorrectly there):
 | qwen3 Q8_0 | 18614 / 249 | 20764 / 285 |
 | granite Q4_K_M | 6992 / 243 | 7622 / 262 |
 
-So over all clean runs: CPU prefill 0.96-1.03x, CPU decode 0.82-0.92x;
+So over all clean runs: CPU prefill 0.95-1.03x, CPU decode 0.82-0.94x;
 CUDA prefill is 0.90-1.03x after the tied-head fix (0.66-0.96x before) and
-CUDA decode is 0.90-0.95x after the fix (0.76-0.86x before). The remaining
-CUDA decode gap is about 5-10%; the CPU decode gap is about 10-18%.
+CUDA decode is 0.90-0.96x after the fix (0.76-0.86x before). The remaining
+CUDA decode gap is about 4-10%; the CPU decode gap is about 6-18%.
 
 Flash attention effect (Qwen3-0.6B Q4_K_M, run 194944):
 * CPU: prefill 643 -> 783 tok/s (+22%), decode 57.5 -> 85.7 tok/s (+49%).
@@ -309,8 +337,9 @@ was raised from 128 to 256 (commit 064ebcc).
 Method: `tests/verify.py` (greedy 24 tokens; last-prompt-token logits via
 `build/ref_logits.exe`, both engines on the same runtime DLLs; CPU reference
 runs with the model restricted to the CPU device).
-Latest run: `tests/results/20261227_144606/` (5 PASS, 5 INFO, 0 FAIL, 0 WARN),
-after the tied embedding head fix (3g).
+Latest run: `tests/results/20261227_150242/` (9 PASS, 9 INFO, 0 FAIL, 0 WARN),
+after the tied embedding head fix (3g) and with llama-3.2-1b and qwen2-0.5b
+added.
 
 | case | greedy text | logits max diff | KLD(llama ‖ nyala) | argmax | status |
 |---|---|---:|---:|---|---|
@@ -324,11 +353,26 @@ after the tied embedding head fix (3g).
 | granite MoE / cuda / prompt 0 | exact | 0.01205 | 0.000001 | same | PASS |
 | granite MoE / cpu / prompt 1 | exact | 0.00000 | 0 | same | INFO |
 | granite MoE / cuda / prompt 1 | exact | 0.05295 | 0.000008 | same | PASS |
+| llama-3.2-1b Q4_K_M / cpu / prompt 0 | exact | 0.00000 | 0 | same | INFO |
+| llama-3.2-1b Q4_K_M / cuda / prompt 0 | exact | 0.07656 | 0.000063 | same | PASS |
+| llama-3.2-1b Q4_K_M / cpu / prompt 1 | exact | 0.00000 | 0 | same | INFO |
+| llama-3.2-1b Q4_K_M / cuda / prompt 1 | exact | 0.06583 | 0.000002 | same | PASS |
+| qwen2-0.5b Q4_K_M / cpu / prompt 0 | exact | 0.00000 | 0 | same | INFO |
+| qwen2-0.5b Q4_K_M / cuda / prompt 0 | exact | 0.00000 | 0.000000 | same | PASS |
+| qwen2-0.5b Q4_K_M / cpu / prompt 1 | exact | 0.00000 | 0 | same | INFO |
+| qwen2-0.5b Q4_K_M / cuda / prompt 1 | exact | 0.00000 | 0.000000 | same | PASS |
+
+Qwen3-30B-A3B (qwen3moe) is not in `verify.py`: it does not fit a full CUDA
+run on the 8 GB card, and the CPU reference load+run is heavy. Checked by hand:
+greedy 16 tokens on CPU match llama-completion exactly ("Paris. The capital of
+the United States is Washington, D.C. The capital"), and `--fit` CUDA output
+equals explicit `-ngl 49 --n-cpu-moe 34 -c 4096 --kv-type f16` output exactly.
 
 Notes:
 * CPU logits are bit-identical to llama.cpp CPU now (the earlier CPU
-  differences came from the reference run not being pure CPU).
-* CUDA logits are very close to llama.cpp and all 5 CUDA greedy texts are
+  differences came from the reference run not being pure CPU), including the
+  new llama/qwen2 paths (biases and RoPE frequency factors).
+* CUDA logits are very close to llama.cpp and all 9 CUDA greedy texts are
   exact. Before 3g, Qwen3 Q4 prompt 0 differed at a near tie ("country of
   France" vs "country.") after 64 characters, with KLD 0.0010, because the
   tied head ran on CPU; after moving it to the GPU the same case is exact with
@@ -364,6 +408,48 @@ Unsuccessful or neutral experiments kept on record:
   rotation fix.
 * Dense partial offload: works and saves VRAM, but CPU layers make prefill
   and decode slower; it is a fit feature, not a speed feature.
+
+## 5b. Architecture coverage (llama, qwen2, qwen3moe)
+
+Added dense `llama` (Llama-3.2-1B-Instruct Q4_K_M, 0.81 GB) and `qwen2`
+(Qwen2-0.5B-Instruct Q4_K_M, 0.40 GB), plus `qwen3moe`
+(Qwen3-30B-A3B-Instruct-2507 Q4_K_M, 18.6 GB):
+
+* `llama`: RMSNorm, GQA, RoPE NORM (interleaved), Llama 3.x frequency factors
+  from `rope_freqs.weight` (copied per layer so partial offload keeps the
+  factor on the layer's device), optional attention/output/FFN biases, SwiGLU,
+  tied or untied output. No QK-norm.
+* `qwen2`: RMSNorm, GQA, RoPE NEOX, q/k/v attention biases, optional output
+  bias, SwiGLU, tied or untied output. No QK-norm.
+* `qwen3moe`: Qwen3 attention (QK-norm, RoPE NEOX) plus MoE FFN (128 experts,
+  top-8, softmax over all experts then renormalize, no shared expert), untied
+  output head.
+
+Bench (`bench/results/20261227_151012`, pp256/tg64, median of 3): see section 1.
+llama-3.2-1b: CPU 344 / 47.2 tok/s (llama.cpp 357 / 50.4), CUDA 12228 / 237.2
+(llama.cpp 12807 / 249.9). qwen2-0.5b: CPU 288 / 89.7 (304 / 96.3), CUDA 16288 /
+369.1 (17874 / 394.9). Auto-fit plans: llama full GPU 17/17 units f16 ctx 4096
+(est 763 + 128 MiB, actual 762.8 + 128); qwen2 25/25 units f16 ctx 4096 (est
+374 + 48, actual 373.7 + 48).
+
+Qwen3-30B-A3B (30.5 B params, 3.3 B active) on the 8 GB laptop GPU with
+`--fit`: plan 49/49 layer units, 34/48 expert layers on CPU, f16 KV, ctx 4096
+(est 5933 + 384 MiB, actual 5932.8 + 384.0). Bench pp256/tg64:
+
+| config | prefill tok/s | decode tok/s | notes |
+|---|---:|---:|---|
+| nyala CPU | 57.9 | 16.7 | 17.7 GiB RAM weights |
+| llama-bench CPU (`-dev none -ngl 0`) | 60.8 | 19.3 | |
+| nyala CUDA `--fit` | 122.0 | 30.7 | 5933 MiB GPU weights + 384 MiB KV, 34/48 expert layers CPU |
+| llama-bench CUDA `-ngl 99 -ot exps=CPU` | 113.4 | 25.5 | all expert tensors CPU |
+
+So the 30B-class MoE model runs on the 8 GB card at ~31 tok/s decode using
+~6.3 GiB of VRAM plus 11.8 GiB of RAM, 1.8x faster decode than pure CPU, and
+~20% faster than llama.cpp's all-experts-CPU configuration because the planner
+keeps 14 expert layers in VRAM. Auto-fit with `--max-vram-mib 4000` (allowed
+3488 MiB) plans 49/49 units, 43/48 expert layers CPU, f16 KV ctx 4096 (est
+2819 + 384, actual 2818.8 + 384.0). Partial offload on llama (`-ngl 8`) works
+(447 MiB GPU + 316 MiB CPU weights) and keeps the greedy text exact.
 
 ## 6. Environment notes
 

@@ -72,6 +72,9 @@ enum class Arch {
     UNKNOWN,
     QWEN3,       // qwen3: dense transformer (RMSNorm, GQA, QK-norm, RoPE, SwiGLU)
     GRANITE_MOE, // granitemoe: MoE transformer with residual/embedding/logit scales
+    LLAMA,       // llama: dense transformer (RMSNorm, GQA, RoPE NORM, optional rope_freqs/biases, SwiGLU)
+    QWEN2,       // qwen2: dense transformer (RMSNorm, GQA, q/k/v biases, RoPE NEOX, SwiGLU)
+    QWEN3_MOE,   // qwen3moe: Qwen3 attention (QK-norm, RoPE NEOX) + MoE FFN (no shared expert)
 };
 
 const char* arch_name(Arch a);

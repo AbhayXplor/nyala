@@ -18,15 +18,18 @@ i7-13620H, 64 GB RAM). Other hardware is not tested yet.
 Roadmap: partial GPU offload, KV cache quantization, KV rotation, a server
 prefix cache, the auto-fit planner and greedy n-gram speculative decoding are
 in (see below); next are an expert cache in VRAM, mmap zero-copy loading, a
-standalone tokenizer, more architectures, and a concurrent API. See the GitHub
-issues and milestones.
+standalone tokenizer, more architectures (Gemma and others), and a concurrent
+API. See the GitHub issues and milestones.
 
 ## Supported models
 
 | Architecture | Models tested | CPU | CUDA |
 |---|---|---|---|
-| `qwen3` (dense: RMSNorm, GQA, QK-norm, RoPE, SwiGLU, tied or untied output) | Qwen3-0.6B Q4_K_M, Q8_0 | yes | yes |
+| `qwen3` (dense: RMSNorm, GQA, QK-norm, RoPE NEOX, SwiGLU, tied or untied output) | Qwen3-0.6B Q4_K_M, Q8_0 | yes | yes |
 | `granitemoe` (MoE: 40 experts, top-8, scales, SwiGLU) | Granite-3.1-3B-A800M-Instruct Q4_K_M | yes | yes |
+| `llama` (dense: RMSNorm, GQA, RoPE NORM with optional `rope_freqs` factors, optional attention biases, SwiGLU, tied or untied output) | Llama-3.2-1B-Instruct Q4_K_M | yes | yes |
+| `qwen2` (dense: RMSNorm, GQA, q/k/v attention biases, optional output bias, RoPE NEOX, SwiGLU, tied or untied output) | Qwen2-0.5B-Instruct Q4_K_M | yes | yes |
+| `qwen3moe` (Qwen3 attention with QK-norm, RoPE NEOX + MoE FFN, 128 experts top-8, no shared expert) | Qwen3-30B-A3B-Instruct-2507 Q4_K_M | yes | yes (needs `--fit` / `--n-cpu-moe` on an 8 GB card) |
 
 ## Layout
 
@@ -175,9 +178,12 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
 
 ## What the runtime does
 
-* **GGUF loading:** parses metadata for `qwen3` and `granitemoe`, discovers split
-  shards, validates tensor shapes, maps shard files and copies weights into one
-  backend buffer (or GPU buffer + CPU buffer).
+* **GGUF loading:** parses metadata for `qwen3`, `qwen2`, `llama`, `qwen3moe`
+  and `granitemoe`, discovers split shards, validates tensor shapes, maps shard
+  files and copies weights into one backend buffer (or GPU buffer + CPU buffer).
+  Llama `rope_freqs.weight` frequency factors are copied per layer so each
+  layer's RoPE reads factors on its own device; Qwen2 Q/K/V and output biases
+  are applied in the graph.
 * **KV cache:** per layer, 2D `[kv_embd, n_ctx_pad]` in F16, Q8_0 or Q4_0
   (`--kv-type`), where `n_ctx_pad` is `n_ctx` rounded up to 256. The batch
   writes rows with `ggml_set_rows` using an index input tensor; attention reads
@@ -245,27 +251,39 @@ Full tables and raw files: [docs/RESULTS.md](docs/RESULTS.md), `bench/results/`,
 Benchmark (`pp=256`, `tg=64`, threads 6, median of 3, flash attention on;
 llama-bench CPU runs with `-dev none`, a real pure-CPU reference):
 
-Latest run `bench/results/20261227_145343/` (after the tied embedding head fix):
+Latest run `bench/results/20261227_151012/` (after the tied embedding head fix,
+with the new architecture models added):
 
 | model | device | nyala pp tok/s | llama.cpp pp | nyala tg tok/s | llama.cpp tg |
 |---|---|---:|---:|---:|---:|
-| qwen3-0.6b Q4_K_M | CPU | 653 | 651 | 77 | 95 |
-| qwen3-0.6b Q8_0 | CPU | 268 | 278 | 57 | 63 |
-| granite-3.1-3b-a800m Q4_K_M | CPU | 175 | 175 | 54 | 59 |
-| qwen3-0.6b Q4_K_M | CUDA | 17050 | 16507 | 338 | 376 |
-| qwen3-0.6b Q8_0 | CUDA | 18549 | 18875 | 254 | 274 |
-| granite-3.1-3b-a800m Q4_K_M | CUDA | 7461 | 8313 | 249 | 261 |
+| qwen3-0.6b Q4_K_M | CPU | 656 | 649 | 78 | 95 |
+| qwen3-0.6b Q4_K_M | CUDA | 17273 | 16848 | 339 | 379 |
+| qwen3-0.6b Q8_0 | CPU | 285 | 283 | 58 | 67 |
+| qwen3-0.6b Q8_0 | CUDA | 18390 | 19878 | 254 | 284 |
+| granite-3.1-3b-a800m Q4_K_M | CPU | 176 | 175 | 54 | 61 |
+| granite-3.1-3b-a800m Q4_K_M | CUDA | 7411 | 8240 | 250 | 259 |
+| llama-3.2-1b Q4_K_M | CPU | 344 | 357 | 47 | 50 |
+| llama-3.2-1b Q4_K_M | CUDA | 12228 | 12807 | 237 | 250 |
+| qwen2-0.5b Q4_K_M | CPU | 288 | 304 | 90 | 96 |
+| qwen2-0.5b Q4_K_M | CUDA | 16288 | 17874 | 369 | 395 |
 
-* CPU: prefill 0.96-1.00x and decode 0.82-0.92x of llama.cpp (this run had
-  other apps active, so absolute values are lower than the earlier run; both
-  engines are interleaved and hit the same load).
-* CUDA: prefill 0.90-1.03x (Qwen3 Q4 slightly ahead of llama-bench on this run)
-  and decode 0.90-0.95x, up from 0.66-0.96x prefill and 0.76-0.86x decode
-  before the tied embedding head moved to the GPU (run `20261226_194944`:
-  Qwen3 Q4 10568 / 292 vs 16104 / 385; Qwen3 Q8 10798 / 214 vs 18970 / 281;
-  Granite 5447 / 218 vs 7049 / 260).
+* CPU: prefill 0.95-1.01x and decode 0.82-0.94x of llama.cpp across the 5 models.
+* CUDA: prefill 0.90-1.03x and decode 0.90-0.96x across the 5 models (Qwen3 Q4
+  slightly ahead of llama-bench on prefill in this run). Before the tied
+  embedding head moved to the GPU, CUDA prefill was 0.66-0.96x and decode
+  0.76-0.86x (run `20261226_194944`: Qwen3 Q4 10568 / 292 vs 16104 / 385).
 * This laptop has large run-to-run noise (±10-20% or more, and worse when other
   apps are busy), so treat small differences as noise.
+
+Larger model on the 8 GB card (`--fit`, Qwen3-30B-A3B-Instruct-2507 Q4_K_M,
+17.7 GiB weights, pp256/tg64): the planner puts 49/49 layers on the GPU with
+34/48 expert layers kept on CPU (5933 MiB GPU weights, 384 MiB f16 KV, ctx
+4096); measured 122 tok/s prefill and 30.7 tok/s decode on CUDA, versus 57.9 /
+16.7 on pure CPU. llama-bench with all experts forced to CPU (`-ot exps=CPU`)
+measured 113.4 / 25.5 in the same shape, and pure CPU 60.8 / 19.3 (nyala CPU:
+57.9 / 16.7). Greedy text matches llama.cpp exactly on CPU and with `--fit`, and
+`--fit` output equals an explicit `-ngl 49 --n-cpu-moe 34 -c 4096 --kv-type f16`
+run.
 
 Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
 * Partial offload: `-ngl 14` moves Qwen3 to 117 MiB GPU + 256 MiB CPU weights
@@ -311,16 +329,20 @@ Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
   prefix cache).
 
 Correctness against llama.cpp (`tests/verify.py`, 24 greedy tokens and
-last-prompt-token logits; latest run `tests/results/20261227_144606`:
-5 PASS, 5 INFO, 0 FAIL):
+last-prompt-token logits; latest run `tests/results/20261227_150242`:
+9 PASS, 9 INFO, 0 FAIL, covering qwen3, granite, llama-3.2-1b and qwen2):
 
 * CPU logits are bit-identical to llama.cpp (`maxdiff 0.00000`, `KLD 0`) for
-  Qwen3 Q4/Q8 and Granite MoE on both prompts; greedy text is exact.
+  all 6 models on both prompts; greedy text is exact.
 * CUDA logits are very close to llama.cpp: Qwen3 Q4 `KLD 0.000000/0.000000`
   (max diff 0.0011/0.0169), Qwen3 Q8 `KLD 0.000003`, Granite MoE
-  `KLD 0.000001/0.000008`, all argmax same and all 5 CUDA greedy texts exact.
-  Before moving the tied embedding head to the GPU, Qwen3 Q4 prompt 0 differed
-  at a near tie after 64 chars (`KLD 0.0010`).
+  `KLD 0.000001/0.000008`, Llama-3.2-1B `KLD 0.000063/0.000002` (max diff
+  0.077/0.066), Qwen2-0.5B max diff 0.00000; all argmax same and all 9 CUDA
+  greedy texts exact. Before moving the tied embedding head to the GPU, Qwen3 Q4
+  prompt 0 differed at a near tie after 64 chars (`KLD 0.0010`).
+* Qwen3-30B-A3B (qwen3moe) is not in `verify.py` (full CUDA does not fit an
+  8 GB card); greedy text was checked against llama-completion CPU on the
+  default prompt (exact) and hybrid `--fit` output equals explicit flags.
 * Granite MoE prompt 1 earlier failed (KLD 0.026). Matching llama.cpp's graph
   order (`up` before `gate`, routing weights expanded first, `swiglu_split`)
   fixed it.
@@ -353,8 +375,10 @@ last-prompt-token logits; latest run `tests/results/20261227_144606`:
   on non-repeating prose. The verify batch has a different shape from the
   single-token decode graph, so a near-tie greedy token can flip there too.
 * Only tested on this laptop; other hardware, OSes and GPUs are unverified.
-* Only `qwen3` and `granitemoe` architectures are implemented (`qwen4exp`,
-  Gemma 4, etc. are not).
+* Implemented architectures: `qwen3`, `qwen2`, `llama` (3.x dense),
+  `qwen3moe` and `granitemoe`. Gemma, `qwen4exp` and other architectures are
+  not implemented; per-layer sliding windows, YaRN/linear rope scaling and
+  per-layer head-count arrays are not supported yet.
 
 ## Tests and benchmarks
 

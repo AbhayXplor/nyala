@@ -3,6 +3,19 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- New architectures: `llama` (Llama-3.2-1B-Instruct; RMSNorm, GQA, RoPE NORM
+  with per-layer copies of `rope_freqs.weight`, optional attention/output/FFN
+  biases, tied or untied output), `qwen2` (Qwen2-0.5B-Instruct; q/k/v attention
+  biases, optional output bias, RoPE NEOX, tied or untied output) and `qwen3moe`
+  (Qwen3-30B-A3B-Instruct-2507; Qwen3 attention with QK-norm + MoE FFN, 128
+  experts top-8, no shared expert, untied head). Both new dense models match
+  llama.cpp: CPU logits bit-identical, CUDA greedy text exact, KLD <= 0.000063
+  for Llama and 0 for Qwen2. qwen3moe runs a 30.5 B param model on the 8 GB
+  laptop GPU via `--fit` (49/49 units, 34/48 expert layers on CPU, 5933 MiB
+  GPU weights) at 122 tok/s prefill / 30.7 tok/s decode vs 57.9 / 16.7 pure CPU
+  and 113.4 / 25.5 for llama-bench with all experts on CPU. Tests updated
+  (`tests/verify.py` 6 models, `tests/auto_fit.py` llama/qwen2/qwen3moe plans,
+  `bench/run_bench.py` suite).
 - Tied-embedding output head on GPU: `token_embd.weight` now follows the head
   device instead of always staying on CPU. For tied models (no
   `output.weight`, Qwen3-0.6B) the full-vocab output matmul used to run on CPU

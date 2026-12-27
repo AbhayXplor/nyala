@@ -36,6 +36,10 @@ CASES = [
      ["The capital of France is"]),
     ("granite-3.1-3b-a800m-Q4_K_M", "models/granite-3.1-3b-a800m/granite-3.1-3b-a800m-instruct-Q4_K_M.gguf", ["cpu", "cuda"],
      ["The capital of France is", "Q: What is 2+2?\nA:"]),
+    ("llama-3.2-1b-Q4_K_M", "models/llama-3.2-1b/Llama-3.2-1B-Instruct-Q4_K_M.gguf", ["cpu", "cuda"],
+     ["The capital of France is", "def add(a, b):\n    return"]),
+    ("qwen2-0.5b-Q4_K_M", "models/qwen2-0.5b/Qwen2-0.5B-Instruct-Q4_K_M.gguf", ["cpu", "cuda"],
+     ["The capital of France is", "def add(a, b):\n    return"]),
 ]
 
 

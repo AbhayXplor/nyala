@@ -200,6 +200,10 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     ggml_tensor* q = ggml_mul_mat(ctx, wq, x);
     ggml_tensor* k = ggml_mul_mat(ctx, wk, x);
     ggml_tensor* v = ggml_mul_mat(ctx, wv, x);
+    // Optional Q/K/V biases (Qwen2): 1D bias broadcasts over the token column.
+    if (ggml_tensor* bq = m.blk(il, "attn_q.bias")) q = ggml_add(ctx, q, bq);
+    if (ggml_tensor* bk = m.blk(il, "attn_k.bias")) k = ggml_add(ctx, k, bk);
+    if (ggml_tensor* bv = m.blk(il, "attn_v.bias")) v = ggml_add(ctx, v, bv);
 
     q = ggml_reshape_3d(ctx, q, hd, n_head, n_tokens);
     k = ggml_reshape_3d(ctx, k, hd, n_kv_heads, n_tokens);
@@ -210,8 +214,11 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
         k = rms_w(ctx, k, m.blk(il, "attn_k_norm.weight"), hp.rms_eps);
     }
 
-    q = ggml_rope_ext(ctx, q, b.inp_pos, nullptr, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
-    k = ggml_rope_ext(ctx, k, b.inp_pos, nullptr, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
+    // Llama 3.x RoPE frequency factors (per-layer copy, or the global tensor).
+    ggml_tensor* rope_ff = m.blk(il, "rope_freqs.weight");
+    if (!rope_ff) rope_ff = m.get("rope_freqs.weight");
+    q = ggml_rope_ext(ctx, q, b.inp_pos, rope_ff, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
+    k = ggml_rope_ext(ctx, k, b.inp_pos, rope_ff, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
 
     // Quantized KV rotation: rotate Q/K with one orthonormal Hadamard matrix and
     // V with another (unrotated again after attention). The same matrix per
@@ -343,7 +350,9 @@ static ggml_tensor* build_layer_qwen3(BuildCtx& b, int il, ggml_tensor* cur) {
     return ggml_add(ctx, down, ffn_inp);
 }
 
-static ggml_tensor* build_layer_granite_moe(BuildCtx& b, int il, ggml_tensor* cur) {
+// Dense layer for llama and qwen2: attention without Q/K norms, optional
+// attention biases, SwiGLU FFN. (Qwen3 is the same plus Q/K norms.)
+static ggml_tensor* build_layer_dense(BuildCtx& b, int il, ggml_tensor* cur) {
     const HParams& hp = b.m->hp;
     ggml_context* ctx = b.ctx;
     const Model& m = *b.m;
@@ -351,6 +360,24 @@ static ggml_tensor* build_layer_granite_moe(BuildCtx& b, int il, ggml_tensor* cu
     ggml_tensor* inpSA = cur;
     ggml_tensor* x = rms_w(ctx, cur, m.blk(il, "attn_norm.weight"), hp.rms_eps);
     ggml_tensor* attn = build_attention(b, il, x, false);
+    ggml_tensor* ffn_inp = ggml_add(ctx, attn, inpSA);
+
+    x = rms_w(ctx, ffn_inp, m.blk(il, "ffn_norm.weight"), hp.rms_eps);
+    ggml_tensor* gate = ggml_mul_mat(ctx, m.blk(il, "ffn_gate.weight"), x);
+    ggml_tensor* up = ggml_mul_mat(ctx, m.blk(il, "ffn_up.weight"), x);
+    ggml_tensor* h = ggml_swiglu_split(ctx, gate, up);
+    ggml_tensor* down = ggml_mul_mat(ctx, m.blk(il, "ffn_down.weight"), h);
+    return ggml_add(ctx, down, ffn_inp);
+}
+
+static ggml_tensor* build_layer_granite_moe(BuildCtx& b, int il, ggml_tensor* cur) {
+    const HParams& hp = b.m->hp;
+    ggml_context* ctx = b.ctx;
+    const Model& m = *b.m;
+
+    ggml_tensor* inpSA = cur;
+    ggml_tensor* x = rms_w(ctx, cur, m.blk(il, "attn_norm.weight"), hp.rms_eps);
+    ggml_tensor* attn = build_attention(b, il, x, hp.arch == Arch::QWEN3_MOE);
     if (hp.residual_scale != 0.0f) attn = ggml_scale(ctx, attn, hp.residual_scale);
     ggml_tensor* ffn_inp = ggml_add(ctx, attn, inpSA);
 
@@ -392,8 +419,10 @@ static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, gg
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         if (hp.arch == Arch::QWEN3) {
             cur = build_layer_qwen3(b, (int) il, cur);
-        } else {
+        } else if (hp.arch == Arch::GRANITE_MOE || hp.arch == Arch::QWEN3_MOE) {
             cur = build_layer_granite_moe(b, (int) il, cur);
+        } else {
+            cur = build_layer_dense(b, (int) il, cur);
         }
     }
 
@@ -411,6 +440,7 @@ static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, gg
     ggml_tensor* out_w = m.get("output.weight");
     if (!out_w) out_w = m.require("token_embd.weight");
     ggml_tensor* logits = ggml_mul_mat(ctx, out_w, cur_last);  // [n_vocab, 1]
+    if (ggml_tensor* out_b = m.get("output.bias")) logits = ggml_add(ctx, logits, out_b);
     if (hp.logit_scale != 0.0f) logits = ggml_scale(ctx, logits, 1.0f / hp.logit_scale);
     ggml_build_forward_expand(gf, logits);
     return logits;
