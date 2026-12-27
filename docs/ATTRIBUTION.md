@@ -30,6 +30,21 @@ What nyala reuses from these binaries:
 * `tools/ref_logits.cpp` is a test oracle that uses llama.cpp's full model and
   context API to dump reference logits.
 
+## stable-diffusion.cpp (MIT)
+
+* **stable-diffusion.cpp** (https://github.com/leejet/stable-diffusion.cpp),
+  MIT licence. Used as a separate, managed local subprocess: `sd-server.exe`
+  from release `master-1352-400a530` (Windows CUDA 12 x64 build) in
+  `runtime/sd/`. It is not linked into Nyala. Licence texts from the release
+  zip stay beside the binaries in `runtime/sd/` (`stable-diffusion.cpp.txt`,
+  `ggml.txt`, `cutlass.txt`, `boringssl.txt`, `libwebp.txt`, `libwebm.txt`,
+  `opus.txt`).
+* CUDA runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`,
+  `cublasLt64_12.dll`) are hard-linked from the llama.cpp CUDA 12 bundle in
+  `runtime/ggml/`.
+* Nyala's own code in `src/image.cpp` handles the subprocess lifecycle,
+  HTTP client, request mapping, job polling, recipes, downloads and CLI.
+
 ## Toolchain
 
 * **w64devkit** 2.12.1 (https://github.com/skeeto/w64devkit), with GCC, binutils,
@@ -42,6 +57,12 @@ What nyala reuses from these binaries:
 * Qwen3-0.6B GGUF (Q4_K_M, Q8_0) - see the model card / GGUF metadata for licence.
 * Granite-3.1-3B-A800M-Instruct GGUF (Q4_K_M) - see the model card / GGUF
   metadata for licence.
+* FLUX.2 klein 4B (Apache-2.0, Black Forest Labs), Q4_0 GGUF from
+  `leejet/FLUX.2-klein-4B-GGUF`; FLUX.2 VAE from `Comfy-Org/flux2-klein-4B`;
+  Qwen3-4B-Instruct-2507 GGUF from `unsloth/Qwen3-4B-Instruct-2507-GGUF`
+  (Apache-2.0). Not committed; downloaded with `nyala pull flux2-klein-4b`.
+* Z-Image Turbo (Apache-2.0) and FLUX.1 schnell VAE (`ae.safetensors`,
+  Apache-2.0), optional recipe `z-image-turbo`.
 
 ## Benchmark reference
 

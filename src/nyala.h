@@ -421,7 +421,80 @@ struct ServeOptions {
     bool prefix_cache = true;  // reuse the KV cache across requests on a shared prefix
     int spec = 0;  // greedy n-gram speculation: max draft tokens (0 = off)
     int spec_min_match = 3;  // n-gram suffix length for draft lookup
+    std::string models_dir = "models";  // nyala models root; image models live in models_dir/sd
+    std::string sd_dir = "runtime/sd";  // directory that holds sd-server.exe
 };
 int serve_run(const ServeOptions& o);
+
+// ---------------------------------------------------------------------------
+// Image platform: stable-diffusion.cpp server (MIT) as a managed subprocess.
+// Implemented in image.cpp. Text and image share one API and model store.
+// ---------------------------------------------------------------------------
+struct ImageRequest {
+    std::string recipe;           // built-in recipe id; empty = first available
+    std::string prompt;
+    std::string negative_prompt;
+    int width = 0;                // 0 = recipe default
+    int height = 0;
+    int steps = 0;                // 0 = recipe default
+    float cfg_scale = -1.0f;      // <0 = recipe default
+    int seed = -1;
+    int batch = 1;
+    float strength = 0.0f;        // >0 = img2img/inpaint denoise strength
+    std::string output_format = "png";
+    std::string init_image;       // base64 or data URL
+    std::string mask_image;       // base64 or data URL
+    std::vector<std::string> ref_images;  // reference images for edit (FLUX.2 klein)
+    bool async = false;           // return after submit (do not poll)
+};
+
+struct ImageJob {
+    std::string id;
+    std::string recipe;
+    std::string status;           // queued | generating | completed | failed | cancelled
+    std::string output_format;
+    std::vector<std::string> images_b64;
+    std::string error;
+    double elapsed_ms = 0.0;
+    double queue_ms = 0.0;
+    double submit_ms = 0.0;
+    std::string raw;              // raw job JSON from the image server
+};
+
+struct ImageManager {
+    std::string models_dir = "models";  // nyala models root (image root = models_dir/sd)
+    std::string sd_dir;                  // directory that holds sd-server.exe
+    int port = 0;                        // 0 = not started
+    void* proc = nullptr;                // Windows HANDLE of sd-server (managed mode)
+    std::string log_path;
+    bool external = false;               // true: using NYALA_SD_URL, no subprocess
+};
+
+// Built-in image recipes (Apache-2.0 weights). `image_recipes_json` returns a
+// JSON array of recipes whose model files are present under models_dir/sd.
+std::string image_recipes_json(const std::string& models_dir);
+bool image_recipe_known(const std::string& id);
+// Start/stop the managed sd-server subprocess (lazy: ensure starts on demand).
+bool image_server_ensure(ImageManager& m, std::string& err);
+void image_server_stop(ImageManager& m);
+// Submit an image job; when req.async is false, poll until it finishes.
+bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std::string& err);
+bool image_job_get(ImageManager& m, const std::string& id, ImageJob& job, std::string& err);
+bool image_job_cancel(ImageManager& m, const std::string& id, std::string& err);
+// Base64 helpers (also used by serve for file inputs).
+std::string base64_encode(const std::string& data);
+bool base64_decode(const std::string& text, std::string& out);
+// CLI commands: `nyala pull <target>`, `nyala models`, `nyala image ...`.
+int cmd_pull(const std::string& target, const std::string& models_dir);
+int cmd_models(const std::string& models_dir, bool json);
+// Image CLI entry. argv-style: recipe, prompt, output, and optional params.
+struct ImageCliOptions {
+    std::string recipe, prompt, negative, output;
+    std::string init_image, mask_image;
+    int width = 0, height = 0, steps = 0, seed = -1;
+    float cfg_scale = -1.0f, strength = 0.0f;
+    std::string models_dir = "models", sd_dir = "runtime/sd";
+};
+int cmd_image(const ImageCliOptions& o);
 
 }  // namespace nyala

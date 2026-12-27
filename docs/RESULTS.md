@@ -948,3 +948,44 @@ an advantage. llama.cpp `-c 131072` also loaded on the 8 GB card in our check.
 * Competitive engines (Strata, FreeToken, Kindi) report large gains mainly on
   MoE overflow / long-context / speculative workloads; single-stream dense
   engine differences are usually within ~15%. This matches our measurements.
+
+## 9. Image generation and editing (FLUX.2 klein 4B, unified API)
+
+Measured on Dec 27 2026, RTX 4060 Laptop 8 GB, i7-13620H, 64 GB RAM, Windows.
+Backend: stable-diffusion.cpp `master-1352-400a530` (MIT) as a managed local
+subprocess; weights FLUX.2 klein 4B Q4_0 (2.29 GiB), Qwen3-4B-Instruct-2507
+Q4_K_M text encoder (2.33 GiB), FLUX.2 VAE (0.31 GiB), all Apache-2.0.
+Sampling: 4 steps, CFG 1.0, euler (recipe defaults).
+
+| Work | Path | Result |
+| --- | --- | --- |
+| txt2img 512x512 | direct sd-server probe | 4.4 s generate (first load included), 4.7 s wall |
+| txt2img 1024x1024 | `nyala image` (cold: starts server, loads model) | 9.37 s generate, 10.02 s wall |
+| reference edit 1024x1024 | `nyala image --image ...` | 17.08 s generate, 17.86 s wall |
+| txt2img 512x512 | `POST /v1/images/generations` (first, loads model) | 4.8 s |
+| txt2img 512x512 | `POST /v1/images/generations` (warm) | 2.2-2.3 s |
+| reference edit 512x512 | `POST /v1/images/edits` (warm) | 3.7-3.8 s |
+| masked inpaint 512x512 | `POST /v1/images/edits` + `mask`, strength 0.75 | 2.3 s |
+
+A text model (Qwen3-0.6B Q4) stayed resident in VRAM and answered a chat
+request in 0.18-0.49 s in the same `nyala serve` process before and between
+image requests; the image backend is started lazily on first use (about 1 s).
+
+Quality checks (viewed): watercolor lighthouse (1024²), studio teapot (512²),
+reference edits "red porcelain teapot" and "night scene with full moon" kept
+the composition and followed the prompt; masked edit put a sunflower in a
+glass vase inside the teapot and kept the unmasked area.
+
+Negative / neutral findings:
+- Inpaint strengths other than the default were not swept; one run at 0.75
+  worked on klein 4B. Reference edit takes ~2x a txt2img at 1024² because the
+  reference image is encoded through the VAE and text encoder path.
+- The `z-image-turbo` recipe is defined but not downloaded or verified here
+  (the download model files were not fetched in this round).
+- `nyala pull` was verified for recipe presence checks and the generic code
+  path compiles; a fresh multi-GB Hugging Face download through `nyala pull`
+  was not re-run end to end (the weights were fetched directly while building
+  the integration).
+
+Not yet measured: a fair image-engine shootout (same weights/steps, wall time
+and peak VRAM) against sd.cpp CLI, ComfyUI and other image engines; see issue #45.
