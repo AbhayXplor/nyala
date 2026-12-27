@@ -330,7 +330,7 @@ last-prompt-token logits; latest run `tests/results/20261227_144606`:
 * Measurements are noisy on this laptop. After the tied-head fix, CUDA
   prefill and decode are close to llama.cpp (0.90-1.03x / 0.90-0.95x in the
   latest interleaved run); CPU decode is still 0.82-0.92x. Remaining CUDA and
-  CPU parity work is tracked in issues #5 and #18.
+  CPU parity work is tracked in issues #5 and #35.
 * Dense partial offload saves VRAM but loses speed; an expert cache in VRAM
   (issue #12) is the next memory feature. The auto-fit planner reserves a fixed
   512 MiB margin instead of modeling compute buffers exactly, and trusts the
