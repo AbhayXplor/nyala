@@ -281,7 +281,11 @@ with the new architecture models added):
 | qwen2-0.5b Q4_K_M | CPU | 288 | 304 | 90 | 96 |
 | qwen2-0.5b Q4_K_M | CUDA | 16288 | 17874 | 369 | 395 |
 
-* CPU: prefill 0.95-1.01x and decode 0.82-0.94x of llama.cpp across the 5 models.
+* CPU: prefill 0.95-1.01x across the 5 models. Decode was listed as 0.82-0.94x
+  earlier; a controlled comparison at the same KV depth (llama-bench
+  `tg64 -d 256`: 77.0 tok/s vs nyala `bench --bench-tokens 256`: 74.4-77.3) shows
+  about parity: CPU decode grows with context depth in both engines (attention
+  over more KV), and llama-bench's plain `tg64` runs at depth 0.
 * CUDA: prefill 0.90-1.03x and decode 0.90-0.96x across the 5 models (Qwen3 Q4
   slightly ahead of llama-bench on prefill in this run). Before the tied
   embedding head moved to the GPU, CUDA prefill was 0.66-0.96x and decode
@@ -377,10 +381,11 @@ last-prompt-token logits; latest run `tests/results/20261227_150242`:
 
 ## Known limits and next steps
 
-* Measurements are noisy on this laptop. After the tied-head fix, CUDA
-  prefill and decode are close to llama.cpp (0.90-1.03x / 0.90-0.95x in the
-  latest interleaved run); CPU decode is still 0.82-0.92x. Remaining CUDA and
-  CPU parity work is tracked in issues #5 and #35.
+* Measurements are noisy on this laptop. CUDA prefill/decode are close to
+  llama.cpp (0.90-1.03x / 0.90-0.96x), and CPU decode is at parity at the same
+  KV depth (0.96-1.00x; see RESULTS 3h). CPU decode drops with context depth in
+  both engines because attention over more KV costs about 1.9 ms per 256
+  cached tokens. The small remaining CUDA decode gap is tracked in issue #5.
 * Dense partial offload saves VRAM but loses speed; an expert cache in VRAM
   (issue #12) is the next memory feature. The auto-fit planner reserves a fixed
   512 MiB margin instead of modeling compute buffers exactly, and trusts the

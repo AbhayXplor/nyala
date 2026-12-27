@@ -104,7 +104,8 @@ graph changes; CUDA rows only, CPU rows were measured incorrectly there):
 So over all clean runs: CPU prefill 0.95-1.03x, CPU decode 0.82-0.94x;
 CUDA prefill is 0.90-1.03x after the tied-head fix (0.66-0.96x before) and
 CUDA decode is 0.90-0.96x after the fix (0.76-0.86x before). The remaining
-CUDA decode gap is about 4-10%; the CPU decode gap is about 6-18%.
+CUDA decode gap is about 4-10%. The CPU decode gap was mostly a measurement
+artifact: see 3h (parity at the same KV depth).
 
 Flash attention effect (Qwen3-0.6B Q4_K_M, run 194944):
 * CPU: prefill 643 -> 783 tok/s (+22%), decode 57.5 -> 85.7 tok/s (+49%).
@@ -321,6 +322,51 @@ timing), then per step lets the draft decode K greedy tokens starting at the
 pending target token and verifies `[next, d0..dK-1]` on the target. The draft
 engine is rewound to the committed length; when all K are accepted it evaluates
 the last accepted draft so that KV row exists. `serve` still uses n-gram only.
+
+### 3h. CPU decode gap investigation (issue #35)
+
+Qwen3-0.6B Q4_K_M, CPU, 6 threads, f16 KV, `-c 1024`. Per-step graph compute
+time from `NYALA_PROFILE=1` (bench-tokens 16, n 600, median after warmup):
+
+| decode position | KV bucket (padded n_kv) | ms/token | tok/s |
+|---|---:|---:|---:|
+| 16..255 | 256 | 11.16 | 89.6 |
+| 256..511 | 512 | 13.08 | 76.5 |
+| 512..614 | 768 | 14.39 | 69.5 |
+
+So CPU decode loses about 1.9 ms per 256 cached tokens: the CPU flash-attention
+kernel pays for every padded KV column. llama-bench `tg64` runs at depth 0
+(empty cache; `llama_memory_clear` before each rep), while nyala `bench
+--bench-tokens 256` decodes at position 256+ (bucket 512). Compared at the
+same depth with llama-bench's own depth flag:
+
+| test | tok/s |
+|---|---:|
+| llama-bench CPU `tg64` (depth 0) | 90.7-95.2 |
+| nyala CPU decode at pos 16..255 (bucket 256) | 89.6 |
+| llama-bench CPU `tg64 @ d256` | 77.03 ± 0.25 |
+| nyala CPU bench-tokens 256 -n 64 (3 runs) | 74.4, 76.8, 77.3 |
+
+At the same KV depth CPU decode is at parity (0.96-1.00x). At depth 0 nyala is
+0.96x. The remaining few percent is per-node dispatch/barrier cost.
+
+Changes kept from this investigation:
+* **No cast nodes before `set_rows`**: `ggml_set_rows` converts F32 rows to the
+  cache type inside the kernel on CPU and CUDA (same as llama.cpp). Removes 2
+  nodes per layer; Qwen3-0.6B decode graph 1013 -> 957 nodes. Verified with
+  `tests/verify.py` (9 PASS / 9 INFO / 0 FAIL, stamp `20261227_160136`; all CPU
+  texts exact, CUDA KLD unchanged 0.000000-0.000063).
+* **Cached CPU graph plan**: CPU-only mode calls `ggml_backend_graph_plan_create`
+  once per persistent graph and then `ggml_backend_graph_plan_compute`, instead
+  of re-planning all nodes on every call (llama.cpp re-plans per call).
+  Interleaved A/B, Qwen3 Q4 CPU bench (3 pairs): plan on 77.6 / 77.9 / 76.6 vs
+  plan off 75.5 / 76.4 / 76.3 tok/s (about +1.5-2%); prefill unchanged. Set
+  `NYALA_CPU_PLAN=0` to turn it off.
+* **Tried and reverted: smaller KV bucket padding (32 instead of 256)**: CPU
+  decode stayed at 76-77 tok/s (the CPU flash-attention kernel cost steps at
+  256-column tiles), prefill dropped slightly, and CUDA decode fell to
+  270-306 tok/s from 339 (graph rebuild / capture every 32 tokens). Kept 256.
+* **CPU poll settings, CPU op fusion, tied-head repack**: no effect (5d).
 
 ### 3g. Tied embedding head on GPU and async logits readback
 

@@ -3,6 +3,16 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- CPU decode parity work (issue #35): drop the F32->F16 cast before `set_rows`
+  (the kernel converts inside; decode graph 1013 -> 957 nodes on Qwen3-0.6B) and
+  cache the CPU graph plan (`ggml_backend_graph_plan_create/compute`; about
+  +1.5-2% CPU decode, `NYALA_CPU_PLAN=0` disables). The reported 0.82-0.94x CPU
+  decode gap was mostly a depth mismatch: llama-bench `tg64` runs at empty
+  cache, while nyala `bench --bench-tokens 256` decodes at depth 256. At the
+  same depth (`tg64 -d 256`: 77.0 tok/s) nyala decodes 74.4-77.3 tok/s
+  (0.96-1.00x). CPU decode drops about 1.9 ms per 256 cached tokens in both
+  engines. `NYALA_DEBUG=1` now prints weight/repack byte counts.
+  `tests/verify.py` PASS (stamp `20261227_160136`).
 - Draft-model speculative decoding for greedy CLI runs (`--spec N --spec-model
   PATH`, `generate` and `bench`): a second small model with the same vocabulary
   proposes K tokens greedily, the target verifies them with the existing batch

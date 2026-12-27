@@ -528,6 +528,7 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
     m.cpu_bytes = cbytes;
     m.buffer_bytes = gtotal + ctotal + rtotal;
     m.repack_bytes = rtotal;
+    if (getenv("NYALA_DEBUG")) NYALA_LOG("[debug] weights: total=%.1f MiB repack=%.1f MiB plain_cpu=%.1f MiB gpu=%.1f MiB repack_buft=%s", wbytes / 1048576.0, rtotal / 1048576.0, ctotal / 1048576.0, gtotal / 1048576.0, repack_buft ? ggml_backend_buft_name(repack_buft) : "none");
 
     size_t dev_free = 0, dev_total = 0;
     ggml_backend_dev_memory(env.dev, &dev_free, &dev_total);

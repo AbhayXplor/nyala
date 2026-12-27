@@ -292,6 +292,10 @@ struct Engine {
     ggml_tensor* p_k_idxs = nullptr;
     ggml_tensor* p_mask = nullptr;
     ggml_tensor* p_logits = nullptr;
+    // Cached CPU graph plans (CPU-only mode); freed with the graph they belong to.
+    ggml_backend_graph_plan_t d_plan = nullptr;
+    ggml_backend_graph_plan_t p_plan = nullptr;
+    ggml_backend_graph_plan_t v_plan = nullptr;
     // Persistent single-token decode graph, reused across steps so that the
     // backend can capture/replay it (CUDA graph). Rebuilt only when the KV
     // bucket (padded n_kv) changes.

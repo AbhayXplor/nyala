@@ -242,16 +242,12 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     ggml_tensor* v_cache = b.e->kv_v[(size_t) il];  // [n_embd_v, n_ctx_pad] F16/Q8_0/Q4_0
 
     // Write the new K/V rows at positions given by the index input tensor.
-    // Quantized cache rows are built from F32 (required by CUDA set_rows and
-    // supported by the CPU path); F16 cache rows come from F16.
+    // set_rows converts the F32 rows to the cache type (F16 or quantized)
+    // inside the kernel, so no explicit cast node is needed (same as llama.cpp).
     ggml_tensor* k2d = ggml_view_2d(ctx, k, n_embd_k, n_tokens, k->nb[2], 0);  // [n_embd_k, n_tokens]
     ggml_tensor* v2d = ggml_view_2d(ctx, v, n_embd_v, n_tokens, v->nb[2], 0);
-    const ggml_type k_src_type = k_cache->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
-    const ggml_type v_src_type = v_cache->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
-    ggml_tensor* kf16 = ggml_cast(ctx, k2d, k_src_type);
-    ggml_tensor* vf16 = ggml_cast(ctx, v2d, v_src_type);
-    ggml_build_forward_expand(b.gf, ggml_set_rows(ctx, k_cache, kf16, b.inp_k_idxs));
-    ggml_build_forward_expand(b.gf, ggml_set_rows(ctx, v_cache, vf16, b.inp_k_idxs));
+    ggml_build_forward_expand(b.gf, ggml_set_rows(ctx, k_cache, k2d, b.inp_k_idxs));
+    ggml_build_forward_expand(b.gf, ggml_set_rows(ctx, v_cache, v2d, b.inp_k_idxs));
 
     // Views of the first n_kv (padded bucket) rows: [head_dim, kv_heads, n_kv] -> [head_dim, n_kv, kv_heads].
     // For quantized cache types the per-head stride is the quantized row size
@@ -450,6 +446,27 @@ static size_t graph_mem_bytes() {
     return ggml_tensor_overhead() * (size_t) (Engine::graph_max_nodes + 512) + ggml_graph_overhead_custom((size_t) Engine::graph_max_nodes, false) + (4ull << 20);
 }
 
+// CPU-only mode: compute a persistent, already-allocated graph with a cached
+// ggml_cplan (ggml_backend_graph_plan_create/compute) instead of going through
+// the scheduler and re-planning every call. NYALA_CPU_PLAN=0 turns this off.
+static ggml_status compute_cached(Engine& e, ggml_cgraph* gf, ggml_backend_graph_plan_t& plan) {
+    if (!e.env->gpu) {
+        const char* v = getenv("NYALA_CPU_PLAN");
+        if (!v || atoi(v) != 0) {
+            if (!plan) plan = ggml_backend_graph_plan_create(e.env->backend, gf);
+            if (plan) return ggml_backend_graph_plan_compute(e.env->backend, plan);
+        }
+    }
+    return ggml_backend_sched_graph_compute(e.sched, gf);
+}
+
+static void free_plan(Engine& e, ggml_backend_graph_plan_t& plan) {
+    if (plan && e.env && e.env->backend) {
+        ggml_backend_graph_plan_free(e.env->backend, plan);
+    }
+    plan = nullptr;
+}
+
 static bool fetch_logits(Engine& e, ggml_tensor* t, size_t offset, size_t bytes, void* dst) {
     // GPU mode: copy asynchronously into a pinned host buffer, synchronize once,
     // then copy to the caller. CPU mode: plain synchronous read.
@@ -497,6 +514,7 @@ static void upload_input(Engine& e, ggml_tensor* t, const void* data, size_t byt
 }
 
 static void free_verify_graph(Engine& e) {
+    free_plan(e, e.v_plan);
     if (e.vctx) {
         if (e.sched) ggml_backend_sched_reset(e.sched);
         ggml_free(e.vctx);
@@ -736,6 +754,9 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
 }
 
 void Engine::free() {
+    free_plan(*this, d_plan);
+    free_plan(*this, p_plan);
+    free_plan(*this, v_plan);
     if (dctx) {
         if (sched) ggml_backend_sched_reset(sched);
         ggml_free(dctx);
@@ -834,6 +855,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         }
         // Reuse the prefill graph when the shape (n_tokens, bucket) is unchanged.
         if (gctx && (p_n_tokens != n_tokens || p_bucket != bucket)) {
+            free_plan(*this, p_plan);
             ggml_backend_sched_reset(sched);
             ggml_free(gctx);
             gctx = nullptr;
@@ -913,7 +935,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
 
         const bool prof = getenv("NYALA_PROFILE") != nullptr;
         const double tc0 = prof ? now_ms() : 0.0;
-        const ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
+        const ggml_status st = compute_cached(*this, gf, p_plan);
         if (st != GGML_STATUS_SUCCESS) {
             err = "graph compute failed with status " + std::to_string((int) st);
             return false;
@@ -932,6 +954,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
     // Decode path: persistent single-token graph, rebuilt only when the bucket changes.
     free_verify_graph(*this);
     if (dgraph && d_bucket != bucket) {
+        free_plan(*this, d_plan);
         ggml_backend_sched_reset(sched);
         ggml_free(dctx);
         dctx = nullptr;
@@ -941,6 +964,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
     }
     if (!dgraph) {
         if (gctx) {
+            free_plan(*this, p_plan);
             ggml_backend_sched_reset(sched);
             ggml_free(gctx);
             gctx = nullptr;
@@ -1002,7 +1026,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
 
     const bool prof = getenv("NYALA_PROFILE") != nullptr;
     const double tc0 = prof ? now_ms() : 0.0;
-    const ggml_status st = ggml_backend_sched_graph_compute(sched, dgraph);
+    const ggml_status st = compute_cached(*this, dgraph, d_plan);
     if (st != GGML_STATUS_SUCCESS) {
         err = "decode graph compute failed with status " + std::to_string((int) st);
         return false;
@@ -1031,6 +1055,7 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
     const int bucket = std::min(n_ctx_pad, pad_up(n_past + n_tokens, kv_pad));
 
     if (vgraph && (v_n_tokens != n_tokens || v_bucket != bucket)) {
+        free_plan(*this, v_plan);
         ggml_backend_sched_reset(sched);
         ggml_free(vctx);
         vctx = nullptr;
@@ -1049,6 +1074,7 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
             d_bucket = 0;
         }
         if (gctx) {
+            free_plan(*this, p_plan);
             ggml_backend_sched_reset(sched);
             ggml_free(gctx);
             gctx = nullptr;
@@ -1110,7 +1136,7 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
 
     const bool prof = getenv("NYALA_PROFILE") != nullptr;
     const double tc0 = prof ? now_ms() : 0.0;
-    const ggml_status st = ggml_backend_sched_graph_compute(sched, vgraph);
+    const ggml_status st = compute_cached(*this, vgraph, v_plan);
     if (st != GGML_STATUS_SUCCESS) {
         err = "verify graph compute failed with status " + std::to_string((int) st);
         return false;
