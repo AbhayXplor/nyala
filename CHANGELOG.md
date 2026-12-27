@@ -3,6 +3,20 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Image platform (text + image from one binary and API): `src/image.cpp` runs
+  stable-diffusion.cpp `sd-server.exe` (MIT, separate managed subprocess) with
+  lazy startup, job-object cleanup, HTTP job polling and recipes. Unified
+  endpoints `POST /v1/images/generations`, `POST /v1/images/edits` (reference
+  edit via `image`; inpaint via `mask`), `GET /v1/jobs/{id}`,
+  `POST /v1/jobs/{id}/cancel`, `GET /v1/system`; `/v1/models` lists text and
+  installed image recipes. New CLI: `nyala image` (txt2img, edit, inpaint),
+  `nyala pull <recipe|hf://user/repo:QUANT|URL>` (resumable curl downloads),
+  `nyala models`. Recipes: `flux2-klein-4b` (Apache-2.0, 4 steps CFG 1.0) and
+  `z-image-turbo`. Measured on RTX 4060 Laptop 8 GB: FLUX.2 klein 4B Q4_0
+  1024x1024 4 steps in 9.37 s generate / 10.0 s wall cold; 512x512 warm
+  generation 2.2 s via API, warm reference edit 3.7 s, 1024x1024 edit 17.1 s.
+  `tests/image_api.py` covers text + image + edit + async jobs + errors. Docs:
+  `docs/IMAGE.md`.
 - Backend-side greedy argmax: the decode graph has an `ggml_argmax` node and
   the GPU path reads back one `int32` instead of the full vocabulary logits row
   (0.6-0.8 MB per token for 151k-202k vocabularies). The verify graph does the

@@ -132,6 +132,14 @@ bash scripts/nyala.sh --device cuda -c 1024 generate \
 # HTTP API (OpenAI-style, SSE streaming with "stream": true)
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 serve \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
+
+# image models: download a recipe, then generate or edit from the CLI
+bash scripts/nyala.sh pull flux2-klein-4b
+bash scripts/nyala.sh image --recipe flux2-klein-4b -p "a red fox in snow" -o fox.png
+bash scripts/nyala.sh image --recipe flux2-klein-4b -p "make it night" --image fox.png -o fox-night.png
+
+# list local text models and image recipes
+bash scripts/nyala.sh models
 ```
 
 Options:
@@ -160,6 +168,11 @@ Options:
 | `--json` | machine-readable stats |
 | `--port N`, `--host ADDR` | `serve` listen address (default `127.0.0.1:8080`) |
 | `--ggml-dir DIR` | runtime DLL directory (default `runtime/ggml`) |
+| `--models-dir DIR` | models root (default `models`); image models live in `DIR/sd` |
+| `--sd-dir DIR` | directory with `sd-server.exe` for image generation (default `runtime/sd`) |
+| `--recipe NAME` | image recipe for `image` (alias for `-m`) |
+| `-o, --output PATH`, `--width W`, `--height H`, `--steps N`, `--cfg-scale F`, `--negative TEXT` | `image` output and sampling options |
+| `--image PATH`, `--mask PATH`, `--strength F` | `image` input: reference edit, or inpaint when `--mask` is given |
 
 ### HTTP API
 
@@ -169,6 +182,14 @@ Options:
 * `GET /v1/models`
 * `POST /v1/completions`: `{"prompt": "...", "max_tokens": 64, "temperature": 0.7, "top_p": 0.95, "seed": 1}`
 * `POST /v1/chat/completions`: `{"messages":[{"role":"user","content":"..."}], "max_tokens": 64}`
+* `POST /v1/images/generations`: `{"prompt": "...", "size": "512x512", "seed": 5, "async": false}`
+* `POST /v1/images/edits`: same fields plus `image` (base64, data URL or local path) and optional `mask`
+* `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel`: async image jobs
+* `GET /v1/system`: runtime, text model, device and image recipe status
+
+Image generation and editing run through a managed stable-diffusion.cpp
+subprocess (MIT) that starts on first use. See [docs/IMAGE.md](docs/IMAGE.md)
+for setup, the full request/response shapes, measured times and limits.
 
 `serve` keeps a single-entry KV prefix cache. It tracks the tokens whose KV
 rows are live (prompt plus generated tokens that were evaluated) and, on the
@@ -561,12 +582,14 @@ python tests/auto_fit.py            # auto-fit planner checks against real plans
 python tests/spec_decode.py         # n-gram speculation correctness and speedup checks
 python bench/run_bench.py           # nyala vs llama-bench, writes bench/results/<stamp>/
 python bench/compete.py             # nyala vs llama.cpp vs Ollama (same GGUF weights)
+python tests/image_api.py           # unified text + image API (needs `nyala serve` running)
 ```
 
 ## Reused components and licences
 
 See [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md). Summary: ggml and llama.cpp
 (MIT, from the `b13656-mix-68a3149` prebuilt runtime bundle, including its CPU
-variant DLLs and matching headers), w64devkit/MinGW toolchain, and model files
-under their own licences. The `nyala` source code is MIT licensed (see
+variant DLLs and matching headers), stable-diffusion.cpp (MIT) as a managed
+image subprocess, w64devkit/MinGW toolchain, and model files under their own
+licences. The `nyala` source code is MIT licensed (see
 [LICENSE](LICENSE)).

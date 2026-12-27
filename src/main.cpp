@@ -25,7 +25,11 @@ static void print_usage() {
         "  info    -m MODEL.gguf         show GGUF metadata and tensor statistics\n"
         "  generate -m MODEL.gguf -p PROMPT [-n N]   generate text (alias: gen)\n"
         "  bench   -m MODEL.gguf [--bench-tokens N]  measure prefill/decode speed (synthetic tokens when -p is omitted)\n"
-        "  serve   -m MODEL.gguf [--port 8080] [--host 127.0.0.1]  OpenAI-style HTTP API\n"
+        "  serve   -m MODEL.gguf [--port 8080] [--host 127.0.0.1]  unified HTTP API for text and images\n"
+        "  image   --recipe RECIPE -p PROMPT [-o out.png] [--width W --height H] [--steps N] [--seed N]\n"
+        "          [--cfg-scale F] [--negative TEXT] [--image PATH] [--mask PATH] [--strength F]\n"
+        "  pull    TARGET  download a model: recipe id (flux2-klein-4b, z-image-turbo), hf://user/repo:QUANT, or URL\n"
+        "  models  [--json]  list local text models and image recipes\n"
         "\n"
         "global options:\n"
         "  --ggml-dir DIR    directory with ggml runtime DLLs (default: runtime/ggml)\n"
@@ -63,7 +67,16 @@ static void print_usage() {
         "  --logits-out FILE   dump last prompt logits (binary: u32 count + f32[n])\n"
         "  --bench-tokens N    synthetic prompt length for bench when -p is omitted (default: 256)\n"
         "  --port N          port for serve (default: 8080)\n"
-        "  --json            machine-readable stats for bench\n",
+        "  --models-dir DIR  models root (default: models); image models live in DIR/sd\n"
+        "  --sd-dir DIR      directory with sd-server.exe for image generation (default: runtime/sd)\n"
+        "  --recipe NAME     image recipe for `image` (alias for -m)\n"
+        "  --negative TEXT   negative prompt for `image`\n"
+        "  --cfg-scale F     CFG / guidance scale for `image`\n"
+        "  -o, --output PATH output file for `image`\n"
+        "  --image PATH      input image for `image` (reference edit; with --mask: inpaint)\n"
+        "  --mask PATH       mask image for `image` inpainting\n"
+        "  --strength F      img2img/inpaint strength for `image` (default 0.75 with --mask)\n"
+        "  --json            machine-readable stats for bench / models\n",
         version());
 }
 
@@ -97,6 +110,16 @@ struct Options {
     int port = 8080;
     std::string host = "127.0.0.1";
     std::string logits_out;
+    std::string models_dir = "models";
+    std::string sd_dir = "runtime/sd";
+    std::string output_path;
+    std::string negative;
+    float cfg_scale = -1.0f;
+    std::string init_image;
+    std::string mask_image;
+    float strength = 0.0f;
+    std::vector<std::string> extra;  // positional arguments after the command (pull target)
+    int image_w = 0, image_h = 0, image_steps = 0;  // image command (0 = recipe default)
     SamplerCfg samp;
 };
 
@@ -248,6 +271,54 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--logits-out");
             if (!v) return false;
             o.logits_out = v;
+        } else if (a == "--models-dir") {
+            const char* v = need("--models-dir");
+            if (!v) return false;
+            o.models_dir = v;
+        } else if (a == "--sd-dir") {
+            const char* v = need("--sd-dir");
+            if (!v) return false;
+            o.sd_dir = v;
+        } else if (a == "--recipe") {
+            const char* v = need("--recipe");
+            if (!v) return false;
+            o.model = v;
+        } else if (a == "--negative") {
+            const char* v = need("--negative");
+            if (!v) return false;
+            o.negative = v;
+        } else if (a == "--cfg-scale" || a == "--cfg") {
+            const char* v = need("--cfg-scale");
+            if (!v) return false;
+            o.cfg_scale = (float) atof(v);
+        } else if (a == "-o" || a == "--output") {
+            const char* v = need("--output");
+            if (!v) return false;
+            o.output_path = v;
+        } else if (a == "--image") {
+            const char* v = need("--image");
+            if (!v) return false;
+            o.init_image = v;
+        } else if (a == "--mask") {
+            const char* v = need("--mask");
+            if (!v) return false;
+            o.mask_image = v;
+        } else if (a == "--strength") {
+            const char* v = need("--strength");
+            if (!v) return false;
+            o.strength = (float) atof(v);
+        } else if (a == "--width") {
+            const char* v = need("--width");
+            if (!v) return false;
+            o.image_w = atoi(v);
+        } else if (a == "--height") {
+            const char* v = need("--height");
+            if (!v) return false;
+            o.image_h = atoi(v);
+        } else if (a == "--steps") {
+            const char* v = need("--steps");
+            if (!v) return false;
+            o.image_steps = atoi(v);
         } else if (a == "-h" || a == "--help" || a == "help") {
             o.cmd = "help";
             return true;
@@ -260,8 +331,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
         } else if (o.cmd.empty()) {
             o.cmd = a;
         } else {
-            NYALA_LOG("error: unexpected argument: %s", a.c_str());
-            return false;
+            o.extra.push_back(a);
         }
     }
     return true;
@@ -820,6 +890,32 @@ int main(int argc, char** argv) {
     }
     if (o.cmd == "devices") return cmd_devices(o);
     if (o.cmd == "info") return cmd_info(o);
+    if (o.cmd == "pull") {
+        if (o.extra.size() != 1) {
+            NYALA_LOG("error: usage: nyala pull <recipe|hf://user/repo:QUANT|URL>");
+            return 2;
+        }
+        return cmd_pull(o.extra[0], o.models_dir);
+    }
+    if (o.cmd == "models") return cmd_models(o.models_dir, o.json);
+    if (o.cmd == "image" || o.cmd == "img") {
+        ImageCliOptions io;
+        io.recipe = o.model;
+        io.prompt = o.prompt;
+        io.negative = o.negative;
+        io.output = o.output_path;
+        io.init_image = o.init_image;
+        io.mask_image = o.mask_image;
+        io.width = o.image_w;
+        io.height = o.image_h;
+        io.steps = o.image_steps;
+        io.seed = (int) o.samp.seed;
+        io.cfg_scale = o.cfg_scale;
+        io.strength = o.strength;
+        io.models_dir = o.models_dir;
+        io.sd_dir = o.sd_dir;
+        return cmd_image(io);
+    }
 
     if (o.cmd == "serve") {
         if (o.model.empty()) {
@@ -847,6 +943,8 @@ int main(int argc, char** argv) {
         so.prefix_cache = o.prefix_cache;
         so.spec = o.spec;
         so.spec_min_match = o.spec_min_match;
+        so.models_dir = o.models_dir;
+        so.sd_dir = o.sd_dir;
         return serve_run(so);
     }
     if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {

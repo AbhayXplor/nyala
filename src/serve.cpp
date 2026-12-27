@@ -208,6 +208,7 @@ struct ServeState {
     // Single-entry prefix cache: exact token sequence whose KV rows are valid.
     bool kv_valid = false;
     std::vector<int> kv_tokens;
+    ImageManager img;  // managed sd-server subprocess (lazy start)
 };
 
 struct Reply {
@@ -221,10 +222,14 @@ static bool send_all(SOCKET fd, const std::string& data);
 static std::string reason(int status) {
     switch (status) {
         case 200: return "OK";
+        case 202: return "Accepted";
         case 400: return "Bad Request";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
+        case 410: return "Gone";
         case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
         default: return "Error";
     }
 }
@@ -422,12 +427,197 @@ static SamplerCfg sampler_from(const JVal* req, int& max_tokens, bool& bad_numbe
     return samp;
 }
 
+// Read a local image file path into a data URL; leave base64/data URLs as-is.
+static bool read_file_as_data_url(const std::string& path, std::string& out) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::string d;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) d.append(buf, n);
+    fclose(f);
+    out = "data:image/png;base64," + base64_encode(d);
+    return true;
+}
+
+static std::string image_input(const JVal* v) {
+    if (!v || v->type != JVal::STR || v->s.empty()) return "";
+    if (v->s.rfind("data:", 0) == 0) return v->s;
+    if (v->s.size() < 1024 && v->s.find('\n') == std::string::npos) {
+        std::string b64;
+        if (read_file_as_data_url(v->s, b64)) return b64;
+    }
+    return v->s;  // raw base64
+}
+
+static std::string job_json_lite(const ImageJob& j, const std::string& status_url) {
+    std::string s = "{\"id\":\"" + json_escape(j.id) + "\",\"object\":\"image.generation.job\",\"status\":\"" + json_escape(j.status) + "\"";
+    if (!status_url.empty()) s += ",\"status_url\":\"" + json_escape(status_url) + "\",\"cancel_url\":\"" + json_escape(status_url) + "/cancel\"";
+    return s + "}";
+}
+
+static Reply handle_image(ServeState& S, const std::string& path, const std::string& body) {
+    JVal req;
+    JParser p(body);
+    if (!p.parse(req) || req.type != JVal::OBJ) return make_error(400, "request body is not valid JSON");
+    const bool is_edit = (path == "/v1/images/edits");
+    const JVal* pr = req.get("prompt");
+    std::string prompt;
+    if (pr && pr->type == JVal::STR) prompt = pr->s;
+    else if (pr && pr->type == JVal::ARR && !pr->arr.empty() && pr->arr[0].type == JVal::STR) prompt = pr->arr[0].s;
+    if (prompt.empty()) return make_error(400, "prompt is required");
+
+    ImageRequest ir;
+    ir.prompt = prompt;
+    if (const JVal* v = req.get("negative_prompt"); v && v->type == JVal::STR) ir.negative_prompt = v->s;
+    if (const JVal* v = req.get("model")) {
+        if (v->type == JVal::STR) {
+            const std::string m = v->s;
+            // Ignore OpenAI names such as dall-e-3 / gpt-image-1: use the default image model.
+            if (image_recipe_known(m)) ir.recipe = m;
+            else if (!m.empty() && m.rfind("dall-e", 0) != 0 && m.rfind("gpt-image", 0) != 0) return make_error(400, "unknown image model '" + m + "'");
+        }
+    }
+    if (const JVal* v = req.get("n"); v && v->type == JVal::NUM) ir.batch = (int) v->n;
+    else if (const JVal* v2 = req.get("batch_count"); v2 && v2->type == JVal::NUM) ir.batch = (int) v2->n;
+    if (ir.batch < 1) ir.batch = 1;
+    if (ir.batch > 4) ir.batch = 4;
+    if (const JVal* v = req.get("size"); v && v->type == JVal::STR) {
+        int w = 0, h = 0;
+        if (sscanf(v->s.c_str(), "%dx%d", &w, &h) == 2) {
+            ir.width = w;
+            ir.height = h;
+        }
+    }
+    if (const JVal* v = req.get("width"); v && v->type == JVal::NUM) ir.width = (int) v->n;
+    if (const JVal* v = req.get("height"); v && v->type == JVal::NUM) ir.height = (int) v->n;
+    if (const JVal* v = req.get("steps"); v && v->type == JVal::NUM) ir.steps = (int) v->n;
+    else if (const JVal* v2 = req.get("num_inference_steps"); v2 && v2->type == JVal::NUM) ir.steps = (int) v2->n;
+    if (const JVal* v = req.get("cfg_scale"); v && v->type == JVal::NUM) ir.cfg_scale = (float) v->n;
+    else if (const JVal* v2 = req.get("guidance_scale"); v2 && v2->type == JVal::NUM) ir.cfg_scale = (float) v2->n;
+    if (const JVal* v = req.get("seed"); v && v->type == JVal::NUM) ir.seed = (int) v->n;
+    if (const JVal* v = req.get("strength"); v && v->type == JVal::NUM) ir.strength = (float) v->n;
+    if (ir.width < 0 || ir.height < 0 || ir.width > 4096 || ir.height > 4096) return make_error(400, "width and height must be 1..4096");
+    if (ir.steps < 0 || ir.steps > 1000) return make_error(400, "steps must be 1..1000");
+    if (const JVal* v = req.get("output_format"); v && v->type == JVal::STR) ir.output_format = v->s;
+    if (const JVal* v = req.get("response_format")) {
+        if (v->type == JVal::STR && v->s != "b64_json" && v->s != "url") return make_error(400, "response_format must be b64_json");
+    }
+    bool async = false;
+    if (const JVal* v = req.get("async"); v && v->type == JVal::BOOL) async = v->b;
+    if (const JVal* v2 = req.get("background"); v2 && v2->type == JVal::BOOL) async = v2->b;
+    ir.async = async;
+
+    std::string image_b64 = image_input(req.get("image"));
+    if (image_b64.empty()) {
+        if (const JVal* arr = req.get("images"); arr && arr->type == JVal::ARR && !arr->arr.empty()) image_b64 = image_input(&arr->arr[0]);
+    }
+    if (image_b64.empty()) image_b64 = image_input(req.get("init_image"));
+    std::string mask_b64 = image_input(req.get("mask"));
+    if (mask_b64.empty()) mask_b64 = image_input(req.get("mask_image"));
+    if (!mask_b64.empty()) {
+        // Inpainting: the input image is the init image and the mask selects the edited area.
+        if (image_b64.empty()) return make_error(400, "mask needs an input image");
+        ir.init_image = image_b64;
+        ir.mask_image = mask_b64;
+        if (ir.strength <= 0.0f) ir.strength = 0.75f;
+    } else if (!image_b64.empty()) {
+        if (is_edit) {
+            // Reference-image edit (FLUX.2 klein, Kontext-style models).
+            ir.ref_images.push_back(image_b64);
+        } else {
+            ir.init_image = image_b64;
+        }
+    } else if (is_edit) {
+        return make_error(400, "image is required (base64, data URL, or a local file path)");
+    }
+    if (const JVal* refs = req.get("ref_images"); refs && refs->type == JVal::ARR) {
+        for (const auto& rv : refs->arr) {
+            const std::string b = image_input(&rv);
+            if (!b.empty()) ir.ref_images.push_back(b);
+        }
+    }
+
+    ImageJob job;
+    std::string err;
+    const double t0 = now_ms();
+    if (!image_generate(S.img, ir, job, err)) return make_error(500, err);
+    const long long created = (long long) time(nullptr);
+    if (async) {
+        Reply r;
+        r.status = 202;
+        r.body = job_json_lite(job, "/v1/jobs/" + job.id);
+        r.body.pop_back();
+        r.body += ",\"created\":" + std::to_string(created) + ",\"model\":\"" + json_escape(job.recipe) + "\"}";
+        return r;
+    }
+    NYALA_LOG("[serve] image %s model=%s n=%d wall=%.1f s gen=%.1f s", is_edit ? "edit" : "generate", job.recipe.c_str(), (int) job.images_b64.size(), (now_ms() - t0) / 1000.0,
+              job.elapsed_ms / 1000.0);
+    Reply r;
+    char head[256];
+    snprintf(head, sizeof(head), "{\"created\":%lld,\"output_format\":\"%s\",\"model\":\"%s\",\"seconds\":%.2f,\"data\":[", created,
+             json_escape(job.output_format.empty() ? std::string("png") : job.output_format).c_str(), json_escape(job.recipe).c_str(), job.elapsed_ms / 1000.0);
+    std::string out = head;
+    for (size_t i = 0; i < job.images_b64.size(); ++i) {
+        if (i) out += ",";
+        std::string b = job.images_b64[i];
+        const size_t c = b.find("base64,");
+        if (c != std::string::npos) b = b.substr(c + 7);
+        out += "{\"b64_json\":\"";
+        out += b;  // base64 has no JSON special characters
+        out += "\"}";
+    }
+    out += "]}";
+    r.body = std::move(out);
+    return r;
+}
+
 static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method, const std::string& path, const std::string& body) {
     if (method == "GET" && path == "/health") return {200, "{\"status\":\"ok\"}"};
     if (method == "GET" && path == "/v1/models") {
         Reply r;
-        r.body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(S.model_id) + "\",\"object\":\"model\",\"owned_by\":\"nyala\"}]}";
+        r.body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(S.model_id) + "\",\"object\":\"model\",\"owned_by\":\"nyala\",\"modalities\":[\"text\"]}";
+        const std::string imgs = image_recipes_json(S.img.models_dir);
+        if (imgs.size() > 2) r.body += "," + imgs.substr(1, imgs.size() - 2);
+        r.body += "]}";
         return r;
+    }
+    if (method == "GET" && path == "/v1/system") {
+        Reply r;
+        const bool running = S.img.port > 0 || S.img.external;
+        std::string img_url;
+        if (running) {
+            const char* ext = getenv("NYALA_SD_URL");
+            img_url = (ext && *ext) ? std::string(ext) : "http://127.0.0.1:" + std::to_string(S.img.port);
+        }
+        r.body = "{\"version\":\"" + json_escape(version()) + "\",\"text_model\":\"" + json_escape(S.model_id) + "\",\"device\":\"" + json_escape(ggml_backend_dev_name(S.env.dev)) +
+                 "\",\"context\":" + std::to_string(S.eng.n_ctx) + ",\"models_dir\":\"" + json_escape(S.img.models_dir) + "\",\"image\":{\"running\":" + (running ? "true" : "false") +
+                 ",\"url\":\"" + json_escape(img_url) + "\",\"recipes\":" + image_recipes_json(S.img.models_dir) + "}}";
+        return r;
+    }
+    if (path.rfind("/v1/jobs/", 0) == 0) {
+        std::string id = path.substr(9);
+        bool cancel = false;
+        if (id.size() > 7 && id.substr(id.size() - 7) == "/cancel") {
+            cancel = true;
+            id = id.substr(0, id.size() - 7);
+        }
+        if (method == "POST" && cancel) {
+            std::string err;
+            if (!image_job_cancel(S.img, id, err)) return make_error(404, err);
+            return {200, "{\"id\":\"" + json_escape(id) + "\",\"cancel_requested\":true}"};
+        }
+        if (method == "GET" && !cancel) {
+            ImageJob job;
+            std::string err;
+            if (!image_job_get(S.img, id, job, err)) return make_error(404, err);
+            return {200, job.raw};
+        }
+        return make_error(405, "use GET /v1/jobs/<id> or POST /v1/jobs/<id>/cancel");
+    }
+    if (path == "/v1/images/generations" || path == "/v1/images/edits") {
+        if (method != "POST") return make_error(405, "use POST for " + path);
+        return handle_image(S, path, body);
     }
     if (path != "/v1/completions" && path != "/v1/chat/completions") return make_error(404, "unknown endpoint: " + path);
     if (method != "POST") return make_error(405, "use POST for " + path);
@@ -589,6 +779,8 @@ int serve_run(const ServeOptions& o) {
     S.prefix_cache = o.prefix_cache;
     S.spec = o.spec;
     S.spec_min_match = o.spec_min_match;
+    S.img.models_dir = o.models_dir;
+    S.img.sd_dir = o.sd_dir;
     const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
     if (!S.eng.init(S.model, S.env, ctx, err) || !S.eng.autotune(err)) {
         NYALA_LOG("error: %s", err.c_str());
@@ -635,7 +827,7 @@ int serve_run(const ServeOptions& o) {
     }
     NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
                ggml_backend_dev_name(S.env.dev), S.eng.n_ctx, (int) S.eng.flash_attn);
-    NYALA_LOG("[serve] endpoints: GET /health, GET /v1/models, POST /v1/completions, POST /v1/chat/completions (SSE when stream=true), prefix_cache=%d, spec=%d", (int) S.prefix_cache, S.spec);
+    NYALA_LOG("[serve] endpoints: GET /health, /v1/models, /v1/system, /v1/jobs/{id}; POST /v1/completions, /v1/chat/completions (SSE when stream=true), /v1/images/generations, /v1/images/edits; prefix_cache=%d, spec=%d", (int) S.prefix_cache, S.spec);
 
     for (;;) {
         SOCKET c = accept(srv, nullptr, nullptr);
@@ -646,7 +838,7 @@ int serve_run(const ServeOptions& o) {
         std::string data;
         char buf[8192];
         size_t hdr_end = std::string::npos;
-        while (data.size() < (16u << 20)) {
+        while (data.size() < (64u << 20)) {
             const int n = recv(c, buf, sizeof(buf), 0);
             if (n <= 0) break;
             data.append(buf, (size_t) n);

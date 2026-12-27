@@ -1,0 +1,193 @@
+# Image generation and editing
+
+Nyala serves text and image models from one binary, one model store and one
+HTTP API. Text inference runs in Nyala's own ggml engine. Image inference is
+delegated to [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
+(MIT), which Nyala starts and stops as a managed local subprocess
+(`sd-server.exe`). No stable-diffusion.cpp code is linked into Nyala. See
+[ATTRIBUTION.md](ATTRIBUTION.md).
+
+## Setup
+
+1. Put the stable-diffusion.cpp Windows CUDA runtime in `runtime/sd/`:
+
+   ```bash
+   mkdir -p runtime/sd
+   curl -L -o runtime/sd/sd-cuda.zip \
+     https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1352-400a530/sd-master-400a530-bin-win-cuda12-x64.zip
+   python -c "import zipfile; zipfile.ZipFile('runtime/sd/sd-cuda.zip').extractall('runtime/sd')"
+   ```
+
+   The CUDA runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`,
+   `cublasLt64_12.dll`) must be in `runtime/sd/` as well. Nyala's existing
+   `runtime/ggml/` copies work (hard link or copy them). `runtime/` is
+   gitignored; none of this is committed.
+
+2. Download an image model. Recipes place files under `models/sd/` in the
+   categories that stable-diffusion.cpp expects:
+
+   ```bash
+   bash scripts/nyala.sh pull flux2-klein-4b   # ~5 GiB, Apache-2.0 weights
+   bash scripts/nyala.sh models                # shows text models and image recipes
+   ```
+
+   `flux2-klein-4b` = `diffusion_models/flux-2-klein-4b-Q4_0.gguf` (2.29 GiB),
+   `text_encoders/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (2.33 GiB) and
+   `vae/flux2-vae.safetensors` (0.31 GiB). `z-image-turbo` is defined as a
+   second recipe (8 steps, CFG 1.0) and uses the same text encoder and layout.
+
+   Generic downloads work too:
+
+   ```bash
+   bash scripts/nyala.sh pull hf://unsloth/Qwen3-4B-GGUF:Q4_K_M
+   bash scripts/nyala.sh pull hf://unsloth/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf
+   bash scripts/nyala.sh pull https://example.com/model.gguf
+   ```
+
+## CLI
+
+```bash
+# text to image (1024x1024 by default for flux2-klein-4b, 4 steps)
+bash scripts/nyala.sh image --recipe flux2-klein-4b \
+    -p "a watercolor painting of a lighthouse on a cliff at sunrise" \
+    --seed 7 -o lighthouse.png
+
+# reference edit (FLUX.2 klein): keep the picture, change what the prompt says
+bash scripts/nyala.sh image --recipe flux2-klein-4b \
+    -p "make it a night scene with a full moon and glowing lighthouse beam" \
+    --image lighthouse.png -o lighthouse-night.png
+
+# inpainting (mask = white edits, black keeps)
+bash scripts/nyala.sh image --recipe flux2-klein-4b -p "a red boat" \
+    --image scene.png --mask mask.png --strength 0.75 -o inpainted.png
+```
+
+Options: `--width`, `--height`, `--steps`, `--cfg-scale`, `--negative`,
+`--seed`, `--image`, `--mask`, `--strength`, `-o/--output`, `--models-dir`
+(default `models`), `--sd-dir` (default `runtime/sd`).
+
+## Unified HTTP API
+
+Start the normal server with a text model:
+
+```bash
+bash scripts/nyala.sh --device cuda -c 4096 serve \
+    -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
+```
+
+The image backend starts lazily on the first image request (about 1 s, listening
+on a free localhost port). It stops when Nyala exits (Windows job object).
+If `NYALA_SD_URL` is set, Nyala uses that already running sd-server instead.
+
+### `GET /v1/models`
+
+Lists the text model and every image recipe whose files are present, e.g.
+
+```json
+{"object":"list","data":[
+  {"id":"Qwen3-0.6B-Q4_K_M.gguf","object":"model","owned_by":"nyala","modalities":["text"]},
+  {"id":"flux2-klein-4b","object":"model","owned_by":"nyala","modalities":["text","image"],"kind":"image","name":"FLUX.2 klein 4B","default_steps":4,"default_size":"1024x1024"}
+]}
+```
+
+### `GET /v1/system`
+
+Reports version, text model, device, context, models directory and image
+backend state (running, URL, installed recipes).
+
+### `POST /v1/images/generations`
+
+OpenAI-style body:
+
+```json
+{
+  "prompt": "a small ceramic teapot on a wooden table, studio photo",
+  "model": "flux2-klein-4b",
+  "size": "512x512",
+  "n": 1,
+  "seed": 5,
+  "steps": 4,
+  "cfg_scale": 1.0,
+  "negative_prompt": "",
+  "output_format": "png"
+}
+```
+
+* `size` (`WxH`) or `width` + `height`; recipe defaults apply when omitted.
+* `model` is optional; an unknown id returns 400. OpenAI names like `dall-e-3`
+  and `gpt-image-1` are accepted and mapped to the default image recipe.
+* `n` is 1..4 (`batch_count` also accepted).
+* `async: true` (or `background: true`) returns `202` at once:
+
+  ```json
+  {"id":"job_...","object":"image.generation.job","status":"queued",
+   "status_url":"/v1/jobs/job_...","cancel_url":"/v1/jobs/job_.../cancel","created":...,"model":"flux2-klein-4b"}
+  ```
+
+  Sync requests wait for the job and return
+  `{"created":...,"output_format":"png","model":"flux2-klein-4b","seconds":2.2,"data":[{"b64_json":"..."}]}`.
+
+### `POST /v1/images/edits`
+
+Same fields, plus an input image as base64, data URL or a local file path in
+`image` (or `images[0]`):
+
+* **Reference edit** (no mask): the image is sent as `ref_images`; FLUX.2 klein
+  follows the prompt while keeping the subject (e.g. "turn the teapot into
+  bright red porcelain").
+* **Inpaint** (`mask` present): the image is `init_image`, the mask is
+  `mask_image`, and `strength` defaults to 0.75 (white edits, black keeps).
+
+### Jobs
+
+* `GET /v1/jobs/{id}` returns the sd-server job JSON: `status`
+  (`queued|generating|completed|failed|cancelled`), `progress`, `result.images[]`
+  (`b64_json`), `error`, and timing (`created`, `started`, `completed` in ms).
+* `POST /v1/jobs/{id}/cancel` cancels a queued job or requests interruption of a
+  running one.
+
+## Model store and memory
+
+* Image files live in `models/sd/{diffusion_models,text_encoders,vae,outputs}`.
+* `nyala pull <recipe>` verifies file sizes and resumes partial downloads via
+  `curl -C -` (`.part` files).
+* The text model stays resident in VRAM. sd-server loads image components on
+  demand and keeps the last selected recipe loaded. On small GPUs, plan VRAM
+  for both models; a 0.6B-4B text model plus FLUX.2 klein 4B Q4 fits in 8 GB.
+* Both share one API and one process lifetime. While a synchronous completion
+  or image request is running, the single-threaded HTTP loop serves no other
+  request (see issue #18).
+
+## Measured on the RTX 4060 Laptop (8 GB), Dec 27 2026
+
+| Work | Settings | Time |
+| --- | --- | --- |
+| `nyala image` cold (starts sd-server) | FLUX.2 klein 4B Q4_0, 512x512, 4 steps | 4.7 s generate (direct API probe) |
+| `nyala image` cold | FLUX.2 klein 4B Q4_0, 1024x1024, 4 steps | 9.37 s generate, 10.02 s wall |
+| `nyala image` reference edit | 1024x1024, 4 steps | 17.08 s generate, 17.86 s wall |
+| `POST /v1/images/generations` (first, loads model) | 512x512, 4 steps | 4.9 s |
+| `POST /v1/images/generations` (warm) | 512x512, 4 steps | 2.2 s |
+| `POST /v1/images/edits` (warm reference edit) | 512x512 | 3.7 s |
+| `POST /v1/images/edits` with `mask` (inpaint) | 512x512, strength 0.75 | 2.3 s |
+| `tests/image_api.py` | 10 checks (text + image + edit + jobs + errors) | 10/10 pass |
+
+Quality spot checks: the watercolor lighthouse and the studio teapot keep
+coherent composition and text-prompt fidelity at 4 steps. The reference edit
+changed the teapot to red porcelain and the lighthouse scene to night with a
+moon while keeping the composition. The masked edit placed a sunflower in a
+glass vase inside the teapot while keeping the unmasked area.
+
+These are single-machine measurements, not a fair engine shootout. A fair
+image-engine comparison (same weights, same steps, wall time and peak VRAM vs
+sd.cpp CLI, ComfyUI and other engines) is still open; see issue #45.
+
+## Limits
+
+* Video generation is out of scope.
+* Windows only in this build (sd-server is launched with `CreateProcess`).
+* Only recipes validated here are listed; the full sd.cpp catalog (108
+  recipes) is not exposed yet.
+* The single-connection HTTP server blocks other requests while one runs.
+* `response_format: "url"` is not supported; images return as base64.
+* sd-server model errors (missing component, OOM) come back as HTTP 500 with the
+  upstream message.
