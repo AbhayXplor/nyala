@@ -504,6 +504,13 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
     const int spec_M = spec_max + 1;
     const int spec_match = std::max(1, o.spec_min_match);
     int spec_drafts = 0, spec_accepted = 0, spec_steps = 0;
+    int ngram_drafts = 0, draft_drafts = 0;
+    // Adaptive draft length for the draft model: starts at 2, grows by one
+    // when every draft is accepted, shrinks by one after a full rejection,
+    // and stays in [1, spec_max]. Draft tokens cost target-decode-like time on
+    // the draft engine, so a small K is best when acceptance is moderate.
+    int draft_k = std::min(spec_max, 2);
+    int draft_full_streak = 0;
     std::vector<float> row_logits;
 
     int generated = 0;
@@ -523,15 +530,37 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
         if (L.eng.n_past >= L.eng.n_ctx) break;
         const double td = now_ms();
         if (use_spec && L.eng.n_past + spec_M <= L.eng.n_ctx) {
-            std::vector<int> drafts;
-            if (draft) {
-                // Draft-model proposals: greedily decode up to spec_max tokens
+            std::vector<int> drafts = ngram_draft(history, spec_max, spec_match);
+            bool from_draft_model = false;
+            if (drafts.empty() && draft) {
+                // Hybrid drafter: n-gram first (free), draft model when there is
+                // no n-gram match. The draft engine may be behind the target
+                // after n-gram steps; evaluate the missing committed tokens in
+                // one batch so its KV cache is in sync.
+                while (draft->eng.n_past < L.eng.n_past) {
+                    std::vector<int> catchup;
+                    for (int p = draft->eng.n_past; p < L.eng.n_past; ++p) {
+                        if (p < 0 || p >= (int) history.size()) break;
+                        catchup.push_back(history[(size_t) p]);
+                    }
+                    if (catchup.empty()) break;
+                    std::vector<float> dlogits;
+                    if (!draft->eng.eval(catchup, dlogits, err)) {
+                        NYALA_LOG("[spec] draft catch-up failed (%s); disabling draft model", err.c_str());
+                        draft = nullptr;
+                        break;
+                    }
+                }
+            }
+            if (drafts.empty() && draft) {
+                // Draft-model proposals: greedily decode up to draft_k tokens
                 // from the draft engine, starting with the pending target token.
-                drafts.reserve((size_t) spec_max);
+                from_draft_model = true;
+                drafts.reserve((size_t) draft_k);
                 std::vector<float> dlogits;
                 int pending = next;
                 bool dok = true;
-                for (int i = 0; i < spec_max; ++i) {
+                for (int i = 0; i < draft_k; ++i) {
                     if (draft->eng.n_past >= draft->eng.n_ctx) {
                         dok = false;
                         break;
@@ -550,9 +579,9 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
                     drafts.clear();
                     use_spec = false;
                 }
-            } else {
-                drafts = ngram_draft(history, spec_max, spec_match);
             }
+            if (from_draft_model) draft_drafts += (int) drafts.size();
+            else if (!drafts.empty()) ngram_drafts += (int) drafts.size();
             if (!drafts.empty()) {
                 std::vector<int> batch;
                 batch.reserve((size_t) spec_M);
@@ -581,7 +610,7 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
                 }
                 const int bonus = argmax_logits(row_logits.data(), (int) row_logits.size());
                 L.eng.n_past = base_past + 1 + acc;
-                if (draft) {
+                if (from_draft_model && draft) {
                     // The draft engine evaluated `next` and the first K-1 drafts.
                     // Rewind it to the committed length; when all K drafts were
                     // accepted, evaluate the last accepted draft so its KV row is
@@ -596,6 +625,17 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
                         }
                     }
                     if (draft) draft->eng.n_past = base_past + 1 + acc;
+                    // Adaptive draft length: grow after a clean sweep, shrink
+                    // after a full reject.
+                    if (acc == draft_k) {
+                        if (++draft_full_streak >= 2 && draft_k < spec_max) {
+                            draft_k++;
+                            draft_full_streak = 0;
+                        }
+                    } else {
+                        draft_full_streak = 0;
+                        if (acc == 0 && draft_k > 1) draft_k--;
+                    }
                 }
                 spec_drafts += (int) drafts.size();
                 spec_accepted += acc;
@@ -654,7 +694,7 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
     }
     if (use_spec && spec_steps > 0 && generated > 1 && st.decode_steps > generated - 1) st.decode_steps = generated - 1;
     if (use_spec && spec_steps > 0) {
-        NYALA_LOG("[spec] drafts=%d accepted=%d steps=%d accept=%.3f", spec_drafts, spec_accepted, spec_steps, spec_drafts ? (double) spec_accepted / spec_drafts : 0.0);
+        NYALA_LOG("[spec] drafts=%d accepted=%d steps=%d accept=%.3f ngram_drafts=%d draft_drafts=%d draft_k=%d", spec_drafts, spec_accepted, spec_steps, spec_drafts ? (double) spec_accepted / spec_drafts : 0.0, ngram_drafts, draft_drafts, draft_k);
     }
     st.n_gen = generated;
     if (!bench_mode) {

@@ -315,6 +315,27 @@ of the sun". A draft model with a different vocabulary (Llama-3.2-1B vs Qwen3)
 is rejected with `error: --spec-model must use the same vocabulary as the
 target model`.
 
+Hybrid drafter and adaptive draft length (same target/draft, CUDA, bench -n 96;
+see PR #39). The n-gram drafter is tried first; the draft model runs only when
+no n-gram match exists. Draft length K starts at 2, grows after two
+full-accept steps, shrinks after a full reject, and is capped by `--spec N`:
+
+| prompt | flags | tg tok/s | notes |
+|---|---|---:|---|
+| repeated code (3x) | `--spec 8` | 562.3 | n-gram only |
+| repeated code (3x) | `--spec 8 --spec-model Q4` | 583.2 | hybrid: 88/88 accepted, 0 draft-model proposals; was 127.0 draft-only |
+| repeated code (3x) | `--spec 4 --spec-model Q4` | 349.8 | hybrid: 76/76 accepted |
+| prose | `--spec 2 --spec-model Q8` | 97.4-98.1 | same as fixed K=2 (99.0) |
+| prose | `--spec 6 --spec-model Q8` | 94.5-95.2 | fixed K=6 was 77.5 (+22%) |
+| prose | `--spec 6 --spec-model Q4` | 96.4-96.9 | fixed K=6 was 79.8 (+21%) |
+| prose | `--spec 8 --spec-model Q4` | 87.7-91.1 | draft_k settled at 4 |
+
+48-token greedy text on the repeated-code prompt is exact between target-only
+and hybrid runs. The adaptive policy makes a large `--spec N` safe: with the
+Q4 draft it lands near 95-97 tok/s at `--spec 6` instead of losing 17% with a
+fixed K=6. `tests/spec_decode.py` PASS (18 checks, log
+`logs/spec_decode_hybrid.log`).
+
 Implementation: `main.cpp` loads the draft into a second `Loaded`/`Engine`
 (all layers on the same device when it fits, else CPU), checks token-for-token
 vocabulary equality, prefills the prompt on the draft (outside target prefill

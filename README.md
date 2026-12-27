@@ -230,12 +230,18 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
   structured or copy-heavy text and is a no-op on fresh prose where no n-gram
   match exists. It is greedy-only (sampled runs ignore it).
 * **Draft-model speculation (`--spec-model PATH`):** with `--spec N` and a
-  greedy CLI run, a second small model with the same vocabulary proposes the N
-  drafts greedily; the target verifies them with the same batch graph. The
-  draft engine mirrors the target's committed tokens (rewinds on rejection and
-  evaluates the last accepted draft when all are accepted). The vocabulary must
-  match token for token, and the draft model loads on the same device when it
-  fits, else on CPU. `serve` still uses the n-gram drafter only.
+  greedy CLI run, a second small model with the same vocabulary proposes
+  drafts greedily; the target verifies them with the same batch graph. It is
+  hybrid: the n-gram drafter is tried first (free, no draft-model work), and
+  the draft model is used only when there is no n-gram match. When the n-gram
+  path has run, the draft engine catches up on the committed tokens in one
+  batch before it proposes again. The draft length is adaptive: it starts at 2,
+  grows by one after two full-accept steps, shrinks after a full reject, and
+  stays in [1, `--spec N`]. The draft engine mirrors the target's committed
+  tokens (rewinds on rejection and evaluates the last accepted draft when all
+  are accepted). The vocabulary must match token for token, and the draft model
+  loads on the same device when it fits, else on CPU. `serve` still uses the
+  n-gram drafter only.
 * **Persistent graphs:** a single-token decode graph is built once per KV bucket
   and reused across steps, so the CUDA backend captures and replays it as a CUDA
   graph. A prefill graph is reused while `(n_tokens, bucket)` stays the same.
@@ -300,12 +306,14 @@ llama.cpp exactly on CUDA. Bench pp256/tg64: nyala CUDA 3533 / 76.5 tok/s vs
 llama-bench 2657 / 78.4 (1.33x prefill, 0.98x decode); CPU 95.5 / 15.1 vs
 98.4 / 16.7 (0.97x / 0.90x).
 
-Draft-model speculation (CUDA, Qwen3-4B target, prose prompt, bench -n 96):
-Qwen3-0.6B Q8_0 draft with `--spec 2` raises decode from 74.5-76.5 to
-98.4-99.0 tok/s (1.29-1.33x, 0.567 acceptance); Qwen3-0.6B Q4_K_M draft with
-`--spec 4` gives 90.5 tok/s on prose (1.18x, 0.35 acceptance) and 127.0 tok/s
-on a repeated code prompt (1.66x, 0.516 acceptance, exact 48-token text). On
-CPU a draft model helps little (K=3: 16.6 -> 18.5 tok/s; K=2 was slower).
+Speculation with a draft model (CUDA, Qwen3-4B target, bench -n 96): on a
+prose prompt, the hybrid drafter with Qwen3-0.6B Q8_0 draft gives 95-98 tok/s
+(1.24-1.29x over 75-77 tok/s) at any `--spec N` from 2 to 6 (adaptive draft
+length); the Q4_K_M draft with `--spec 6` gives 96-97 tok/s (was 79.8 with a
+fixed K=6). On a repeated code prompt the n-gram drafter takes over: with the
+Q4 draft and `--spec 8`, decode rises from 76.5 to 583 tok/s (7.6x, all 88
+drafts accepted, exact text) vs 127 tok/s for draft-only speculation. On CPU a
+draft model helps little (K=3: 16.6 -> 18.5 tok/s; K=2 was slower).
 
 Larger model on the 8 GB card (`--fit`, Qwen3-30B-A3B-Instruct-2507 Q4_K_M,
 17.7 GiB weights, pp256/tg64): the planner puts 49/49 layers on the GPU with
