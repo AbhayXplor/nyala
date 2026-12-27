@@ -29,6 +29,8 @@ const char* arch_name(Arch a) {
         case Arch::QWEN3_MOE: return "qwen3moe";
         case Arch::GEMMA3: return "gemma3";
         case Arch::OPENAI_MOE: return "gpt-oss";
+        case Arch::GEMMA2: return "gemma2";
+        case Arch::OLMO2: return "olmo2";
         default: return "unknown";
     }
 }
@@ -180,20 +182,24 @@ bool model_validate(const Model& m, std::string& err) {
 
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         const int i = (int) il;
-        if (!need_blk(i, "attn_norm.weight", hp.n_embd, -1, -1)) return false;
+        if (hp.f_attn_norm && !need_blk(i, "attn_norm.weight", hp.n_embd, -1, -1)) return false;
         if (!need_blk(i, "attn_q.weight", hp.n_embd, qdim, -1)) return false;
         if (!need_blk(i, "attn_k.weight", hp.n_embd, kdim, -1)) return false;
         if (!need_blk(i, "attn_v.weight", hp.n_embd, vdim, -1)) return false;
         if (!need_blk(i, "attn_output.weight", qdim, hp.n_embd, -1)) return false;
-        if (hp.arch != Arch::OPENAI_MOE && !need_blk(i, "ffn_norm.weight", hp.n_embd, -1, -1)) return false;
-        if (hp.arch == Arch::QWEN3 || hp.arch == Arch::QWEN3_MOE || hp.arch == Arch::GEMMA3) {
+        // gpt-oss uses post_attention_norm as the FFN pre-norm; olmo2 has no
+        // pre-FFN norm (its FFN input is the post-norm residual).
+        if (hp.arch != Arch::OPENAI_MOE && hp.arch != Arch::OLMO2 && !need_blk(i, "ffn_norm.weight", hp.n_embd, -1, -1)) return false;
+        if (hp.f_qk_norm) {
             if (!need_blk(i, "attn_q_norm.weight", hp.head_dim, -1, -1)) return false;
             if (!need_blk(i, "attn_k_norm.weight", hp.head_dim, -1, -1)) return false;
         }
-        if (hp.arch == Arch::GEMMA3) {
-            if (!need_blk(i, "post_attention_norm.weight", hp.n_embd, -1, -1)) return false;
-            if (!need_blk(i, "post_ffw_norm.weight", hp.n_embd, -1, -1)) return false;
+        if (hp.f_qk_norm_full) {
+            if (!need_blk(i, "attn_q_norm.weight", hp.n_embd, -1, -1)) return false;
+            if (!need_blk(i, "attn_k_norm.weight", kdim, -1, -1)) return false;
         }
+        if (hp.f_post_attn_norm && hp.arch != Arch::OPENAI_MOE && !need_blk(i, "post_attention_norm.weight", hp.n_embd, -1, -1)) return false;
+        if (hp.f_post_ffn_norm && !need_blk(i, "post_ffw_norm.weight", hp.n_embd, -1, -1)) return false;
         if (hp.arch == Arch::OPENAI_MOE) {
             if (!need_blk(i, "post_attention_norm.weight", hp.n_embd, -1, -1)) return false;
             if (!need_blk(i, "attn_sinks.weight", hp.n_head, -1, -1)) return false;
@@ -320,6 +326,10 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
     } else if (hp.arch_str == "gpt-oss" || hp.arch_str == "gptoss") {
         hp.arch = Arch::OPENAI_MOE;
         hp.arch_str = "gpt-oss";
+    } else if (hp.arch_str == "gemma2") {
+        hp.arch = Arch::GEMMA2;
+    } else if (hp.arch_str == "olmo2") {
+        hp.arch = Arch::OLMO2;
     } else {
         err = "unsupported architecture '" + hp.arch_str + "'";
         cleanup(false);
@@ -344,6 +354,7 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
 
     if (hp.arch == Arch::QWEN3 || hp.arch == Arch::QWEN2 || hp.arch == Arch::QWEN3_MOE) {
         hp.rope_type = GGML_ROPE_TYPE_NEOX;
+        if (hp.arch == Arch::QWEN3 || hp.arch == Arch::QWEN3_MOE) hp.f_qk_norm = true;
     } else if (hp.arch == Arch::LLAMA) {
         hp.rope_type = GGML_ROPE_TYPE_NORMAL;
     } else if (hp.arch == Arch::GRANITE_MOE) {
@@ -384,9 +395,48 @@ bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& er
         }
     }
 
+    if (hp.arch == Arch::GEMMA2) {
+        // Gemma 2: GeGLU, sandwich norms, logit softcaps, sliding window on
+        // local layers (pattern 2 when the key is absent: even layers local).
+        hp.rope_type = GGML_ROPE_TYPE_NEOX;
+        hp.embedding_scale = std::sqrt((float) hp.n_embd);
+        hp.f_geglu = true;
+        hp.f_post_attn_norm = true;
+        hp.f_post_ffn_norm = true;
+        hp.swa_window = kr.u32(key("attention.sliding_window").c_str(), 0);
+        hp.swa_pattern = kr.u32(key("attention.sliding_window_pattern").c_str(), 2);
+        if (hp.swa_pattern < 2) hp.swa_pattern = 2;
+        if (hp.swa_window == 0) hp.swa_pattern = 0;
+        hp.rope_freq_base_swa = kr.f32(key("rope.freq_base_swa").c_str(), hp.rope_freq_base);
+        hp.attn_logit_softcap = kr.f32(key("attn_logit_softcapping").c_str(), 0.0f);
+        hp.final_logit_softcap = kr.f32(key("final_logit_softcapping").c_str(), 0.0f);
+        // Gemma 2 uses 1/sqrt(embd/heads) for 27B (46 layers), head_dim otherwise.
+        hp.attn_scale = hp.n_layer == 46 ? 1.0f / std::sqrt((float) hp.n_embd / (float) hp.n_head) : 1.0f / std::sqrt((float) hp.head_dim);
+    }
+
+    if (hp.arch == Arch::OLMO2) {
+        // OLMo 2: RMS norm on the full Q/K vectors, post norms on the sublayer
+        // outputs, no pre-FFN norm, SwiGLU, RoPE NEOX; optional sliding window
+        // (pattern 4 when the key is absent).
+        hp.rope_type = GGML_ROPE_TYPE_NEOX;
+        hp.f_attn_norm = false;
+        hp.f_qk_norm_full = true;
+        hp.f_post_attn_norm = true;
+        hp.f_post_ffn_norm = true;
+        hp.swa_window = kr.u32(key("attention.sliding_window").c_str(), 0);
+        hp.swa_pattern = kr.u32(key("attention.sliding_window_pattern").c_str(), 4);
+        if (hp.swa_pattern < 2) hp.swa_pattern = 4;
+        if (hp.swa_window == 0) hp.swa_pattern = 0;
+        hp.rope_freq_base_swa = kr.f32(key("rope.freq_base_swa").c_str(), hp.rope_freq_base);
+    }
+
     if (hp.arch == Arch::GEMMA3) {
         hp.rope_type = GGML_ROPE_TYPE_NEOX;
         hp.embedding_scale = std::sqrt((float) hp.n_embd);
+        hp.f_qk_norm = true;
+        hp.f_geglu = true;
+        hp.f_post_attn_norm = true;
+        hp.f_post_ffn_norm = true;
         hp.swa_window = kr.u32(key("attention.sliding_window").c_str(), 0);
         hp.swa_pattern = kr.u32(key("attention.sliding_window_pattern").c_str(), 6);
         if (hp.swa_pattern < 2) hp.swa_pattern = 6;
@@ -798,8 +848,9 @@ bool model_fit_plan(const std::string& path, const GgmlEnv& env, const FitOption
     // Gemma 3 sliding-window pattern: local layers need only a ring cache.
     const uint32_t swa_window = kr.u32(key("attention.sliding_window").c_str(), 0);
     const bool is_gpt_oss = (arch == "gpt-oss" || arch == "gptoss");
-    uint32_t swa_pattern = is_gpt_oss ? 2 : kr.u32(key("attention.sliding_window_pattern").c_str(), 6);
-    if (swa_pattern < 2) swa_pattern = 6;
+    const uint32_t def_pattern = is_gpt_oss ? 2 : (arch == "gemma2" ? 2 : (arch == "olmo2" ? 4 : 6));
+    uint32_t swa_pattern = kr.u32(key("attention.sliding_window_pattern").c_str(), def_pattern);
+    if (swa_pattern < 2) swa_pattern = def_pattern;
     if (swa_window == 0) swa_pattern = 0;
     if (n_layer == 0 || n_embd == 0 || head_dim == 0 || head_dim_v == 0) {
         err = "incomplete hyper-parameters in GGUF metadata";

@@ -210,6 +210,11 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     if (ggml_tensor* bq = m.blk(il, "attn_q.bias")) q = ggml_add(ctx, q, bq);
     if (ggml_tensor* bk = m.blk(il, "attn_k.bias")) k = ggml_add(ctx, k, bk);
     if (ggml_tensor* bv = m.blk(il, "attn_v.bias")) v = ggml_add(ctx, v, bv);
+    // OLMo 2: RMS norm over the whole Q/K projection before splitting into heads.
+    if (hp.f_qk_norm_full) {
+        q = rms_w(ctx, q, m.blk(il, "attn_q_norm.weight"), hp.rms_eps);
+        k = rms_w(ctx, k, m.blk(il, "attn_k_norm.weight"), hp.rms_eps);
+    }
 
     q = ggml_reshape_3d(ctx, q, hd, n_head, n_tokens);
     k = ggml_reshape_3d(ctx, k, hd, n_kv_heads, n_tokens);
@@ -284,7 +289,7 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     ggml_tensor* o = nullptr;
     if (b.e->flash_attn) {
         // Flash attention: q [hd, n_tokens, n_head], k/v [hd, n_kv, kv_heads], mask F16 [n_kv, n_tokens].
-        ggml_tensor* fa = ggml_flash_attn_ext(ctx, qp, kall, vall, amask, hp.kq_scale(), 0.0f, 0.0f);
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, qp, kall, vall, amask, hp.kq_scale(), 0.0f, hp.attn_logit_softcap);
         ggml_flash_attn_ext_set_n_kv_max(fa, (int32_t) n_kv);
         if (sinks) ggml_flash_attn_ext_add_sinks(fa, sinks);
         ggml_prec_set_acc(fa, GGML_PREC_F32);
@@ -292,7 +297,16 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     } else {
         ggml_tensor* kq = ggml_mul_mat(ctx, kall, qp);  // [n_kv, n_tokens, n_head], GQA broadcast over head groups
         ggml_prec_set_acc(kq, GGML_PREC_F32);           // attention scores need F32 range (matches llama.cpp)
-        kq = ggml_soft_max_ext(ctx, kq, amask, hp.kq_scale(), 0.0f);
+        if (hp.attn_logit_softcap > 0.0f) {
+            // Gemma 2: cap * tanh(scale * qk / cap), then plain softmax.
+            const float cap = hp.attn_logit_softcap;
+            kq = ggml_scale(ctx, kq, hp.kq_scale() / cap);
+            kq = ggml_tanh(ctx, kq);
+            kq = ggml_scale(ctx, kq, cap);
+            kq = ggml_soft_max_ext(ctx, kq, amask, 1.0f, 0.0f);
+        } else {
+            kq = ggml_soft_max_ext(ctx, kq, amask, hp.kq_scale(), 0.0f);
+        }
         if (sinks) ggml_soft_max_add_sinks(kq, sinks);
 
         ggml_tensor* vt = ggml_cont(ctx, ggml_transpose(ctx, vall));  // [n_kv, hdv, kv_heads]
@@ -350,65 +364,47 @@ static ggml_tensor* build_moe(BuildCtx& b, int il, ggml_tensor* x, uint32_t n_ex
     return out;
 }
 
-static ggml_tensor* build_layer_qwen3(BuildCtx& b, int il, ggml_tensor* cur) {
+// Generic layer driven by HParams feature flags. Covers dense models (llama,
+// qwen2, qwen3, gemma2, gemma3, olmo2) and softmax-routed MoE models (granite,
+// qwen3moe): QK norm, post-attention/post-FFN norms, GeGLU/SwiGLU, MoE plus
+// optional shared expert, and Granite residual scaling. gpt-oss keeps its own
+// builder (attention sinks, swiglu_oai, biased top-k router).
+static ggml_tensor* build_layer_generic(BuildCtx& b, int il, ggml_tensor* cur) {
     const HParams& hp = b.m->hp;
     ggml_context* ctx = b.ctx;
     const Model& m = *b.m;
 
     ggml_tensor* inpSA = cur;
-    ggml_tensor* x = rms_w(ctx, cur, m.blk(il, "attn_norm.weight"), hp.rms_eps);
-    ggml_tensor* attn = build_attention(b, il, x, true);
+    ggml_tensor* x = hp.f_attn_norm ? rms_w(ctx, cur, m.blk(il, "attn_norm.weight"), hp.rms_eps) : cur;
+    ggml_tensor* attn = build_attention(b, il, x, hp.f_qk_norm);
+    if (hp.f_post_attn_norm) attn = rms_w(ctx, attn, m.blk(il, "post_attention_norm.weight"), hp.rms_eps);
+    if (hp.residual_scale != 0.0f) attn = ggml_scale(ctx, attn, hp.residual_scale);
     ggml_tensor* ffn_inp = ggml_add(ctx, attn, inpSA);
 
-    x = rms_w(ctx, ffn_inp, m.blk(il, "ffn_norm.weight"), hp.rms_eps);
-    ggml_tensor* gate = ggml_mul_mat(ctx, m.blk(il, "ffn_gate.weight"), x);
-    ggml_tensor* up = ggml_mul_mat(ctx, m.blk(il, "ffn_up.weight"), x);
-    ggml_tensor* h = ggml_swiglu_split(ctx, gate, up);
-    ggml_tensor* down = ggml_mul_mat(ctx, m.blk(il, "ffn_down.weight"), h);
-    return ggml_add(ctx, down, ffn_inp);
-}
-
-// Dense layer for llama and qwen2: attention without Q/K norms, optional
-// attention biases, SwiGLU FFN. (Qwen3 is the same plus Q/K norms.)
-static ggml_tensor* build_layer_dense(BuildCtx& b, int il, ggml_tensor* cur) {
-    const HParams& hp = b.m->hp;
-    ggml_context* ctx = b.ctx;
-    const Model& m = *b.m;
-
-    ggml_tensor* inpSA = cur;
-    ggml_tensor* x = rms_w(ctx, cur, m.blk(il, "attn_norm.weight"), hp.rms_eps);
-    ggml_tensor* attn = build_attention(b, il, x, false);
-    ggml_tensor* ffn_inp = ggml_add(ctx, attn, inpSA);
-
-    x = rms_w(ctx, ffn_inp, m.blk(il, "ffn_norm.weight"), hp.rms_eps);
-    ggml_tensor* gate = ggml_mul_mat(ctx, m.blk(il, "ffn_gate.weight"), x);
-    ggml_tensor* up = ggml_mul_mat(ctx, m.blk(il, "ffn_up.weight"), x);
-    ggml_tensor* h = ggml_swiglu_split(ctx, gate, up);
-    ggml_tensor* down = ggml_mul_mat(ctx, m.blk(il, "ffn_down.weight"), h);
-    return ggml_add(ctx, down, ffn_inp);
-}
-
-// Gemma 3 layer: Q/K norm, sandwich norms (post-attention and post-FFW norm
-// before each residual add), tanh-approximated GeGLU FFN, and sliding-window
-// attention on the local layers (window mask + per-layer RoPE base).
-static ggml_tensor* build_layer_gemma3(BuildCtx& b, int il, ggml_tensor* cur) {
-    const HParams& hp = b.m->hp;
-    ggml_context* ctx = b.ctx;
-    const Model& m = *b.m;
-
-    ggml_tensor* inpSA = cur;
-    ggml_tensor* x = rms_w(ctx, cur, m.blk(il, "attn_norm.weight"), hp.rms_eps);
-    ggml_tensor* attn = build_attention(b, il, x, true);
-    attn = rms_w(ctx, attn, m.blk(il, "post_attention_norm.weight"), hp.rms_eps);
-    ggml_tensor* ffn_inp = ggml_add(ctx, attn, inpSA);
-
-    x = rms_w(ctx, ffn_inp, m.blk(il, "ffn_norm.weight"), hp.rms_eps);
-    ggml_tensor* gate = ggml_mul_mat(ctx, m.blk(il, "ffn_gate.weight"), x);
-    ggml_tensor* up = ggml_mul_mat(ctx, m.blk(il, "ffn_up.weight"), x);
-    ggml_tensor* h = ggml_geglu_split(ctx, gate, up);
-    ggml_tensor* down = ggml_mul_mat(ctx, m.blk(il, "ffn_down.weight"), h);
-    down = rms_w(ctx, down, m.blk(il, "post_ffw_norm.weight"), hp.rms_eps);
-    return ggml_add(ctx, down, ffn_inp);
+    ggml_tensor* ffn = nullptr;
+    if (hp.n_expert > 0) {
+        x = rms_w(ctx, ffn_inp, m.blk(il, "ffn_norm.weight"), hp.rms_eps);
+        ffn = build_moe(b, il, x, hp.n_expert, hp.n_expert_used);
+        if (hp.n_ff_shexp > 0) {
+            // Granite MoE shared expert (dense SwiGLU).
+            ggml_tensor* sg = ggml_mul_mat(ctx, m.blk(il, "ffn_gate_shexp.weight"), x);
+            ggml_tensor* su = ggml_mul_mat(ctx, m.blk(il, "ffn_up_shexp.weight"), x);
+            ggml_tensor* sh = ggml_swiglu_split(ctx, sg, su);
+            ggml_tensor* sd = ggml_mul_mat(ctx, m.blk(il, "ffn_down_shexp.weight"), sh);
+            ffn = ggml_add(ctx, ffn, sd);
+        }
+        if (hp.residual_scale != 0.0f) ffn = ggml_scale(ctx, ffn, hp.residual_scale);
+    } else {
+        // olmo2 has no pre-FFN norm: the FFN reads the post-norm residual.
+        if (ggml_tensor* fn = m.blk(il, "ffn_norm.weight")) x = rms_w(ctx, ffn_inp, fn, hp.rms_eps);
+        else x = ffn_inp;
+        ggml_tensor* gate = ggml_mul_mat(ctx, m.blk(il, "ffn_gate.weight"), x);
+        ggml_tensor* up = ggml_mul_mat(ctx, m.blk(il, "ffn_up.weight"), x);
+        ggml_tensor* h = hp.f_geglu ? ggml_geglu_split(ctx, gate, up) : ggml_swiglu_split(ctx, gate, up);
+        ffn = ggml_mul_mat(ctx, m.blk(il, "ffn_down.weight"), h);
+        if (hp.f_post_ffn_norm) ffn = rms_w(ctx, ffn, m.blk(il, "post_ffw_norm.weight"), hp.rms_eps);
+    }
+    return ggml_add(ctx, ffn, ffn_inp);
 }
 
 // GPT-OSS layer: RMSNorm, GQA with biases and attention sinks (even layers
@@ -458,31 +454,6 @@ static ggml_tensor* build_layer_openai_moe(BuildCtx& b, int il, ggml_tensor* cur
     return ggml_add(ctx, out, ffn_inp);
 }
 
-static ggml_tensor* build_layer_granite_moe(BuildCtx& b, int il, ggml_tensor* cur) {
-    const HParams& hp = b.m->hp;
-    ggml_context* ctx = b.ctx;
-    const Model& m = *b.m;
-
-    ggml_tensor* inpSA = cur;
-    ggml_tensor* x = rms_w(ctx, cur, m.blk(il, "attn_norm.weight"), hp.rms_eps);
-    ggml_tensor* attn = build_attention(b, il, x, hp.arch == Arch::QWEN3_MOE);
-    if (hp.residual_scale != 0.0f) attn = ggml_scale(ctx, attn, hp.residual_scale);
-    ggml_tensor* ffn_inp = ggml_add(ctx, attn, inpSA);
-
-    x = rms_w(ctx, ffn_inp, m.blk(il, "ffn_norm.weight"), hp.rms_eps);
-    ggml_tensor* moe = build_moe(b, il, x, hp.n_expert, hp.n_expert_used);
-    if (hp.n_ff_shexp > 0) {
-        // Granite MoE shared expert (dense SwiGLU) - optional, used by larger Granite MoE variants.
-        ggml_tensor* sg = ggml_mul_mat(ctx, m.blk(il, "ffn_gate_shexp.weight"), x);
-        ggml_tensor* su = ggml_mul_mat(ctx, m.blk(il, "ffn_up_shexp.weight"), x);
-        ggml_tensor* sh = ggml_swiglu_split(ctx, sg, su);
-        ggml_tensor* sd = ggml_mul_mat(ctx, m.blk(il, "ffn_down_shexp.weight"), sh);
-        moe = ggml_add(ctx, moe, sd);
-    }
-    if (hp.residual_scale != 0.0f) moe = ggml_scale(ctx, moe, hp.residual_scale);
-    return ggml_add(ctx, moe, ffn_inp);
-}
-
 // Builds the whole model graph. Returns the logits tensor [n_vocab, 1].
 // `bucket` is the padded KV view width; positions >= n_past + n_tokens are masked.
 static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* inp_ids, ggml_tensor* inp_pos,
@@ -507,17 +478,8 @@ static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, gg
     b.n_kv = bucket;
 
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
-        if (hp.arch == Arch::QWEN3) {
-            cur = build_layer_qwen3(b, (int) il, cur);
-        } else if (hp.arch == Arch::GEMMA3) {
-            cur = build_layer_gemma3(b, (int) il, cur);
-        } else if (hp.arch == Arch::OPENAI_MOE) {
-            cur = build_layer_openai_moe(b, (int) il, cur);
-        } else if (hp.arch == Arch::GRANITE_MOE || hp.arch == Arch::QWEN3_MOE) {
-            cur = build_layer_granite_moe(b, (int) il, cur);
-        } else {
-            cur = build_layer_dense(b, (int) il, cur);
-        }
+        if (hp.arch == Arch::OPENAI_MOE) cur = build_layer_openai_moe(b, (int) il, cur);
+        else cur = build_layer_generic(b, (int) il, cur);
     }
 
     cur = rms_w(ctx, cur, m.require("output_norm.weight"), hp.rms_eps);
@@ -536,6 +498,13 @@ static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, gg
     ggml_tensor* logits = ggml_mul_mat(ctx, out_w, cur_last);  // [n_vocab, 1]
     if (ggml_tensor* out_b = m.get("output.bias")) logits = ggml_add(ctx, logits, out_b);
     if (hp.logit_scale != 0.0f) logits = ggml_scale(ctx, logits, 1.0f / hp.logit_scale);
+    if (hp.final_logit_softcap > 0.0f) {
+        // Gemma 2: cap * tanh(logits / cap).
+        const float cap = hp.final_logit_softcap;
+        logits = ggml_scale(ctx, logits, 1.0f / cap);
+        logits = ggml_tanh(ctx, logits);
+        logits = ggml_scale(ctx, logits, cap);
+    }
     ggml_build_forward_expand(gf, logits);
     return logits;
 }
@@ -650,6 +619,105 @@ static void upload_input(Engine& e, ggml_tensor* t, const void* data, size_t byt
         }
     }
     ggml_backend_tensor_set(t, data, 0, bytes);
+}
+
+static void free_verify_graph(Engine& e);
+static void free_all_graphs(Engine& e) {
+    free_plan(e, e.d_plan);
+    free_plan(e, e.p_plan);
+    free_verify_graph(e);
+    if (e.sched) ggml_backend_sched_reset(e.sched);
+    if (e.dctx) {
+        ggml_free(e.dctx);
+        e.dctx = nullptr;
+    }
+    e.dgraph = nullptr;
+    e.d_bucket = 0;
+    e.d_inp_ids = e.d_inp_pos = e.d_k_idxs = e.d_k_idxs_swa = e.d_mask = e.d_mask_swa = e.d_logits = nullptr;
+    if (e.gctx) {
+        ggml_free(e.gctx);
+        e.gctx = nullptr;
+    }
+    e.pgraph = nullptr;
+    e.p_n_tokens = 0;
+    e.p_bucket = 0;
+    e.p_inp_ids = e.p_inp_pos = e.p_k_idxs = e.p_k_idxs_swa = e.p_mask = e.p_mask_swa = e.p_logits = nullptr;
+}
+
+bool Engine::set_op_offload(bool on) {
+    if (!env || !env->gpu) return true;
+    if (sched && op_offload_eff == on) return true;
+    free_all_graphs(*this);
+    if (sched) {
+        ggml_backend_sched_free(sched);
+        sched = nullptr;
+    }
+    ggml_backend_t bes[2];
+    int nb = 0;
+    bes[nb++] = env->backend;
+    if (env->cpu_backend && env->cpu_backend != env->backend) bes[nb++] = env->cpu_backend;
+    sched = ggml_backend_sched_new(bes, nullptr, nb, (size_t) graph_max_nodes, false, on);
+    if (!sched) return false;
+    op_offload_eff = on;
+    return true;
+}
+
+bool Engine::autotune(std::string& err) {
+    if (op_offload >= 0 || !env || !env->gpu || !model) return true;
+    if (model->cpu_bytes == 0 || model->gpu_bytes == 0) return true;  // single-device placement: nothing to probe
+    if (const char* oo = getenv("NYALA_OP_OFFLOAD")) {
+        if (!set_op_offload(atoi(oo) != 0)) {
+            err = "failed to recreate scheduler";
+            return false;
+        }
+        op_offload = op_offload_eff ? 1 : 0;
+        return true;
+    }
+    // Probe with a real prefill batch: op offload pays one weight upload per
+    // batch, so it only wins once the batch is large enough. For gpt-oss
+    // (13 CPU expert layers, ~5.5 GB uploaded per batch) the crossover is near
+    // 128 tokens, so the probe uses the actual prefill chunk size up to 256.
+    const int n = std::min(256, std::min(n_batch, n_ctx));
+    if (n < 16) return true;
+    const int nv = (int) model->hp.n_vocab;
+    std::vector<int> probe((size_t) n);
+    for (int i = 0; i < n; ++i) probe[(size_t) i] = nv > 2 ? 1 + (i % std::min(nv - 2, 100)) : 0;
+    auto probe_time = [&](bool on, double& t, std::string& e) -> bool {
+        if (!set_op_offload(on)) {
+            e = "failed to recreate scheduler";
+            return false;
+        }
+        std::vector<float> logits;
+        n_past = 0;
+        if (!eval(probe, logits, e)) return false;  // warm-up: build graph, capture, load kernels
+        t = 1e30;
+        for (int r = 0; r < 2; ++r) {  // two timed runs, keep the faster one
+            n_past = 0;
+            const double t0 = now_ms();
+            if (!eval(probe, logits, e)) return false;
+            t = std::min(t, now_ms() - t0);
+        }
+        n_past = 0;
+        return true;
+    };
+    double t_off = 0.0, t_on = 0.0;
+    std::string e_off, e_on;
+    const bool ok_off = probe_time(false, t_off, e_off);
+    const bool ok_on = probe_time(true, t_on, e_on);
+    if (!ok_off && !ok_on) {
+        err = e_off.empty() ? e_on : e_off;
+        return false;
+    }
+    const bool use = ok_on && (!ok_off || t_on < t_off * 0.97);
+    if (!set_op_offload(use)) {
+        err = "failed to recreate scheduler";
+        return false;
+    }
+    free_all_graphs(*this);
+    n_past = 0;
+    op_offload = use ? 1 : 0;
+    NYALA_LOG("[autotune] op_offload=%s (%d-token prefill: off %.1f ms, on %.1f ms)", use ? "on" : "off", n, t_off, t_on);
+    return true;
 }
 
 static void free_verify_graph(Engine& e) {
@@ -909,13 +977,20 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
     int nb = 0;
     bes[nb++] = env.backend;
     if (env.cpu_backend && env.cpu_backend != env.backend) bes[nb++] = env.cpu_backend;
-    // op_offload=false: we place weights ourselves; do not let the scheduler copy
-    // host weights to the GPU behind our back (would break the memory budget).
-    sched = ggml_backend_sched_new(bes, nullptr, nb, (size_t) graph_max_nodes, false, false);
+    // op_offload lets the scheduler run large-batch ops whose weights live on
+    // the CPU on the GPU (the weights are copied per batch). That is much
+    // faster for prefill of hybrid models, but pays a weight upload per batch,
+    // so it is chosen per model: -1 = auto (load-time probe, see autotune()),
+    // 0 = off, 1 = on. NYALA_OP_OFFLOAD overrides auto for testing.
+    int oo_mode = op_offload;
+    if (const char* oo = getenv("NYALA_OP_OFFLOAD")) oo_mode = atoi(oo) != 0 ? 1 : 0;
+    const bool oo_on = env.gpu && oo_mode > 0;
+    sched = ggml_backend_sched_new(bes, nullptr, nb, (size_t) graph_max_nodes, false, oo_on);
     if (!sched) {
         err = "failed to create ggml backend scheduler";
         return false;
     }
+    op_offload_eff = oo_on;
     kv_alloc_ms = now_ms() - t0;
     host_buft = env.gpu ? ggml_backend_dev_host_buffer_type(env.dev) : nullptr;
     return true;

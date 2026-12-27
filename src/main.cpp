@@ -47,6 +47,8 @@ static void print_usage() {
         "  --seed N          sampling seed\n"
         "  --repeat-penalty F  repeat penalty (default: 1.0)\n"
         "  --flash-attn on|off  flash attention (default: on)\n"
+        "  --op-offload auto|on|off  run large-batch CPU-weight ops on the GPU (default: auto,\n"
+        "                    chosen by a load-time prefill probe)\n"
         "  --kv-type T       KV cache type: f16 | q8_0 | q4_0 (default: f16); sets K and V\n"
         "  --kv-k T          K cache type (overrides --kv-type for K)\n"
         "  --kv-v T          V cache type (overrides --kv-type for V)\n"
@@ -82,6 +84,7 @@ struct Options {
     bool chat = false;
     bool json = false;
     int flash_attn = 1;      // 1 = flash attention, 0 = manual softmax attention
+    int op_offload = -1;     // scheduler op offload: -1 auto, 0 off, 1 on
     ggml_type kv_type_k = GGML_TYPE_F16;  // KV cache type (--kv-type / --kv-k / --kv-v)
     ggml_type kv_type_v = GGML_TYPE_F16;
     int kv_rot = 1;          // 1 = Hadamard rotation for quantized KV (auto), 0 = off
@@ -179,6 +182,16 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--flash-attn");
             if (!v) return false;
             o.flash_attn = (strcmp(v, "0") == 0 || strcmp(v, "off") == 0) ? 0 : 1;
+        } else if (a == "--op-offload") {
+            const char* v = need("--op-offload");
+            if (!v) return false;
+            if (strcmp(v, "on") == 0 || strcmp(v, "1") == 0) o.op_offload = 1;
+            else if (strcmp(v, "off") == 0 || strcmp(v, "0") == 0) o.op_offload = 0;
+            else if (strcmp(v, "auto") == 0) o.op_offload = -1;
+            else {
+                NYALA_LOG("error: --op-offload takes auto, on or off");
+                return false;
+            }
         } else if (a == "--kv-type" || a == "--kv-k" || a == "--kv-v" || a == "--cache-type-k" || a == "--cache-type-v") {
             const char* v = need(a.c_str());
             if (!v) return false;
@@ -363,11 +376,12 @@ static bool load_everything(Loaded& L, const Options& o, const std::string& devi
     }
     L.eng.n_batch = o.batch;
     L.eng.flash_attn = (o.flash_attn != 0);
+    L.eng.op_offload = o.op_offload;
     L.eng.kv_type_k = o.kv_type_k;
     L.eng.kv_type_v = o.kv_type_v;
     L.eng.kv_rot = o.kv_rot;
     const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(L.model, L.env, o.kv_type_k, o.kv_type_v);
-    if (!L.eng.init(L.model, L.env, ctx, L.err)) {
+    if (!L.eng.init(L.model, L.env, ctx, L.err) || !L.eng.autotune(L.err)) {
         L.eng.free();
         L.tok.free();
         model_free(L.model);
@@ -809,6 +823,7 @@ int main(int argc, char** argv) {
         so.ctx = o.ctx;  // 0 = auto-fit (resolved by serve_run)
         so.batch = o.batch;
         so.flash_attn = (o.flash_attn != 0);
+        so.op_offload = o.op_offload;
         so.n_gpu_layers = o.n_gpu_layers;
         so.n_cpu_moe = o.n_cpu_moe;
         so.kv_type_k = o.kv_type_k;

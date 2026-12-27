@@ -571,6 +571,7 @@ int serve_run(const ServeOptions& o) {
     }
     S.eng.n_batch = o.batch > 0 ? o.batch : 256;
     S.eng.flash_attn = o.flash_attn;
+    S.eng.op_offload = o.op_offload;
     S.eng.kv_type_k = o.kv_type_k;
     S.eng.kv_type_v = o.kv_type_v;
     S.eng.kv_rot = o.kv_rot;
@@ -578,7 +579,7 @@ int serve_run(const ServeOptions& o) {
     S.spec = o.spec;
     S.spec_min_match = o.spec_min_match;
     const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
-    if (!S.eng.init(S.model, S.env, ctx, err)) {
+    if (!S.eng.init(S.model, S.env, ctx, err) || !S.eng.autotune(err)) {
         NYALA_LOG("error: %s", err.c_str());
         S.tok.free();
         model_free(S.model);

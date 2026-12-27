@@ -77,6 +77,8 @@ enum class Arch {
     QWEN3_MOE,   // qwen3moe: Qwen3 attention (QK-norm, RoPE NEOX) + MoE FFN (no shared expert)
     GEMMA3,      // gemma3: QK-norm, GeGLU, 4 norms per layer, sliding-window pattern
     OPENAI_MOE,  // gpt-oss: MXFP4 MoE, attention sinks, SWA window, YaRN RoPE, swiglu_oai
+    GEMMA2,      // gemma2: GeGLU, sandwich norms, logit softcapping, sliding-window pattern
+    OLMO2,       // olmo2: QK norm, post norms, no pre-FFN norm, RoPE NEOX
 };
 
 const char* arch_name(Arch a);
@@ -119,8 +121,19 @@ struct HParams {
     float rope_beta_fast = 32.0f;
     float rope_beta_slow = 1.0f;
 
-    bool is_swa(uint32_t il) const { return (arch == Arch::GEMMA3 || arch == Arch::OPENAI_MOE) && swa_pattern > 1 && (il % swa_pattern) != (swa_pattern - 1); }
-    bool has_swa() const { return (arch == Arch::GEMMA3 || arch == Arch::OPENAI_MOE) && swa_window > 0 && swa_pattern > 1; }
+    // Feature flags shared by the generic layer builder. Set per architecture
+    // from GGUF metadata/tensors in model.cpp; the layer code only reads flags.
+    bool f_attn_norm = true;       // pre-attention RMS norm (olmo2 has none)
+    bool f_qk_norm = false;        // per-head RMS norm on Q/K (qwen3, gemma3)
+    bool f_qk_norm_full = false;   // RMS norm over the whole Q/K projection (olmo2)
+    bool f_geglu = false;          // GeGLU (tanh) FFN instead of SwiGLU
+    bool f_post_attn_norm = false; // sandwich: norm attention output before residual add
+    bool f_post_ffn_norm = false;  // sandwich: norm FFN output before residual add
+    float attn_logit_softcap = 0.0f;   // gemma2: cap * tanh(qk / cap) on attention logits
+    float final_logit_softcap = 0.0f;  // gemma2: cap * tanh(logits / cap) on output logits
+
+    bool is_swa(uint32_t il) const { return has_swa() && (il % swa_pattern) != (swa_pattern - 1); }
+    bool has_swa() const { return swa_window > 0 && swa_pattern > 1; }
 
     uint32_t kv_heads() const { return n_head_kv ? n_head_kv : n_head; }
     uint32_t kv_embd() const { return kv_heads() * head_dim_v; }
@@ -265,6 +278,11 @@ struct Engine {
     int n_batch = 128;
     int n_past = 0;
     bool flash_attn = true;  // ggml_flash_attn_ext path (auto-enabled by default); false = manual softmax attention
+    // Scheduler op offload: large-batch ops whose weights live on the CPU run
+    // on the GPU instead (weights copied per batch). -1 = auto (load-time
+    // probe), 0 = off, 1 = on.
+    int op_offload = -1;
+    bool op_offload_eff = false;
 
     // KV cache: per layer, 2D [kv_embd, n_ctx_pad] in kv_type_k / kv_type_v (F16, Q8_0 or Q4_0).
     // Set before init(); defaults are F16.
@@ -358,6 +376,11 @@ struct Engine {
     bool init(Model& m, GgmlEnv& env, int n_ctx, std::string& err);
     void free();
     void reset() { n_past = 0; }
+    // Recreate the scheduler with or without op offload (drops cached graphs).
+    bool set_op_offload(bool on);
+    // Auto mode: time a small prefill with op offload off and on, keep the
+    // faster one. No-op for CPU-only or fully GPU-resident models.
+    bool autotune(std::string& err);
     // Evaluates `tokens` at positions [n_past, n_past+n). Returns logits of the last token.
     bool eval(const std::vector<int>& tokens, std::vector<float>& logits_last, std::string& err);
     // Evaluates a fixed-size batch and keeps logits for every position. n_past
@@ -382,6 +405,7 @@ struct ServeOptions {
     int ctx = 4096;
     int batch = 256;
     bool flash_attn = true;
+    int op_offload = -1;  // -1 auto, 0 off, 1 on
     int n_gpu_layers = -1;
     int n_cpu_moe = 0;
     ggml_type kv_type_k = GGML_TYPE_F16;
