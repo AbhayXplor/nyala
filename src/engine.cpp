@@ -1075,7 +1075,7 @@ void Engine::free() {
     v_logits_host.clear();
 }
 
-bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_last, std::string& err) {
+bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_last, std::string& err, bool greedy_argmax, int* argmax_out) {
     const int n_tokens = (int) tokens.size();
     if (n_tokens <= 0) {
         err = "empty token batch";
@@ -1283,6 +1283,10 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         }
 
         d_logits = build_model_graph(*this, *model, dctx, dgraph, d_inp_ids, d_inp_pos, d_k_idxs, d_k_idxs_swa, d_mask, d_mask_swa, n_past, 1, bucket, true);
+        // Device argmax for greedy decode: one int32 readback instead of the
+        // full vocabulary logits row (0.6-0.8 MB per token for large vocabs).
+        d_argmax = ggml_argmax(dctx, d_logits);
+        ggml_build_forward_expand(dgraph, d_argmax);
         d_bucket = bucket;
 
         if (!ggml_backend_sched_alloc_graph(sched, dgraph)) {
@@ -1320,8 +1324,15 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
     }
     const double tc1 = prof ? now_ms() : 0.0;
 
-    logits_last.resize(hp.n_vocab);
-    fetch_logits(*this, d_logits, 0, (size_t) hp.n_vocab * sizeof(float), logits_last.data());
+    if (greedy_argmax && env->gpu && d_argmax) {
+        int32_t idx = 0;
+        fetch_logits(*this, d_argmax, 0, sizeof(idx), &idx);
+        if (argmax_out) *argmax_out = (int) idx;
+    } else {
+        logits_last.resize(hp.n_vocab);
+        fetch_logits(*this, d_logits, 0, (size_t) hp.n_vocab * sizeof(float), logits_last.data());
+        if (greedy_argmax && argmax_out) *argmax_out = argmax_logits(logits_last.data(), (int) logits_last.size());
+    }
     if (prof) {
         NYALA_LOG("[profile] decode pos=%d bucket=%d graph_compute=%.2f ms output_get=%.2f ms", n_past, bucket, tc1 - tc0, now_ms() - tc1);
     }
@@ -1407,6 +1418,9 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
             ggml_set_input(v_mask_swa);
         }
         v_logits = build_model_graph(*this, *model, vctx, vgraph, v_inp_ids, v_inp_pos, v_k_idxs, v_k_idxs_swa, v_mask, v_mask_swa, n_past, n_tokens, bucket, false, true);
+        // Greedy verify needs only the argmax of each row, not the logits.
+        v_argmax = ggml_argmax(vctx, v_logits);
+        ggml_build_forward_expand(vgraph, v_argmax);
         if (!ggml_backend_sched_alloc_graph(sched, vgraph)) {
             err = "ggml_backend_sched_alloc_graph failed (verify)";
             return false;
@@ -1447,13 +1461,21 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
         err = "verify graph compute failed with status " + std::to_string((int) st);
         return false;
     }
-    const size_t v_rows = (size_t) std::max<int64_t>(1, v_logits->ne[1]);
-    v_logits_host.resize(v_rows * model->hp.n_vocab);
-    fetch_logits(*this, v_logits, 0, v_logits_host.size() * sizeof(float), v_logits_host.data());
+    // Read only the per-row argmax (n_tokens int32) instead of all logits rows
+    // (n_tokens * vocab floats); logits_row() still fetches rows on demand.
+    v_logits_host.clear();
+    v_argmax_host.assign((size_t) std::max(1, n_tokens), 0);
+    if (v_argmax) fetch_logits(*this, v_argmax, 0, (size_t) n_tokens * sizeof(int32_t), v_argmax_host.data());
     if (prof) {
         NYALA_LOG("[profile] verify tokens=%d pos=%d bucket=%d graph_compute=%.2f ms", n_tokens, n_past, bucket, now_ms() - tc0);
     }
     n_past += n_tokens;
+    return true;
+}
+
+bool Engine::argmax_row(int row, int* out) const {
+    if (!out || row < 0 || (size_t) row >= v_argmax_host.size()) return false;
+    *out = v_argmax_host[(size_t) row];
     return true;
 }
 

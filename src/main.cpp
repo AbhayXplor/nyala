@@ -509,6 +509,7 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
 
     uint64_t rng = o.samp.seed;
     std::vector<int> history = prompt_tokens;
+    const bool greedy = o.samp.temp <= 0.0f;
     int next = sample_token(logits.data(), (int) logits.size(), o.samp, history, rng);
 
     // Greedy n-gram speculative decoding: verify [next, draft..., padding] in one
@@ -519,13 +520,15 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
     const int spec_match = std::max(1, o.spec_min_match);
     int spec_drafts = 0, spec_accepted = 0, spec_steps = 0;
     int ngram_drafts = 0, draft_drafts = 0;
+    // Gating: failed verify steps cost more than one token, so after two full
+    // rejects in a row pause drafting for a while (prose has few n-gram hits).
+    int spec_zero_streak = 0, spec_cooldown = 0;
     // Adaptive draft length for the draft model: starts at 2, grows by one
     // when every draft is accepted, shrinks by one after a full rejection,
     // and stays in [1, spec_max]. Draft tokens cost target-decode-like time on
     // the draft engine, so a small K is best when acceptance is moderate.
     int draft_k = std::min(spec_max, 2);
     int draft_full_streak = 0;
-    std::vector<float> row_logits;
 
     int generated = 0;
     int decode_seen = 0;
@@ -545,7 +548,8 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
         if (generated >= o.n_predict) break;
         if (L.eng.n_past >= L.eng.n_ctx) break;
         const double td = now_ms();
-        if (use_spec && L.eng.n_past + spec_M <= L.eng.n_ctx) {
+        if (use_spec && spec_cooldown > 0) --spec_cooldown;
+        if (use_spec && spec_cooldown == 0 && L.eng.n_past + spec_M <= L.eng.n_ctx) {
             std::vector<int> drafts = ngram_draft(history, spec_max, spec_match);
             bool from_draft_model = false;
             if (drafts.empty() && draft) {
@@ -561,7 +565,7 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
                     }
                     if (catchup.empty()) break;
                     std::vector<float> dlogits;
-                    if (!draft->eng.eval(catchup, dlogits, err)) {
+                    if (!draft->eng.eval(catchup, dlogits, err, true, nullptr)) {
                         NYALA_LOG("[spec] draft catch-up failed (%s); disabling draft model", err.c_str());
                         draft = nullptr;
                         break;
@@ -581,11 +585,11 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
                         dok = false;
                         break;
                     }
-                    if (!draft->eng.eval({pending}, dlogits, err)) {
+                    int d = 0;
+                    if (!draft->eng.eval({pending}, dlogits, err, true, &d)) {
                         dok = false;
                         break;
                     }
-                    const int d = argmax_logits(dlogits.data(), (int) dlogits.size());
                     drafts.push_back(d);
                     pending = d;
                 }
@@ -610,21 +614,21 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
                     break;
                 }
                 const double dt = now_ms() - td;
-                row_logits.resize((size_t) L.model.hp.n_vocab);
                 int acc = 0;
                 bool row_ok = true;
                 for (; acc < (int) drafts.size(); ++acc) {
-                    if (!L.eng.logits_row(acc, L.model.hp.n_vocab, row_logits.data())) {
+                    int a = -1;
+                    if (!L.eng.argmax_row(acc, &a)) {
                         row_ok = false;
                         break;
                     }
-                    if (argmax_logits(row_logits.data(), (int) row_logits.size()) != drafts[(size_t) acc]) break;
+                    if (a != drafts[(size_t) acc]) break;
                 }
-                if (!row_ok || !L.eng.logits_row(acc, L.model.hp.n_vocab, row_logits.data())) {
-                    NYALA_LOG("error: verify logits read failed");
+                int bonus = -1;
+                if (!row_ok || !L.eng.argmax_row(acc, &bonus)) {
+                    NYALA_LOG("error: verify argmax read failed");
                     break;
                 }
-                const int bonus = argmax_logits(row_logits.data(), (int) row_logits.size());
                 L.eng.n_past = base_past + 1 + acc;
                 if (from_draft_model && draft) {
                     // The draft engine evaluated `next` and the first K-1 drafts.
@@ -635,7 +639,7 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
                         const int idx = draft->eng.n_past - (base_past + 1);
                         if (idx < 0 || idx >= (int) drafts.size()) break;
                         std::vector<float> dlogits;
-                        if (!draft->eng.eval({drafts[(size_t) idx]}, dlogits, err)) {
+                        if (!draft->eng.eval({drafts[(size_t) idx]}, dlogits, err, true, nullptr)) {
                             draft = nullptr;
                             break;
                         }
@@ -656,6 +660,16 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
                 spec_drafts += (int) drafts.size();
                 spec_accepted += acc;
                 spec_steps++;
+                if (acc == 0 && !from_draft_model) {
+                    // Gate only the n-gram drafter (no model cost). The draft
+                    // model already adapts its length and still pays off at K=1.
+                    if (++spec_zero_streak >= 2) {
+                        spec_cooldown = 32;
+                        spec_zero_streak = 0;
+                    }
+                } else {
+                    spec_zero_streak = 0;
+                }
                 if (!bench_mode || decode_seen >= 1) {
                     st.decode_ms += dt;
                     st.decode_steps += 1 + acc;  // tokens evaluated by this verify step
@@ -686,14 +700,15 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
                 continue;
             }
         }
-        if (!L.eng.eval({next}, logits, err)) {
+        int greedy_tok = -1;
+        if (!L.eng.eval({next}, logits, err, greedy, greedy ? &greedy_tok : nullptr)) {
             NYALA_LOG("error: decode eval failed: %s", err.c_str());
             break;
         }
         if (draft) {
             // Keep the draft engine in sync on the non-speculative path.
             std::vector<float> dlogits;
-            if (draft->eng.n_past < draft->eng.n_ctx && draft->eng.eval({next}, dlogits, err)) {
+            if (draft->eng.n_past < draft->eng.n_ctx && draft->eng.eval({next}, dlogits, err, true, nullptr)) {
                 // ok
             } else {
                 draft = nullptr;
@@ -706,7 +721,7 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
             st.decode_steps++;
         }
         decode_seen++;
-        next = sample_token(logits.data(), (int) logits.size(), o.samp, history, rng);
+        next = greedy ? greedy_tok : sample_token(logits.data(), (int) logits.size(), o.samp, history, rng);
     }
     if (use_spec && spec_steps > 0 && generated > 1 && st.decode_steps > generated - 1) st.decode_steps = generated - 1;
     if (use_spec && spec_steps > 0) {

@@ -828,3 +828,123 @@ Measured (CUDA, -t 6, ctx 1024, pp256/tg64 unless noted):
   booleans in `llama_context_params`, so writing `cp.op_offload` corrupts the
   struct (crashed `ref_logits`). The fix avoids writing that field and forces
   CPU by device list.
+
+## 7. Competitive benchmark: nyala vs llama.cpp vs Ollama (same weights)
+
+Method: `bench/compete.py`, run `bench/results/20261227_203944_compete`.
+Same GGUF files for all three engines (qwen3:0.6b and gemma3:1b in Ollama are
+Q4_K_M; local files match), ctx 4096, prompt ~256 tokens, 64 generated tokens,
+greedy, threads 6, median of 3 runs. nyala uses `-b 256` and flash attention.
+llama-bench uses `-fa 1` and its own defaults (batch 2048 / ubatch 512); prefill
+is `pp256` from depth 0, decode is `tg64 -d 256` (starts at depth 256, same as
+nyala's bench). Ollama 0.40.21 (llama.cpp b12973 child process) is driven over
+`/api/generate` with `num_ctx 4096`, temperature 0 and a unique prompt prefix
+per run so its prompt cache cannot turn prefill into a cache hit. Ollama's
+reported `prompt_eval_duration` / `eval_duration` give tok/s.
+
+| model | device | engine | prefill tok/s | decode tok/s | nyala/llama | nyala/ollama |
+|---|---|---|---:|---:|---:|---:|
+| qwen3-0.6b Q4_K_M | CUDA | nyala | 17403 | 364.3 | 0.89x pp / 1.00x tg | 0.82x pp / 1.38x tg |
+| | | llama.cpp | 19497 | 363.5 | | |
+| | | ollama | 21153 | 264.8 | | |
+| qwen3-0.6b Q4_K_M | CPU | nyala | 635 | 75.5 | 0.98x pp / 0.96x tg | 1.07x pp / 1.02x tg |
+| | | llama.cpp | 646 | 78.5 | | |
+| | | ollama | 594 | 73.7 | | |
+| gemma3-1b Q4_K_M | CUDA | nyala | 12216 | 210.7 | 0.95x pp / 1.03x tg | 2.06x pp / 1.19x tg |
+| | | llama.cpp | 12874 | 205.2 | | |
+| | | ollama | 5917 | 176.6 | | |
+| gemma3-1b Q4_K_M | CPU | nyala | 171.3 | 47.6 | 0.96x pp / 0.93x tg | 0.91x pp / 0.93x tg |
+| | | llama.cpp | 179.2 | 51.1 | | |
+| | | ollama | 188.8 | 51.2 | | |
+
+Reading the table:
+* **Decode:** nyala is at parity with llama.cpp on CUDA (1.00-1.03x) and
+  1.19-1.38x faster than Ollama on CUDA (Ollama runs stock llama-server
+  defaults: -b 512, no backend sampling tuned for this shape, no speculation).
+  On CPU, nyala is 0.93-0.96x of llama.cpp and 0.93-1.02x of Ollama.
+* **Prefill:** nyala is 0.89-0.95x of llama.cpp and 0.82-2.06x of Ollama
+  depending on model/device. Ollama reached 21153 tok/s on qwen3-0.6b CUDA
+  (21% above nyala); we did not isolate the cause yet (stock llama-server
+  b12973 with batch 512, possibly a different GGUF conversion of the same
+  model, prompt_eval accounting). This is the largest open gap.
+* **Noise:** laptop run-to-run variation is large (section header notes); the
+  table is one clean run, medians of 3, with nothing else on the GPU.
+* **Ollama's model memory** (`ollama ps`) showed 100% GPU for the CUDA runs and
+  0% for the CPU runs; nyala used the same GGUF weights.
+
+## 8. Broad improvements this round
+
+### 8a. Device-side greedy argmax (all architectures, all GPUs)
+
+Before: every decode step copied the full vocabulary logits row (151936 floats
+= 594 KiB for Qwen3-0.6B; 201088 = 804 KiB for gpt-oss) from GPU to host and
+scanned it on the CPU. The verify graph for speculative decoding copied
+`n_tokens * n_vocab` floats per step (9 rows = 5.3 MiB on Qwen3-0.6B).
+
+Now the decode graph ends with `ggml_argmax(logits)` (I32[1]) and greedy GPU
+decode fetches 4 bytes (`Engine::eval(..., greedy_argmax=true, &tok)`). The
+verify graph adds `ggml_argmax` over all rows and fetches `n_tokens` int32;
+`Engine::argmax_row` reads them. Draft-model proposals and catch-up evals use
+the same path. CPU keeps the existing logits path.
+
+Measured on Qwen3-0.6B Q4_K_M, CUDA, ctx 4096, pp256/tg64:
+
+| case | before | after |
+|---|---:|---:|
+| decode tok/s (bench, median of 3) | 333.1 | 360.4 / 373.3 / 373.2 |
+| llama-bench same depth (`tg64 -d 256`) | 339.1 | 343.2 (reference) |
+| repeated-code bench, n=96, `--spec 8` | 390 tok/s (spec off) | 2506 tok/s (6.4x; 88/88 drafts accepted) |
+| `tests/spec_decode.py` repeated bench | 598 (earlier round) | 1875 tok/s (5.29x over 354 baseline) |
+
+Correctness: full `tests/verify.py` after the change = 16 PASS / 16 INFO / 0 FAIL
+(stamp `20261227_203505`, all 9 models; CPU bit-identical, CUDA KLD unchanged).
+`tests/spec_decode.py`, `tests/serve_prefix.py cuda`, `tests/gpt_oss.py` pass.
+
+### 8b. Speculation gating
+
+A failed verify step evaluates `1 + drafts` tokens for one accepted token.
+Both CLI and `serve` now pause drafting for 32 tokens after two full rejects
+(reset on any accept). Measured Qwen3-0.6B CUDA, prose prompt, n=128:
+`--spec 0` 378.8 tok/s vs `--spec 8` 346.5 tok/s (0.91x, 17/64 drafts accepted;
+64 drafts over 8 verify steps shows the gate limiting retries). Gating applies
+to the n-gram drafter only; the draft-model path keeps its adaptive K (measured
+after device argmax: Qwen3-4B target + Qwen3-0.6B Q8 draft on prose, 77.9 ->
+100.4 tok/s, 1.29x; `tests/spec_decode.py` PASS). Greedy text on
+this fresh-prose prompt differed from the non-speculative run at a near tie
+(known caveat: verify batch shape differs from the single-token graph). Because
+of the prose cost and near-tie flips, speculation stays opt-in (`--spec N`).
+
+### 8c. Memory at equal or better speed
+
+Qwen3-4B-Instruct-2507 Q4_K_M, CUDA, ctx 8192, after a 4096-token prefill,
+decode 16 tokens (single run):
+
+| KV | KV MiB | prefill tok/s | decode tok/s |
+|---|---:|---:|---:|
+| f16 | 1152 | 2910 | 65.1 |
+| q8_0 + Hadamard rotation | 612 | 2725 | 69.6 |
+
+q8_0 with rotation uses 47% less KV (about half) and decodes at least as fast
+at 4k depth; its logits stay close to f16 (earlier KLD 0.018 vs 0.033 without
+rotation on Qwen3-0.6B). `--fit` on the 8 GB card plans 37/37 GPU layers:
+`-c 8192` uses 1152 MiB f16 KV; `-c 0` grows context to 29696 with f16 KV
+(4176 MiB) in 35 MiB spare. Ollama 0.40 defaults to 4096 context on GPUs under
+24 GiB, so out of the box nyala reaches ~7x more context on this card.
+
+Memory comparison with llama.cpp b13656: for sliding-window models both use a
+ring cache of the same size (Gemma3-4B at 131072 ctx: llama.cpp KV buffers
+2560 + 145 MiB; nyala 2705 MiB at the same context), so ring KV is parity, not
+an advantage. llama.cpp `-c 131072` also loaded on the 8 GB card in our check.
+
+### 8d. Research notes that shaped this round
+
+* Ollama 0.40 spawns upstream llama-server per GGUF model, default context 4096
+  on <24 GiB GPUs, one request at a time (OLLAMA_NUM_PARALLEL=1), no
+  speculation for plain GGUF models unless MTP/EAGLE sidecars exist.
+* llama.cpp b13656 has SWA ring KV, 256-row KV padding, backend sampling
+  (`-bs`, device argmax), graph reuse and fused FA kernels; several 2026 PRs
+  in the upstream tree target the same overheads we measured (logits copy,
+  grouped launches, MoE kernels).
+* Competitive engines (Strata, FreeToken, Kindi) report large gains mainly on
+  MoE overflow / long-context / speculative workloads; single-stream dense
+  engine differences are usually within ~15%. This matches our measurements.

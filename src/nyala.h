@@ -351,6 +351,7 @@ struct Engine {
     ggml_tensor* d_mask = nullptr;
     ggml_tensor* d_mask_swa = nullptr;
     ggml_tensor* d_logits = nullptr;
+    ggml_tensor* d_argmax = nullptr;  // I32[1]: greedy token from the device (GPU decode)
     // Fixed-size verify graph for greedy n-gram speculative decoding: all-position
     // logits for a batch of tokens, read row by row with logits_row().
     ggml_context* vctx = nullptr;
@@ -364,7 +365,9 @@ struct Engine {
     ggml_tensor* v_mask = nullptr;
     ggml_tensor* v_mask_swa = nullptr;
     ggml_tensor* v_logits = nullptr;
-    std::vector<float> v_logits_host;  // host copy of verify logits (all rows)
+    ggml_tensor* v_argmax = nullptr;  // I32[n_tokens]: greedy argmax per verify row
+    std::vector<int32_t> v_argmax_host;
+    std::vector<float> v_logits_host;  // host copy of verify logits (all rows), lazy
     // Pinned host staging buffer for async logits readback (GPU mode).
     ggml_backend_buffer_type_t host_buft = nullptr;
     ggml_backend_buffer_t stage_buf = nullptr;
@@ -382,12 +385,16 @@ struct Engine {
     // faster one. No-op for CPU-only or fully GPU-resident models.
     bool autotune(std::string& err);
     // Evaluates `tokens` at positions [n_past, n_past+n). Returns logits of the last token.
-    bool eval(const std::vector<int>& tokens, std::vector<float>& logits_last, std::string& err);
+    // With greedy_argmax (GPU single-token decode), the graph computes argmax on
+    // the device and only the token id is read back (no vocab-sized copy).
+    bool eval(const std::vector<int>& tokens, std::vector<float>& logits_last, std::string& err, bool greedy_argmax = false, int* argmax_out = nullptr);
     // Evaluates a fixed-size batch and keeps logits for every position. n_past
     // advances by tokens.size(); callers that reject drafts reset n_past to the
     // committed length (rows past it are masked by later graphs).
     bool eval_batch_logits(const std::vector<int>& tokens, std::string& err);
     bool logits_row(int row, int n_vocab, float* out) const;
+    // Greedy argmax of verify row `row` (from the device argmax node).
+    bool argmax_row(int row, int* out) const;
     // True when a batch verify graph is live (speculative decoding path).
     bool has_verify_graph() const { return vgraph != nullptr; }
 };

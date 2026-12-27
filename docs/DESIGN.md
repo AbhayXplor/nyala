@@ -12,6 +12,23 @@
    the graph on first use and replays it (`CUDA Graph id ... reused`), removing
    per-kernel launch overhead (~1150 nodes per token for Qwen3-0.6B).
 
+**Greedy readback.** The decode graph ends with the logits matrix `[n_vocab, 1]`
+and an `ggml_argmax` node `[1]`. For greedy requests on GPU, `Engine::eval(...,
+/*greedy_argmax=*/true, &tok)` fetches 4 bytes from the argmax node instead of
+the whole logits row (0.6-0.8 MB for 151k-202k vocabularies) and the host does
+no scan. The verify graph (speculative decoding) adds `ggml_argmax` over all
+`n_tokens` rows and fetches `n_tokens` int32 values; `Engine::argmax_row`
+reads them, so a verify step no longer copies `n_tokens * n_vocab` floats.
+`logits_row` remains for callers that need full logits. CPU keeps the host
+path (logits fetch + scan).
+
+**Speculation gating.** A failed verify step evaluates `1 + drafts` tokens for
+one accepted token. Both the CLI loop and `serve` therefore count full rejects:
+after two in a row, n-gram drafting pauses for 32 tokens and then retries.
+Accepted draft runs are unchanged (acceptance > 0 resets the counter). The
+draft-model path (`--spec-model`) is not gated: its adaptive draft length
+already handles rejects, and it still pays off at K=1.
+
 ## Architectures
 
 `src/model.cpp` parses the architecture metadata and validates shapes. It sets

@@ -48,7 +48,7 @@ inference-engine/
     serve.cpp     HTTP server: /health, /v1/models, /v1/completions, /v1/chat/completions (SSE)
   tools/          gguf_dump.py, ref_logits.cpp (llama.cpp reference logits oracle)
   tests/          verify.py (greedy + logits vs llama.cpp), serve_prefix.py, auto_fit.py, spec_decode.py; results/ (not committed)
-  bench/          run_bench.py (nyala vs llama-bench), results/ (not committed)
+  bench/          run_bench.py (nyala vs llama-bench), compete.py (nyala vs llama.cpp vs Ollama), results/ (not committed)
   scripts/        build.sh, build_tools.sh, nyala.sh
   reference/llama_b13656_mix/  pinned ABI headers + MIT licence for the runtime bundle
   docs/           RESULTS.md, DESIGN.md, ATTRIBUTION.md, NAMING.md
@@ -247,7 +247,15 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
   by the target token. n_past advances only past accepted rows, so rejected
   rows are overwritten or masked later. It raises decode speed on repeated,
   structured or copy-heavy text and is a no-op on fresh prose where no n-gram
-  match exists. It is greedy-only (sampled runs ignore it).
+  match exists. It is greedy-only (sampled runs ignore it). After two full
+  verify rejects in a row n-gram drafting pauses for 32 tokens, so prose does
+  not pay repeated failed-verify cost (CLI and `serve`; the draft-model path is
+  not gated).
+* **Backend greedy argmax:** the decode graph has an `ggml_argmax` node; greedy
+  GPU decode reads back one `int32` instead of the vocabulary logits row
+  (0.6-0.8 MB per token for 151k-202k vocabularies), and the verify graph reads
+  one `int32` per row instead of all rows' logits. Draft-model proposals and
+  target sync evals use the same path. CPU keeps the host logits path.
 * **Draft-model speculation (`--spec-model PATH`):** with `--spec N` and a
   greedy CLI run, a second small model with the same vocabulary proposes
   drafts greedily; the target verifies them with the same batch graph. It is
@@ -362,6 +370,34 @@ Gemma-2-2B-It Q4_K_M and OLMo-2-0425-1B-Instruct Q4_K_M (CUDA, `--fit -c 1024
 0.78x; decode noise is large on this laptop, an earlier run gave 221.3). Both
 plan fully on GPU.
 
+Competitive benchmark against llama.cpp and Ollama 0.40 with the same GGUF
+weights (`bench/compete.py`, run `20261227_203944_compete`; ctx 4096, prompt
+~256 tokens, 64 generated tokens, greedy; llama-bench decode at depth 256):
+
+| model | device | nyala pp/tg | llama.cpp pp/tg | Ollama pp/tg | nyala vs Ollama |
+|---|---|---|---|---|---|
+| qwen3-0.6b Q4_K_M | CUDA | 17403 / 364.3 | 19497 / 363.5 | 21153 / 264.8 | 0.82x pp, 1.38x tg |
+| qwen3-0.6b Q4_K_M | CPU | 635 / 75.5 | 646 / 78.5 | 594 / 73.7 | 1.07x pp, 1.02x tg |
+| gemma3-1b Q4_K_M | CUDA | 12216 / 210.7 | 12874 / 205.2 | 5917 / 176.6 | 2.06x pp, 1.19x tg |
+| gemma3-1b Q4_K_M | CPU | 171.3 / 47.6 | 179.2 / 51.1 | 188.8 / 51.2 | 0.91x pp, 0.93x tg |
+
+* Decode: nyala matches llama.cpp on CUDA (1.00-1.03x) and is 1.19-1.38x faster
+  than Ollama; CPU decode is 0.93-0.96x of llama.cpp.
+* Prefill: nyala is 0.89-0.95x of llama.cpp; against Ollama it ranges 0.82x
+  (qwen3 CUDA) to 2.06x (gemma3 CUDA). The qwen3 prefill gap is open.
+* Speculative decoding (`--spec 8`, opt-in, greedy) on repeated code:
+  Qwen3-0.6B CUDA n=96 goes from 390 to 2506 tok/s (6.4x, 88/88 drafts
+  accepted) after moving verify argmax to the device; on fresh prose it is
+  0.91x of the non-speculative run, and gating pauses drafting for 32 tokens
+  after two full rejects. Ollama does not enable n-gram speculation for plain
+  GGUF models by default.
+* Memory/context: Qwen3-4B Q4_K_M on CUDA with 4096-token prefill: q8_0 KV with
+  rotation uses 612 MiB vs 1152 MiB f16 and decodes 69.6 vs 65.1 tok/s
+  (single run); `--fit -c 0` grows context to 29696 with f16 KV on the 8 GB
+  card, while Ollama 0.40 defaults to 4096 context under 24 GiB VRAM. Sliding
+  window ring KV is parity with llama.cpp b13656 (both ~2705 MiB at 131072 for
+  Gemma3-4B).
+
 Memory features (CUDA, Qwen3-0.6B Q4_K_M / Granite Q4_K_M, pp256):
 * Partial offload: `-ngl 14` moves Qwen3 to 117 MiB GPU + 256 MiB CPU weights
   (1074 / 126 tok/s pp/tg vs 11175 / 211 all-GPU with op-offload off; with the
@@ -445,6 +481,12 @@ head to the GPU, Qwen3 Q4 prompt 0 differed at a near tie after 64 chars
 
 ## Known limits and next steps
 
+* Competitive gaps after this round: prefill is 0.89-0.95x of llama.cpp (and
+  0.82x of Ollama on qwen3-0.6b CUDA; cause not isolated yet); CPU decode is
+  0.93-0.96x of llama.cpp; `serve` still handles one request at a time while
+  Ollama also serializes by default (no advantage there yet). Speculation is
+  opt-in because `--spec 8` costs about 9% on fresh prose and can flip a
+  near-tie greedy token there.
 * Measurements are noisy on this laptop. CUDA prefill/decode are close to
   llama.cpp (0.90-1.03x / 0.90-0.96x), and CPU decode is at parity at the same
   KV depth (0.96-1.00x; see RESULTS 3h). CPU decode drops with context depth in
@@ -490,12 +532,16 @@ head to the GPU, Qwen3 Q4 prompt 0 differed at a near tie after 64 chars
   clears it. Cached-prefix logits differ from a cold prefill by tiny
   batch-shape rounding (KLD ~0.006), which can flip a near-tie greedy token.
 * Speculative decoding is greedy-only: sampled (temperature > 0) runs ignore
-  `--spec`. The n-gram drafter speeds up repeated or copy-heavy text and gives
-  little or no gain on fresh prose; the optional draft model (`--spec-model`,
-  CLI only, not `serve`) helps on prose too, with gains that depend on how
-  often the draft agrees with the target. The verify batch has a different
-  shape from the single-token decode graph, so a near-tie greedy token can
-  flip there too (observed on prose with a draft model).
+  `--spec`. The n-gram drafter speeds up repeated or copy-heavy text (6.4x on a
+  repeated-code bench with `--spec 8`) and can be slightly slower on fresh
+  prose (measured 0.91x on Qwen3-0.6B CUDA with `--spec 8`; after two full
+  rejects n-gram drafting pauses for 32 tokens). The optional draft model
+  (`--spec-model`, CLI only, not `serve`) helps on prose too (measured 1.29x on
+  Qwen3-4B with a Qwen3-0.6B Q8 draft after the device-argmax change), with
+  gains that depend on how often the draft agrees with the target. The verify batch has a
+  different shape from the single-token decode graph, so a near-tie greedy
+  token can flip: repeated-code output is exact, fresh-prose text differed from
+  the non-speculative run in one 96-token test.
 * Only tested on this laptop; other hardware, OSes and GPUs are unverified.
 * Implemented architectures: `qwen3`, `qwen2`, `llama` (3.x dense),
   `qwen3moe`, `granitemoe`, `gemma3`, `gemma2`, `olmo2` and `gpt-oss`.
@@ -514,6 +560,7 @@ python tests/serve_prefix.py cuda   # server prefix cache check (cuda or cpu)
 python tests/auto_fit.py            # auto-fit planner checks against real plans
 python tests/spec_decode.py         # n-gram speculation correctness and speedup checks
 python bench/run_bench.py           # nyala vs llama-bench, writes bench/results/<stamp>/
+python bench/compete.py             # nyala vs llama.cpp vs Ollama (same GGUF weights)
 ```
 
 ## Reused components and licences

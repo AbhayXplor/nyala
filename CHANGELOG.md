@@ -3,6 +3,28 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Backend-side greedy argmax: the decode graph has an `ggml_argmax` node and
+  the GPU path reads back one `int32` instead of the full vocabulary logits row
+  (0.6-0.8 MB per token for 151k-202k vocabularies). The verify graph does the
+  same per row. Greedy CUDA decode on Qwen3-0.6B Q4 (ctx 4096, pp256/tg64):
+  333 -> 360-373 tok/s vs llama-bench 339 at the same depth (llama-bench
+  `tg64 -d 256`) and Ollama 286; repeated-code speculative bench (n=96,
+  `--spec 8`): 390 -> 2506 tok/s (6.4x). Draft-model proposals and sync
+  evals also use the argmax path. CPU keeps the existing logits path.
+- Speculation gating: after two full verify rejects in a row, n-gram drafting
+  pauses for 32 tokens (CLI and `serve`), so prose does not pay repeated
+  failed-verify cost. The draft-model path is not gated (Qwen3-4B target +
+  Qwen3-0.6B Q8 draft on prose: 77.9 -> 100.4 tok/s, 1.29x).
+- `bench/compete.py`: competitive harness for nyala, llama.cpp (llama-bench,
+  prefill from depth 0 and decode at `-d 256`) and Ollama 0.40 (HTTP API,
+  unique prompt each run to defeat its prompt cache) on the same GGUF weights.
+  First clean run (`20261227_203944_compete`): CUDA decode 1.00x/1.03x of
+  llama.cpp and 1.38x/1.19x of Ollama (qwen3-0.6b / gemma3-1b); CUDA prefill
+  0.89x/0.95x of llama.cpp and 0.82x/2.06x of Ollama; CPU decode 0.93-0.96x of
+  llama.cpp.
+  KV memory at speed: Qwen3-4B CUDA ctx 8192 after 4096-token prefill: q8_0 KV
+  with rotation 612 MiB / 69.6 tok/s decode vs f16 1152 MiB / 65.1 tok/s;
+  `--fit -c 0` grows context to 29696 on the 8 GB card (Ollama default 4096).
 - Generic feature-flag layer builder (`build_layer_generic`): dense and
   softmax-routed MoE architectures share one layer path driven by `HParams`
   flags (`f_attn_norm`, `f_qk_norm`, `f_qk_norm_full`, `f_geglu`,
