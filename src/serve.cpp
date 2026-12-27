@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #endif
 
 namespace nyala {
@@ -456,6 +457,10 @@ static std::string job_json_lite(const ImageJob& j, const std::string& status_ur
     return s + "}";
 }
 
+// Image requests run on worker threads (see image_conn_thread), so text
+// requests stay responsive while an image generates. The image server queues
+// concurrent image jobs itself; lazy server startup is serialized in
+// image_server_ensure().
 static Reply handle_image(ServeState& S, const std::string& path, const std::string& body) {
     JVal req;
     JParser p(body);
@@ -740,6 +745,24 @@ static bool send_all(SOCKET fd, const std::string& data) {
     return true;
 }
 
+struct ImageConn {
+    ServeState* S = nullptr;
+    SOCKET fd = INVALID_SOCKET;
+    std::string method, path, body;
+};
+
+static void send_reply(SOCKET fd, const Reply& r);
+
+// Worker thread for image and job routes: handles the request, replies, closes.
+static DWORD WINAPI image_conn_thread(LPVOID arg) {
+    ImageConn* ic = (ImageConn*) arg;
+    Reply rep = handle_request(*ic->S, ic->fd, ic->method, ic->path, ic->body);
+    if (!rep.streamed) send_reply(ic->fd, rep);
+    closesocket(ic->fd);
+    delete ic;
+    return 0;
+}
+
 static void send_reply(SOCKET fd, const Reply& r) {
     std::string out = "HTTP/1.1 " + std::to_string(r.status) + " " + reason(r.status) + "\r\n";
     out += "Content-Type: application/json\r\n";
@@ -870,6 +893,18 @@ int serve_run(const ServeOptions& o) {
                 const std::string body = data.size() > body_start ? data.substr(body_start) : std::string();
                 const size_t q = path.find('?');
                 if (q != std::string::npos) path = path.substr(0, q);
+                const bool image_route = (method == "POST" && (path == "/v1/images/generations" || path == "/v1/images/edits")) || path.rfind("/v1/jobs/", 0) == 0;
+                if (image_route) {
+                    // Hand the connection to a worker thread so the main loop keeps
+                    // serving text requests while an image job generates.
+                    ImageConn* ic = new ImageConn{&S, c, method, path, body};
+                    HANDLE th = CreateThread(nullptr, 0, image_conn_thread, ic, 0, nullptr);
+                    if (th) {
+                        CloseHandle(th);
+                        continue;  // thread owns c now
+                    }
+                    delete ic;
+                }
                 rep = handle_request(S, c, method, path, body);
             }
         }

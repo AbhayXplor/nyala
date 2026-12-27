@@ -970,6 +970,9 @@ Sampling: 4 steps, CFG 1.0, euler (recipe defaults).
 A text model (Qwen3-0.6B Q4) stayed resident in VRAM and answered a chat
 request in 0.18-0.49 s in the same `nyala serve` process before and between
 image requests; the image backend is started lazily on first use (about 1 s).
+Concurrency check: with a sync 768x768 6-step image generation running in a
+worker thread (5.8 s), a chat completion on the same server answered in 0.15 s
+while the image was still generating (`tests/image_api.py`, 12/12 pass).
 
 Quality checks (viewed): watercolor lighthouse (1024²), studio teapot (512²),
 reference edits "red porcelain teapot" and "night scene with full moon" kept
@@ -989,3 +992,17 @@ Negative / neutral findings:
 
 Not yet measured: a fair image-engine shootout (same weights/steps, wall time
 and peak VRAM) against sd.cpp CLI, ComfyUI and other image engines; see issue #45.
+
+## 10. LLM checks this round (Dec 27, 2026)
+
+- Qwen3-0.6B Q4 CUDA `bench` temp 0 vs temp 0.7 (n=128, ctx 2048): decode
+  362.3 vs 367.3 tok/s, prefill 15418 vs 17895 tok/s. The sampled path (full
+  logits readback + CPU sampling) shows no measurable penalty against the
+  argmax path at this size, so no sampled-decode optimization was added.
+- Qwen3-0.6B Q4 CUDA pp256: nyala 16946 tok/s vs llama-bench 16763.8 tok/s in
+  one interleaved run; repeated nyala runs spread 15400-17900 tok/s.
+- GPT-OSS-20B MXFP4 `--fit` (ctx 4096, ncmoe 13, op-offload on) prefill at
+  batch 256/512/1024: ~231-237 tok/s, decode ~32-35 tok/s. Differences are
+  within run-to-run noise, so no automatic batch-size switch was added.
+- Issue #44 (prefill gap) stays open until a lower-variance harness (median of
+  interleaved runs) can show a repeatable gap.

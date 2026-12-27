@@ -481,6 +481,16 @@ void image_server_stop(ImageManager& m) {
     m.port = 0;
 }
 
+static CRITICAL_SECTION& sd_start_lock() {
+    static CRITICAL_SECTION cs;
+    static const bool init = []() {
+        InitializeCriticalSection(&cs);
+        return true;
+    }();
+    (void) init;
+    return cs;
+}
+
 bool image_server_ensure(ImageManager& m, std::string& err) {
     static bool wsa_ready = []() {
         WSADATA w;
@@ -494,6 +504,12 @@ bool image_server_ensure(ImageManager& m, std::string& err) {
         m.port = 1;
         return true;
     }
+    if (m.port > 0) return true;
+    // Serialize lazy startup: image requests run on worker threads.
+    EnterCriticalSection(&sd_start_lock());
+    struct StartUnlock {
+        ~StartUnlock() { LeaveCriticalSection(&sd_start_lock()); }
+    } start_unlock;
     if (m.port > 0) return true;
 
     std::string exe = slashify(m.sd_dir);

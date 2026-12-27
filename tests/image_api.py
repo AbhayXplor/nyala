@@ -94,6 +94,7 @@ if ok:
         raw, path = save_b64(imgs[0]["b64_json"], "gen_bicycle.png")
         ok2 = raw[:8] == b"\x89PNG\r\n\x1a\n" and len(raw) > 20000
     check("job poll completes", ok2, f"{time.time()-t0:.1f}s status={job.get('status')} error={job.get('error')}")
+    check("async job JSON has timing", job.get("started") is not None and job.get("completed") is not None, "")
 
 # 5. edit: data URL input image -> edited output (reference edit)
 src = base64.b64encode(open(os.path.join(OUT, "gen_teapot.png"), "rb").read()).decode()
@@ -109,7 +110,33 @@ if ok:
         ok = raw[:8] == b"\x89PNG\r\n\x1a\n" and len(raw) > 20000
 check("images/edits reference edit", ok, f"{time.time()-t0:.1f}s -> {path if ok else body[:200]}")
 
-# 6. errors: bad model, missing prompt, unknown endpoint
+# 6. concurrency: a sync image request must not block text requests
+import threading
+res = {}
+
+
+def _gen():
+    res["r"] = call("POST", "/v1/images/generations", {"prompt": "a green glass bottle on a beach at sunset, photo", "size": "768x768", "seed": 13, "steps": 6})
+
+
+th = threading.Thread(target=_gen)
+t_img = time.time()
+th.start()
+time.sleep(0.4)
+t0 = time.time()
+st, body = call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Reply with just the word ok."}], "max_tokens": 8, "temperature": 0})
+chat_dt = time.time() - t0
+still_running = th.is_alive()
+th.join(timeout=300)
+img_dt = time.time() - t_img
+st2, b2 = res.get("r", (0, ""))
+ok = st == 200 and still_running and chat_dt < 1.5 and st2 == 200
+if ok:
+    raw, path = save_b64(json.loads(b2)["data"][0]["b64_json"], "gen_bottle_768.png")
+    ok = raw[:8] == b"\x89PNG\r\n\x1a\n"
+check("text served while image generates", ok, f"chat {chat_dt:.2f}s, image {img_dt:.1f}s, overlap={still_running}")
+
+# 7. errors: bad model, missing prompt, unknown endpoint
 st, body = call("POST", "/v1/images/generations", {"prompt": "x", "model": "no-such-model"})
 check("unknown image model rejected", st == 400, f"status={st}")
 st, body = call("POST", "/v1/images/generations", {"size": "512x512"})
