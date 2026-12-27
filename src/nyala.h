@@ -424,6 +424,7 @@ struct ServeOptions {
     std::string models_dir = "models";  // nyala models root; image models live in models_dir/sd
     std::string sd_dir = "runtime/sd";  // directory that holds sd-server.exe
     int image_idle_ttl = 300;           // idle seconds before image weights leave VRAM (<=0: never)
+    std::string image_attn = "sage2++";  // sd-server --attn-type; "auto" = backend default
 };
 int serve_run(const ServeOptions& o);
 
@@ -448,6 +449,7 @@ struct ImageRequest {
     float flow_shift = -1.0f;     // <0 = recipe default
     float distilled_guidance = -1.0f;  // <0 = recipe default
     int clip_skip = 0;            // 0 = recipe default
+    int vae_tiling = -1;          // -1 auto (on for very large images), 0 off, 1 on
     std::string init_image;       // base64 or data URL
     std::string mask_image;       // base64 or data URL
     std::vector<std::string> ref_images;  // reference images for edit (FLUX.2 klein)
@@ -475,6 +477,8 @@ struct ImageManager {
     std::string log_path;
     bool external = false;               // true: using NYALA_SD_URL, no subprocess
     int idle_ttl = -1;                   // passed to sd-server --weight-residency-ttl (>0)
+    std::string attn = "sage2++";        // sd-server --attn-type; "auto" or empty = default
+    bool attn_fallback = false;          // true after an attention kernel failed and we fell back to auto
 };
 
 // Built-in image recipes (Apache-2.0 weights). `image_recipes_json` returns a
@@ -501,6 +505,8 @@ struct ImageCliOptions {
     int width = 0, height = 0, steps = 0, seed = -1;
     float cfg_scale = -1.0f, strength = 0.0f;
     std::string models_dir = "models", sd_dir = "runtime/sd";
+    std::string attn = "sage2++";
+    int vae_tiling = -1;
 };
 int cmd_image(const ImageCliOptions& o);
 

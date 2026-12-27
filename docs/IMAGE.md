@@ -64,7 +64,26 @@ bash scripts/nyala.sh image --recipe flux2-klein-4b -p "a red boat" \
 
 Options: `--width`, `--height`, `--steps`, `--cfg-scale`, `--negative`,
 `--seed`, `--image`, `--mask`, `--strength`, `-o/--output`, `--models-dir`
-(default `models`), `--sd-dir` (default `runtime/sd`).
+(default `models`), `--sd-dir` (default `runtime/sd`), `--image-attn TYPE`
+(default `sage2++`; also `auto`, `flash`, `sage`, `sage2`, `int8`, `spark`,
+`off`), `--vae-tiling auto|on|off` (default `auto`: on above 2.5 megapixels).
+
+Attention kernels: Nyala passes `--attn-type <TYPE>` to sd-server. SageAttention
+modes only change the diffusion transformer; unsupported layers use flash
+attention. On an 8 GB RTX 4060 Laptop (sm_89), `sage2++` samples a 1024x1024
+4-step image in 4.42 s vs 4.89 s for the backend default (`auto` = flash), with
+a mean absolute pixel difference of 2.5/255 from the flash output (same
+composition, slightly different fur/texture detail). `sage3` needs SM120a
+kernels and is not available here. If the selected kernel fails to load or run,
+Nyala logs a warning, restarts sd-server with the backend default attention and
+retries the request once. The same fallback applies when a VAE decode or
+allocation fails: the request is retried with VAE tiling enabled.
+
+VAE tiling: automatic for images above 2.5 megapixels (e.g. 1600x1600 and
+larger). It trades ~20% decode time for ~1-3 GB less peak VRAM. 2048x2048
+(which fails at VAE decode without tiling on 8 GB) completes with tiling:
+46.2 s generate, 6.1 GB peak VRAM. Override per request with `"vae_tiling":
+true|false` in the HTTP body.
 
 ## Unified HTTP API
 
@@ -173,6 +192,10 @@ Same fields, plus an input image as base64, data URL or a local file path in
   generation in one `nyala serve` worked without errors. 1024x1024 took 8.2 s
   (8.1 s generate, 5.1 GB total VRAM); 512x512 took 5.3 s (4.6 s generate)
   because sd-server had less free VRAM and moved more weights through RAM.
+* High resolution with a resident text model: 1600x1600 auto-tiled generation
+  through `serve` with Qwen3-0.6B (1.36 GB) resident took 23.4 s and peaked
+  below 8 GB. 1536x1536 needs ~7.2 GB with sage2++ when the GPU is otherwise
+  free; with a 3 GB text model use `"vae_tiling": true` to lower peak VRAM.
 
 ## Measured on the RTX 4060 Laptop (8 GB), Dec 27 2026
 
@@ -193,20 +216,36 @@ Same fields, plus an input image as base64, data URL or a local file path in
 Fair same-GPU benchmark (`bench/image_compete.py`, 3 reps, medians, FLUX.2 klein
 4B Q4_0, 4 steps, text model idle on CPU so the GPU is free for image work):
 
-| Path | 512x512 wall | 1024x1024 wall | Edit 512 wall | Peak VRAM |
-| --- | --- | --- | --- | --- |
-| nyala API | 1.96 s | 7.14 s | 3.48 s | 5.27 / 6.55 GB |
-| sd-server direct | 2.02 s | 7.19 s | 3.55 s | 5.18 / 6.46 GB |
-| sd-server direct, model per request | 2.04 s | - | - | - |
-| nyala image CLI (cold, 2 reps) | 5.75 s | - | - | 5.18 GB |
-| sd-cli one-shot (cold, 2 reps) | 6.02 s | - | - | 4.65 GB |
+| Path | 512x512 wall | 1024x1024 wall | 1536x1536 wall | Edit 512 wall | Peak VRAM (512 / 1024) |
+| --- | --- | --- | --- | --- | --- |
+| nyala API (default sage2++) | 1.88 s | 6.57 s | 16.41 s | 3.39 s | 5.28 / 6.56 GB |
+| sd-server direct (default auto/flash) | 2.02 s | 7.23 s | - | 3.53 s | 5.19 / 6.47 GB |
+| sd-server direct `--attn-type sage2++` | 1.95 s | 6.65 s | 16.42 s | - | 5.19 / 6.47 GB |
+| sd-server direct, model per request | 2.08 s | - | - | - | - |
+| nyala image CLI (cold, 2 reps) | 5.66 s | - | - | - | 5.19 GB |
+| sd-cli one-shot (cold, 2 reps) | 5.94 s | - | - | - | 4.67 GB |
+| sd-cli one-shot `--attn-type sage2++` | 5.79 s | - | - | - | 4.67 GB |
 
-An earlier run before the poll-loop change gave nyala API 2.33 s (512) and
-7.62 s (1024): polling sd-server every 200 ms added 0.37-0.48 s per request.
-With 20 ms polling for the first 3 s (then 100 ms), Nyala matches direct
-sd-server within noise. Run-to-run noise on this laptop is about +-0.5 s for
-cold CLI runs. ComfyUI and other image engines were not measured (not
-installed); sd.cpp CLI/server is the reference engine.
+Second run of the same harness after attention and tiling changes (previous
+run: nyala 1.96 / 7.14 / 3.48 s, direct 2.02 / 7.19 / 3.55 s, ant=auto).
+Nyala now uses sage2++ by default, which lowers 1024x1024 wall time by 0.07 s
+against direct sd-server with the same kernel (6.57 vs 6.65 s; the rest of the
+9% gain over default sd-server comes from the faster attention kernel). Direct
+measurement polling in the harness is 100 ms, Nyala polls at 20 ms for the
+first 3 s, so a small latency advantage remains. 1536x1536 wall time drops
+from 19.8 s (auto) to 16.4 s with sage2++ (17% faster). Peak VRAM shows the
+same ~90 MiB accounting difference (Nyala adds a text model on CPU/API buffers
+in the same process) seen before; it is small and not a leak (VRAM returns to
+baseline after the server exits or after `--image-idle-ttl`).
+
+Attention kernel probe at 1024x1024 (warm sample stage, 4 steps): auto/flash
+4.89 s, sage 4.39 s, sage2 4.47 s, sage2++ 4.42 s, int8 4.47 s (image mean
+abs diff 13.6/255), spark 4.96 s, off 10.62 s, sage3 unsupported on sm_89.
+The first run before the poll-loop change gave nyala API 2.33 s (512) and
+7.62 s (1024); polling every 200 ms added 0.37-0.48 s per request. Run-to-run
+noise on this laptop is about +-0.5 s for cold CLI runs. ComfyUI and other
+image engines were not measured (not installed); sd.cpp CLI/server is the
+reference engine.
 
 Quality spot checks: the watercolor lighthouse and the studio teapot keep
 coherent composition and text-prompt fidelity at 4 steps. The reference edit

@@ -175,9 +175,11 @@ def summarize(name, rows):
     }
 
 
-def start_sd_server(port, startup_model):
+def start_sd_server(port, startup_model, attn=None):
     args = [SD_SERVER, "--model-dir", MODEL_DIR, "--listen-ip", "127.0.0.1", "--listen-port", str(port),
             "--output-dir", os.path.join(MODEL_DIR, "outputs"), "--max-pending-jobs", "8"]
+    if attn:
+        args += ["--attn-type", attn]
     if startup_model:
         args += ["--diffusion-model", os.path.join(MODEL_DIR, DIFF), "--llm", os.path.join(MODEL_DIR, LLM), "--vae", os.path.join(MODEL_DIR, VAE)]
     log = open(os.path.join(OUTDIR, f"sd-server-{port}.log"), "wb")
@@ -247,6 +249,15 @@ def main():
         open(os.path.join(OUTDIR, "nyala_edit_512.png"), "wb").write(png_e)
         rows = [nyala_run(ny, "make it a night scene with a full moon", 512, 512, s, edit_b64=ref_b64)[:2] for s in seeds[:2]]
         results.append(summarize("nyala_api_edits_512", rows))
+
+        # high resolution: 1536x1536 (default sage2++ attention)
+        w, g, png = nyala_run(ny, PROMPT, 1536, 1536, 2)
+        open(os.path.join(OUTDIR, "nyala_1536.png"), "wb").write(png)
+        print(f"nyala warmup 1536: wall {w:.2f}s gen {g:.2f}s")
+        sampler = VramSampler(); sampler.start()
+        rows = [nyala_run(ny, PROMPT, 1536, 1536, s)[:2] for s in seeds[:2]]
+        sampler.stop_ev.set(); sampler.join()
+        results.append({**summarize("nyala_api_1536", rows), "peak_vram_mib": sampler.peak})
     finally:
         kill_tree(p_ny); log_ny.close()
     time.sleep(1.5)
@@ -282,8 +293,32 @@ def main():
     time.sleep(1.5)
     print("after direct: vram", nvidia_used_mib(), "MiB")
 
+    # ---------------- sd-server direct with the same sage2++ kernel ----------------
+    p_sg, log_sg = start_sd_server(8096, startup_model=True, attn="sage2++")
+    sg = "http://127.0.0.1:8096"
+    try:
+        sd_direct_run(sg, PROMPT, 512, 512, 1)
+        sampler = VramSampler(); sampler.start()
+        rows = [sd_direct_run(sg, PROMPT, 512, 512, s)[:2] for s in seeds]
+        sampler.stop_ev.set(); sampler.join()
+        results.append({**summarize("sd_server_direct_sage_512", rows), "peak_vram_mib": sampler.peak})
+        sd_direct_run(sg, PROMPT, 1024, 1024, 2)
+        sampler = VramSampler(); sampler.start()
+        rows = [sd_direct_run(sg, PROMPT, 1024, 1024, s)[:2] for s in seeds]
+        sampler.stop_ev.set(); sampler.join()
+        results.append({**summarize("sd_server_direct_sage_1024", rows), "peak_vram_mib": sampler.peak})
+        sd_direct_run(sg, PROMPT, 1536, 1536, 2)
+        sampler = VramSampler(); sampler.start()
+        rows = [sd_direct_run(sg, PROMPT, 1536, 1536, s)[:2] for s in seeds[:2]]
+        sampler.stop_ev.set(); sampler.join()
+        results.append({**summarize("sd_server_direct_sage_1536", rows), "peak_vram_mib": sampler.peak})
+    finally:
+        kill_tree(p_sg); log_sg.close()
+    time.sleep(1.5)
+    print("after direct sage: vram", nvidia_used_mib(), "MiB")
+
     # ---------------- cold one-shot: nyala image CLI vs sd-cli ----------------
-    for mode in ("nyala_cli_cold_512", "sd_cli_cold_512"):
+    for mode in ("nyala_cli_cold_512", "sd_cli_cold_512", "sd_cli_cold_sage_512"):
         rows = []
         for i, s in enumerate(seeds[:2]):
             out = os.path.join(OUTDIR, f"{mode}_{i}.png")
@@ -299,6 +334,8 @@ def main():
                        "--llm", os.path.join(MODEL_DIR, LLM), "--vae", os.path.join(MODEL_DIR, VAE),
                        "-p", PROMPT, "--cfg-scale", "1.0", "--steps", "4", "--sampling-method", "euler",
                        "-W", "512", "-H", "512", "-s", str(s), "-o", out, "--preview", "none"]
+                if mode.endswith("sage_512"):
+                    cmd += ["--attn-type", "sage2++"]
             r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ENG, env=env, timeout=600)
             wall = time.time() - t0
             sampler.stop_ev.set(); sampler.join()

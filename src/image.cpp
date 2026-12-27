@@ -533,6 +533,7 @@ bool image_server_ensure(ImageManager& m, std::string& err) {
     std::string cmd = quote_arg(exe) + " --model-dir " + quote_arg(root) + " --listen-ip 127.0.0.1 --listen-port " + std::to_string(port) + " --output-dir " +
                       quote_arg(outdir) + " --max-pending-jobs 8";
     if (m.idle_ttl > 0) cmd += " --weight-residency-ttl " + std::to_string(m.idle_ttl);
+    if (!m.attn.empty() && m.attn != "auto" && !m.attn_fallback) cmd += " --attn-type " + quote_arg(m.attn);
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -615,7 +616,7 @@ static std::string recipe_for_request(const std::string& id, const std::string& 
     return "";
 }
 
-static std::string build_payload(const Recipe& r, const ImageRequest& req) {
+static std::string build_payload(const Recipe& r, const ImageRequest& req, bool vae_tiling) {
     const int width = req.width > 0 ? req.width : r.width;
     const int height = req.height > 0 ? req.height : r.height;
     const int steps = req.steps > 0 ? req.steps : r.steps;
@@ -667,8 +668,20 @@ static std::string build_payload(const Recipe& r, const ImageRequest& req) {
         }
         j += "]";
     }
+    if (vae_tiling) j += ",\"vae_tiling_params\":{\"enabled\":true}";
     j += ",\"output_format\":\"" + jq_escape(req.output_format.empty() ? "png" : req.output_format) + "\",\"preview\":\"none\"}";
     return j;
+}
+
+static void classify_image_error(const std::string& msg, bool& attn, bool& mem) {
+    std::string l;
+    l.reserve(msg.size());
+    for (char c : msg) l.push_back((char)tolower((unsigned char)c));
+    attn = l.find("sageattention") != std::string::npos || l.find("unavailable") != std::string::npos ||
+           l.find("attn") != std::string::npos || l.find("attention") != std::string::npos ||
+           l.find("cannot load component") != std::string::npos;
+    mem = l.find("out of memory") != std::string::npos || l.find("alloc") != std::string::npos ||
+          l.find("oom") != std::string::npos || l.find("memory") != std::string::npos;
 }
 
 bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std::string& err) {
@@ -676,61 +689,81 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
     const Recipe* r = nullptr;
     if (!recipe_for_request(req.recipe, m.models_dir, r, err).empty()) return false;
     job.recipe = r->id;
-    if (!image_server_ensure(m, err)) return false;
-
-    const std::string payload = build_payload(*r, req);
-    const double t0 = now_ms();
-    HttpResp resp = http_call(http_base(m), "POST", "/sdcpp/v1/img_gen", payload, "application/json", 120);
-    if (resp.status != 200 && resp.status != 202) {
-        std::string msg;
-        size_t e = 0;
-        if (jget_str(resp.body, 0, "message", msg, e) || jget_str(resp.body, 0, "error", msg, e)) err = "image server rejected the request (HTTP " + std::to_string(resp.status) + "): " + msg;
-        else err = "image server rejected the request (HTTP " + std::to_string(resp.status) + "): " + resp.body.substr(0, 300);
-        if (!resp.err.empty()) err = "image server: " + resp.err;
-        return false;
-    }
-    job.id = "";
-    size_t e = 0;
-    jget_str(resp.body, 0, "id", job.id, e);
-    if (job.id.empty()) {
-        err = "image server returned no job id: " + resp.body.substr(0, 200);
-        return false;
-    }
-    job.status = "queued";
-    if (req.async) {
-        job.submit_ms = now_ms() - t0;
-        return true;
-    }
-    // Poll until the job reaches a terminal state.
-    const double t_poll = now_ms();
-    while (true) {
-        HttpResp jr = http_call(http_base(m), "GET", "/sdcpp/v1/jobs/" + job.id, "", "", 60);
-        if (jr.status == 200) {
-            parse_job(jr.body, job);
-            if (job.status == "completed") break;
-            if (job.status == "failed" || job.status == "cancelled") break;
-        } else if (jr.status == 404 || jr.status == 410) {
-            err = "image job disappeared (HTTP " + std::to_string(jr.status) + ")";
-            return false;
+    // Very large images need tiled VAE decode to fit 8 GB class GPUs.
+    bool tile = req.vae_tiling > 0 || (req.vae_tiling < 0 && (long long)req.width * req.height > 2500000LL);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!image_server_ensure(m, err)) return false;
+        const std::string payload = build_payload(*r, req, tile);
+        const double t0 = now_ms();
+        bool attn_err = false, mem_err = false, lost = false;
+        HttpResp resp = http_call(http_base(m), "POST", "/sdcpp/v1/img_gen", payload, "application/json", 120);
+        if (resp.status != 200 && resp.status != 202) {
+            std::string msg;
+            size_t e = 0;
+            if (jget_str(resp.body, 0, "message", msg, e) || jget_str(resp.body, 0, "error", msg, e)) err = "image server rejected the request (HTTP " + std::to_string(resp.status) + "): " + msg;
+            else err = "image server rejected the request (HTTP " + std::to_string(resp.status) + "): " + resp.body.substr(0, 300);
+            if (!resp.err.empty()) err = "image server: " + resp.err;
+            classify_image_error(err, attn_err, mem_err);
+        } else {
+            job.id = "";
+            size_t e = 0;
+            jget_str(resp.body, 0, "id", job.id, e);
+            if (job.id.empty()) {
+                err = "image server returned no job id: " + resp.body.substr(0, 200);
+                return false;
+            }
+            job.status = "queued";
+            if (req.async) {
+                job.submit_ms = now_ms() - t0;
+                return true;
+            }
+            // Poll until the job reaches a terminal state.
+            const double t_poll = now_ms();
+            while (true) {
+                HttpResp jr = http_call(http_base(m), "GET", "/sdcpp/v1/jobs/" + job.id, "", "", 60);
+                if (jr.status == 200) {
+                    parse_job(jr.body, job);
+                    if (job.status == "completed" || job.status == "failed" || job.status == "cancelled") break;
+                } else if (jr.status == 404 || jr.status == 410 || jr.status == 0) {
+                    lost = true;
+                    break;
+                }
+                const double waited = now_ms() - t_poll;
+                if (waited > 30.0 * 60.0 * 1000.0) { err = "image job timed out"; return false; }
+                // Fine polling at first for low warm latency; back off for long jobs.
+                Sleep(waited < 3000.0 ? 20 : 100);
+            }
+            if (job.elapsed_ms <= 0.0) job.elapsed_ms = now_ms() - t0;
+            if (lost) {
+                err = "image job disappeared (image server stopped)";
+            } else if (job.status != "completed") {
+                err = job.error.empty() ? ("image job " + job.status) : job.error;
+                classify_image_error(err, attn_err, mem_err);
+            } else if (job.images_b64.empty()) {
+                err = "image job completed without images";
+                return false;
+            } else {
+                return true;
+            }
         }
-        const double waited = now_ms() - t_poll;
-        if (waited > 30.0 * 60.0 * 1000.0) {
-            err = "image job timed out";
-            return false;
+        const bool sage_on = !m.attn.empty() && m.attn != "auto" && !m.attn_fallback;
+        if (attn_err && sage_on) {
+            NYALA_LOG("warn: attention kernel '%s' failed, retrying with backend default: %s", m.attn.c_str(), err.c_str());
+            m.attn_fallback = true;
+            image_server_stop(m);
+            err.clear();
+            continue;
         }
-        // Fine polling at first for low warm latency; back off for long jobs.
-        Sleep(waited < 3000.0 ? 20 : 100);
-    }
-    if (job.elapsed_ms <= 0.0) job.elapsed_ms = now_ms() - t0;
-    if (job.status != "completed") {
-        err = job.error.empty() ? ("image job " + job.status) : job.error;
+        if ((mem_err || lost) && !tile) {
+            NYALA_LOG("warn: retrying image with VAE tiling after: %s", err.c_str());
+            tile = true;
+            if (lost) image_server_stop(m);
+            err.clear();
+            continue;
+        }
         return false;
     }
-    if (job.images_b64.empty()) {
-        err = "image job completed without images";
-        return false;
-    }
-    return true;
+    return false;
 }
 
 bool image_job_get(ImageManager& m, const std::string& id, ImageJob& job, std::string& err) {
@@ -767,6 +800,7 @@ int cmd_image(const ImageCliOptions& o) {
     ImageManager m;
     m.models_dir = o.models_dir;
     m.sd_dir = o.sd_dir;
+    m.attn = o.attn;
     ImageRequest req;
     req.recipe = o.recipe;
     req.prompt = o.prompt;
@@ -777,6 +811,7 @@ int cmd_image(const ImageCliOptions& o) {
     req.cfg_scale = o.cfg_scale;
     req.seed = o.seed;
     req.strength = o.strength;
+    req.vae_tiling = o.vae_tiling;
     auto read_b64 = [&](const std::string& path, std::string& out) -> bool {
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) return false;

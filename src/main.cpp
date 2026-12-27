@@ -70,6 +70,8 @@ static void print_usage() {
         "  --models-dir DIR  models root (default: models); image models live in DIR/sd\n"
         "  --sd-dir DIR      directory with sd-server.exe for image generation (default: runtime/sd)\n"
         "  --image-idle-ttl SEC  serve: unload image weights from VRAM after SEC idle seconds (default 300; <=0 never)\n"
+        "  --image-attn TYPE     image attention kernel: sage2++ (default), auto, flash, sage, sage2, int8, spark, off\n"
+        "  --vae-tiling MODE     image VAE decode tiling: auto (default; on above 2.5 MP), on, off\n"
         "  --recipe NAME     image recipe for `image` (alias for -m)\n"
         "  --negative TEXT   negative prompt for `image`\n"
         "  --cfg-scale F     CFG / guidance scale for `image`\n"
@@ -114,6 +116,8 @@ struct Options {
     std::string models_dir = "models";
     std::string sd_dir = "runtime/sd";
     int image_idle_ttl = 300;
+    std::string image_attn = "sage2++";  // sd-server --attn-type ("auto" = backend default)
+    int vae_tiling = -1;                  // image VAE tiling: -1 auto, 0 off, 1 on
     std::string output_path;
     std::string negative;
     float cfg_scale = -1.0f;
@@ -311,6 +315,14 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--image-idle-ttl");
             if (!v) return false;
             o.image_idle_ttl = atoi(v);
+        } else if (a == "--image-attn") {
+            const char* v = need("--image-attn");
+            if (!v) return false;
+            o.image_attn = v;
+        } else if (a == "--vae-tiling") {
+            const char* v = need("--vae-tiling");
+            if (!v) return false;
+            o.vae_tiling = (strcmp(v, "on") == 0 || strcmp(v, "1") == 0 || strcmp(v, "true") == 0) ? 1 : (strcmp(v, "auto") == 0 ? -1 : 0);
         } else if (a == "--recipe") {
             const char* v = need("--recipe");
             if (!v) return false;
@@ -949,6 +961,8 @@ int main(int argc, char** argv) {
         io.strength = o.strength;
         io.models_dir = o.models_dir;
         io.sd_dir = o.sd_dir;
+        io.attn = o.image_attn;
+        io.vae_tiling = o.vae_tiling;
         return cmd_image(io);
     }
 
@@ -981,6 +995,7 @@ int main(int argc, char** argv) {
         so.models_dir = o.models_dir;
         so.sd_dir = o.sd_dir;
         so.image_idle_ttl = o.image_idle_ttl;
+        so.image_attn = o.image_attn;
         return serve_run(so);
     }
     if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {
