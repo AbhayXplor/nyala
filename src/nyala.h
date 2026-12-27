@@ -423,6 +423,7 @@ struct ServeOptions {
     int spec_min_match = 3;  // n-gram suffix length for draft lookup
     std::string models_dir = "models";  // nyala models root; image models live in models_dir/sd
     std::string sd_dir = "runtime/sd";  // directory that holds sd-server.exe
+    int image_idle_ttl = 300;           // idle seconds before image weights leave VRAM (<=0: never)
 };
 int serve_run(const ServeOptions& o);
 
@@ -442,6 +443,11 @@ struct ImageRequest {
     int batch = 1;
     float strength = 0.0f;        // >0 = img2img/inpaint denoise strength
     std::string output_format = "png";
+    std::string sampler;          // sample method override (empty = recipe default)
+    std::string scheduler;        // scheduler override (empty = recipe default)
+    float flow_shift = -1.0f;     // <0 = recipe default
+    float distilled_guidance = -1.0f;  // <0 = recipe default
+    int clip_skip = 0;            // 0 = recipe default
     std::string init_image;       // base64 or data URL
     std::string mask_image;       // base64 or data URL
     std::vector<std::string> ref_images;  // reference images for edit (FLUX.2 klein)
@@ -468,6 +474,7 @@ struct ImageManager {
     void* proc = nullptr;                // Windows HANDLE of sd-server (managed mode)
     std::string log_path;
     bool external = false;               // true: using NYALA_SD_URL, no subprocess
+    int idle_ttl = -1;                   // passed to sd-server --weight-residency-ttl (>0)
 };
 
 // Built-in image recipes (Apache-2.0 weights). `image_recipes_json` returns a

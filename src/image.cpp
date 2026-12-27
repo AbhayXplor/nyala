@@ -57,16 +57,16 @@ static const std::vector<Recipe>& recipes() {
          }},
         {"z-image-turbo",
          "Z-Image Turbo",
-         8,
+         9,
          1.0f,
          "euler",
          "",
          1024,
          1024,
          {
-             {"diffusion_models/z_image_turbo-Q4_K.gguf", "https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/main/z_image_turbo-Q4_K.gguf", 0},
+             {"diffusion_models/z_image_turbo-Q4_K.gguf", "https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/main/z_image_turbo-Q4_K.gguf", 3864250304ull},
              {"text_encoders/Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf", 2497281120ull},
-             {"vae/ae.safetensors", "https://huggingface.co/black-forest-labs/FLUX.1-schnell/resolve/main/ae.safetensors", 335304968ull},
+             {"vae/ae.safetensors", "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors", 335304388ull},
          }},
     };
     return r;
@@ -532,6 +532,7 @@ bool image_server_ensure(ImageManager& m, std::string& err) {
     }
     std::string cmd = quote_arg(exe) + " --model-dir " + quote_arg(root) + " --listen-ip 127.0.0.1 --listen-port " + std::to_string(port) + " --output-dir " +
                       quote_arg(outdir) + " --max-pending-jobs 8";
+    if (m.idle_ttl > 0) cmd += " --weight-residency-ttl " + std::to_string(m.idle_ttl);
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -574,7 +575,7 @@ bool image_server_ensure(ImageManager& m, std::string& err) {
         }
         HttpResp r = http_call(http_base(m), "GET", "/sdcpp/v1/capabilities", "", "", 5);
         if (r.status == 200) return true;
-        Sleep(150);
+        Sleep(40);
     }
     const std::string tail = tail_file(m.log_path);
     image_server_stop(m);
@@ -638,10 +639,24 @@ static std::string build_payload(const Recipe& r, const ImageRequest& req) {
         j += "\"" + std::string(slot) + "\":\"" + jq_escape(rel) + "\"";
     }
     j += "}}";
-    j += ",\"sample_params\":{\"sample_steps\":" + std::to_string(steps) + ",\"guidance\":{\"txt_cfg\":" + std::to_string(cfg) + "}";
-    if (r.sample_method && *r.sample_method) j += ",\"sample_method\":\"" + std::string(r.sample_method) + "\"";
-    if (r.scheduler && *r.scheduler) j += ",\"scheduler\":\"" + std::string(r.scheduler) + "\"";
+    j += ",\"sample_params\":{\"sample_steps\":" + std::to_string(steps) + ",\"guidance\":{\"txt_cfg\":" + std::to_string(cfg);
+    if (req.distilled_guidance >= 0.0f) {
+        char dbuf[64];
+        snprintf(dbuf, sizeof(dbuf), ",\"distilled_guidance\":%.3f", req.distilled_guidance);
+        j += dbuf;
+    }
     j += "}";
+    const std::string sampler = !req.sampler.empty() ? req.sampler : (r.sample_method ? r.sample_method : "");
+    const std::string sched = !req.scheduler.empty() ? req.scheduler : (r.scheduler ? r.scheduler : "");
+    if (!sampler.empty()) j += ",\"sample_method\":\"" + jq_escape(sampler) + "\"";
+    if (!sched.empty()) j += ",\"scheduler\":\"" + jq_escape(sched) + "\"";
+    if (req.flow_shift >= 0.0f) {
+        char fbuf[64];
+        snprintf(fbuf, sizeof(fbuf), ",\"flow_shift\":%.3f", req.flow_shift);
+        j += fbuf;
+    }
+    j += "}";
+    if (req.clip_skip > 0) j += ",\"clip_skip\":" + std::to_string(req.clip_skip);
     if (!req.init_image.empty()) j += ",\"init_image\":\"" + jq_escape(req.init_image) + "\"";
     if (!req.mask_image.empty()) j += ",\"mask_image\":\"" + jq_escape(req.mask_image) + "\"";
     if (!req.ref_images.empty()) {
@@ -698,11 +713,13 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
             err = "image job disappeared (HTTP " + std::to_string(jr.status) + ")";
             return false;
         }
-        if (now_ms() - t_poll > 30.0 * 60.0 * 1000.0) {
+        const double waited = now_ms() - t_poll;
+        if (waited > 30.0 * 60.0 * 1000.0) {
             err = "image job timed out";
             return false;
         }
-        Sleep(200);
+        // Fine polling at first for low warm latency; back off for long jobs.
+        Sleep(waited < 3000.0 ? 20 : 100);
     }
     if (job.elapsed_ms <= 0.0) job.elapsed_ms = now_ms() - t0;
     if (job.status != "completed") {

@@ -69,6 +69,7 @@ static void print_usage() {
         "  --port N          port for serve (default: 8080)\n"
         "  --models-dir DIR  models root (default: models); image models live in DIR/sd\n"
         "  --sd-dir DIR      directory with sd-server.exe for image generation (default: runtime/sd)\n"
+        "  --image-idle-ttl SEC  serve: unload image weights from VRAM after SEC idle seconds (default 300; <=0 never)\n"
         "  --recipe NAME     image recipe for `image` (alias for -m)\n"
         "  --negative TEXT   negative prompt for `image`\n"
         "  --cfg-scale F     CFG / guidance scale for `image`\n"
@@ -112,6 +113,7 @@ struct Options {
     std::string logits_out;
     std::string models_dir = "models";
     std::string sd_dir = "runtime/sd";
+    int image_idle_ttl = 300;
     std::string output_path;
     std::string negative;
     float cfg_scale = -1.0f;
@@ -279,6 +281,10 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--sd-dir");
             if (!v) return false;
             o.sd_dir = v;
+        } else if (a == "--image-idle-ttl") {
+            const char* v = need("--image-idle-ttl");
+            if (!v) return false;
+            o.image_idle_ttl = atoi(v);
         } else if (a == "--recipe") {
             const char* v = need("--recipe");
             if (!v) return false;
@@ -945,6 +951,7 @@ int main(int argc, char** argv) {
         so.spec_min_match = o.spec_min_match;
         so.models_dir = o.models_dir;
         so.sd_dir = o.sd_dir;
+        so.image_idle_ttl = o.image_idle_ttl;
         return serve_run(so);
     }
     if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {
