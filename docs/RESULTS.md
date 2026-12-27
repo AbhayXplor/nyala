@@ -564,35 +564,129 @@ Added `gemma3`: QK-norm, GeGLU, four norms per layer, sliding-window pattern
 5 local : 1 global with per-layer RoPE base (1e4 local, 1e6 global) and linear
 RoPE scaling on global layers when `rope.scaling.type = linear` (4B/12B
 factor 8). SWA is implemented with a second mask input per graph (causal mask
-for global layers, windowed mask for local layers); the KV cache itself stays
-full-context for all layers.
+for global layers, windowed mask for local layers). Initially the KV cache
+stayed full-context for all layers; a later change (section 5b-ter) packs the
+local layers into a ring cache.
 
-Correctness: `tests/verify.py` now has gemma3-1b-Q4_K_M (stamp
-`20261227_162616`, 11 PASS / 11 INFO / 0 FAIL). Gemma3-1B CPU logits are
-bit-identical to llama.cpp and greedy text is exact; CUDA KLD 0.000004 /
-0.000011, text exact. Gemma3-4B Q4_K_M 24-token greedy text equals
-llama-completion on CPU and on CUDA (including the linear RoPE scaling on the
-global layers).
+Correctness: `tests/verify.py` has gemma3-1b-Q4_K_M (latest stamp
+`20261227_172834`, 12 PASS / 12 INFO / 0 FAIL with the ring-wrap prompt).
+Gemma3-1B CPU logits are bit-identical to llama.cpp and greedy text is exact;
+CUDA KLD 0.000004 / 0.000011 on short prompts (text exact) and 0.001812 on the
+~870-token ring-wrap prompt (text and argmax exact). Gemma3-4B Q4_K_M
+24-token greedy text equals llama-completion on CPU and on CUDA (including the
+linear RoPE scaling on the global layers).
 
 Bench (pp256/tg64, single run; nyala `bench --bench-tokens 256` decodes at
 depth 256 while llama-bench `tg64` runs at depth 0, so the tg ratios below are
-slightly pessimistic for nyala):
+slightly pessimistic for nyala). `bench` used to stop at EOS (only 1 decode
+step on Gemma 3), so these numbers were re-measured after the fix that makes
+`bench` always generate all `-n` tokens:
 
 | model | device | nyala pp / tg | llama.cpp pp / tg | nyala ratio |
 |---|---|---:|---:|---|
-| gemma3-1b Q4_K_M | CPU | 165.7 / 47.4 | 187.4 / 34.5 | 0.88x / 1.37x |
-| gemma3-1b Q4_K_M | CUDA | 11843 / 201.3 | 10350 / 200.4 | 1.14x / 1.00x |
-| gemma3-4b Q4_K_M | CPU | 101.7 / 15.4 | 56.5 / 11.8 | 1.80x / 1.30x |
-| gemma3-4b Q4_K_M | CUDA `--fit` | 3970 / 77.1 | 4142 / 77.8 | 0.96x / 0.99x |
+| gemma3-1b Q4_K_M | CPU | 181.6 / 47.8 | 187.4 / 34.5 | 0.97x / 1.39x |
+| gemma3-1b Q4_K_M | CUDA | 11174 / 199.0 | 10350 / 200.4 | 1.08x / 0.99x |
+| gemma3-4b Q4_K_M | CPU | 106.1 / 16.0 | 56.5 / 11.8 | 1.88x / 1.36x |
+| gemma3-4b Q4_K_M | CUDA (ctx 8192) | 4066 / 77.0 | 4142 / 77.8 | 0.98x / 0.99x |
 
 Gemma 3 has a large share of sliding-window layers. llama.cpp's CPU path is
-notably slower than nyala on this architecture (1.3-1.8x here), while CUDA is
-at parity. Single runs, so treat as indicative; CPU gemma3 prefill at 1B was
-0.88x.
+notably slower than nyala on this architecture (1.4-1.9x here), while CUDA is
+at parity. Single runs, so treat as indicative.
 
-`--fit` on Gemma3-4B: 35/35 units, f16 KV, ctx 512 est 2368 + 68 MiB, spare
-4151 MiB. KV is 136 KiB per token (34 layers, 4 KV heads, head_dim 256); not
-compressed by the sliding window, unlike llama.cpp's SWA cache.
+`--fit` on Gemma3-4B: 35/35 units, f16 KV. Before the ring cache, ctx 512 was
+2368 + 68 MiB. KV was 136 KiB per token (34 layers, 4 KV heads, head_dim 256)
+with the full-context mask-only SWA.
+
+## 5b-ter. Gemma 3 / GPT-OSS sliding-window ring cache
+
+llama.cpp gives SWA layers their own smaller cache with position-driven cell
+reuse (`llama_kv_cache_iswa`, SWA size `pad(n_swa + n_ubatch, 256)`). nyala now
+packs local layers into a ring of `R = min(n_ctx_pad, pad(swa_window +
+max(n_batch,128) - 1, 256))` rows: row = `pos % R` (second index input
+`k_idxs_swa`), and the window mask over `min(bucket, R)` rows maps row `r` to
+position `p = r + floor((q - r)/R)*R`, visible iff `q - p < W`. `R >= W +
+batch - 1` is needed because a batch writes all rows before attention reads;
+it also makes speculative rollback safe (stale rows from rejected drafts are
+always outside the window). The fit planner, `-c 0` auto context and
+`model_auto_ctx` now use per-layer row counts (`kv_rows[il]`).
+
+Correctness: verify stamp `20261227_172834` adds a ~870-token Gemma3-1B
+prompt (ring = 768 rows, wraps four times): CPU logits bit-identical to
+llama.cpp (`maxdiff 0.00000`, `KLD 0`), CUDA text exact. GPT-OSS long prompt
+(345 tokens at ctx 512) matches llama CUDA text exactly. Gemma3-4B and 1B with
+1100+ token prompts (`-c 2048`, ring wraps: 1B/768 rows) greedy text equals
+llama-completion on CPU and CUDA.
+
+Long-context decode with the ring (Gemma 3, CUDA, Q4_K_M, pp/tg = tok/s):
+
+| depth | 1B nyala tg | 1B llama tg | 4B nyala tg | 4B llama tg |
+|---|---:|---:|---:|---:|
+| 0 | 199.0 | 203.8 | 77.0 | 77.9 |
+| 2048 | 205.3 | 202.9 | 74.0 | 73.8 |
+| 4096 | 202.2 | 200.6 | 72.8 | 72.8 |
+
+llama = `llama-bench -p 1 -n 64 -d D -fa 1 -ngl 99`; nyala = `bench
+--bench-tokens D -n 64`. Before the ring, Gemma3-4B decode at depth 4096
+would have attended over 4096 rows on the 29 local layers.
+
+KV memory with the ring (CUDA, ctx 8192, f16): Gemma3-1B 48.5 MiB (213 MiB
+full-context), Gemma3-4B 305.0 MiB (1067 MiB full-context, 3.5x smaller).
+`--fit -c 0` on Gemma3-4B now reaches **ctx 131072** on the 8 GB card: plan
+35/35 GPU layers, 2368 MiB weights + 2705 MiB KV, 1514 MiB spare; engine
+loads it (`kv_gpu=2705`).
+
+Also fixed while adding Gemma 3: CUDA quantized KV buffers reserve one guard
+row per tensor (`ggml_backend_buft_get_alloc_size` > `ggml_nbytes`). The engine
+packed KV tensors by raw nbytes, so quantized KV + CUDA could overflow the last
+tensor (assert in `ggml_backend_tensor_alloc`). KV placement now uses the
+buffer type's alloc size; q8_0 KV with rotation works on Gemma3-1B CUDA and
+Qwen3-0.6B CUDA.
+
+## 5b-quater. GPT-OSS-20B MXFP4 (`gpt-oss` architecture)
+
+Added `gpt-oss` (also read as `gptoss`): GQA 64/8 heads, head_dim 64, Q/K/V/O
+biases, attention sinks (`attn_sinks.weight`, `ggml_flash_attn_ext_add_sinks` /
+`ggml_soft_max_add_sinks`), alternating SWA 128 (even layers, ring cache) and
+full attention, YaRN RoPE (freq_scale 1/32, ext_factor 1, n_ctx_orig 4096,
+beta 32/1, mscale by ggml), RMSNorm + post-attention norm, MoE 32 experts
+top-4 with MXFP4 weights, per-expert biases (`ggml_add_id`), top-4 chosen on
+raw logits + bias, softmax over the 4 selected logits, `ggml_swiglu_oai(gate,
+up, 1.702, 7.0)`. Expert weights and biases follow `--n-cpu-moe`. Model: 12.1 GB
+`ggml-org/gpt-oss-20b-GGUF/gpt-oss-20b-MXFP4.gguf`.
+
+Correctness (`tests/gpt_oss.py --long`, CUDA, `--fit` vs `llama-completion
+-ncmoe 13 -fa 1`): short prompt 16-token greedy text exact; 345-token prompt
+exact (ring for gpt-oss at -c 512 is 512 rows). On CPU the first tokens match
+llama.cpp, then the text follows whichever flash-attention/softmax path
+llama-completion uses (nyala matches each llama setting on its own path).
+
+Bench (CUDA, 6 threads, fa=1, MXFP4, single runs):
+
+| placement | nyala pp / tg | llama-bench pp / tg | nyala ratio |
+|---|---:|---:|---|
+| hybrid, 13 of 24 expert layers on CPU | 92.5 / 33.6 | 274.4 / 36.8 | 0.34x / 0.91x |
+| hybrid, 24 experts on CPU | 34.5 / 15.8 | 181.1 / 23.9 | 0.19x / 0.66x |
+| CPU only | 32.0 / 13.8 | 38.6-48.0 / 13.8 | 0.67-0.83x / 1.00x |
+
+`--fit -c 0` chooses 13/24 CPU expert layers, f16 KV and grows ctx to 12032
+(weights 6292 MiB, KV 294 MiB, spare 1 MiB); plan and engine agree
+(`kv_gpu=294`). This runs a 20.9B-parameter model on the 8 GB card at ~33
+tok/s decode.
+
+Why prefill is slow: nyala's batched CPU expert matmuls (`mul_mat_id` with
+MXFP4 weights) take about 3x longer per layer than llama.cpp's on the same
+machine and runtime; decode (memory bound) is close. Tried: CPU_REPACK in
+hybrid mode (all MXFP4 expert tensors repacked, 5244 MiB) made prefill slower
+for both gpt-oss (85 vs 95 pp) and Qwen3-30B-A3B (89 vs 120 pp), so hybrid
+CPU tensors stay un-repacked (`NYALA_NO_REPACK` switch removed). Note llama.cpp
+hybrid is also faster than its own CPU-only mode at the same code (`--repack 1`
+CPU-only pp 38.6 vs `--repack 0` pp 48.0 for gpt-oss CPU-only), so the gap is
+in the CPU expert GEMM path, not in graph structure. Open item. CPU-only
+gpt-oss is 32/13.8 vs llama 38.6-48.0/13.8.
+
+Also fixed: `bench` no longer stops at EOS (one decode step only), and the
+`--fit -c 0` growth for non-SWA models double-counted `ngl-1` in the KV size
+(Qwen3-0.6B printed `est gpu_kv=100352 MiB`; now 3584 MiB).
 
 Bug fixed while testing: CUDA quantized KV buffers reserve one guard row per
 tensor (`ggml_backend_buft_get_alloc_size` > `ggml_nbytes`). The engine packed

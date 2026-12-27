@@ -2,6 +2,7 @@
 // Links the prebuilt llama.dll / ggml runtime only; not part of the nyala engine.
 #include "llama.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -85,18 +86,25 @@ int main(int argc, char** argv) {
     }
     tokens.resize((size_t) rc);
 
-    llama_batch batch = llama_batch_init((int32_t) tokens.size(), 0, 1);
-    batch.n_tokens = (int32_t) tokens.size();
-    for (int i = 0; i < (int) tokens.size(); ++i) {
-        batch.token[i] = tokens[(size_t) i];
-        batch.pos[i] = i;
-        batch.n_seq_id[i] = 1;
-        batch.seq_id[i][0] = 0;
-        batch.logits[i] = (i == (int) tokens.size() - 1) ? 1 : 0;
-    }
-    if (llama_decode(ctx, batch) != 0) {
-        fprintf(stderr, "llama_decode failed\n");
-        return 1;
+    // Feed the prompt in batches of the context batch size (64) and ask for
+    // the logits of the last token only. This also covers prompts longer than
+    // one batch (e.g. the sliding-window ring cache test prompt).
+    const int n_batch = (int) cp.n_batch;
+    llama_batch batch = llama_batch_init(n_batch, 0, 1);
+    for (int off = 0; off < (int) tokens.size(); off += n_batch) {
+        const int nt = std::min(n_batch, (int) tokens.size() - off);
+        batch.n_tokens = nt;
+        for (int i = 0; i < nt; ++i) {
+            batch.token[i] = tokens[(size_t) (off + i)];
+            batch.pos[i] = off + i;
+            batch.n_seq_id[i] = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i] = (off + i == (int) tokens.size() - 1) ? 1 : 0;
+        }
+        if (llama_decode(ctx, batch) != 0) {
+            fprintf(stderr, "llama_decode failed at offset %d\n", off);
+            return 1;
+        }
     }
     const float* logits = llama_get_logits_ith(ctx, -1);
     const int n_vocab = llama_vocab_n_tokens(vocab);

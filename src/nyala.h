@@ -76,6 +76,7 @@ enum class Arch {
     QWEN2,       // qwen2: dense transformer (RMSNorm, GQA, q/k/v biases, RoPE NEOX, SwiGLU)
     QWEN3_MOE,   // qwen3moe: Qwen3 attention (QK-norm, RoPE NEOX) + MoE FFN (no shared expert)
     GEMMA3,      // gemma3: QK-norm, GeGLU, 4 norms per layer, sliding-window pattern
+    OPENAI_MOE,  // gpt-oss: MXFP4 MoE, attention sinks, SWA window, YaRN RoPE, swiglu_oai
 };
 
 const char* arch_name(Arch a);
@@ -110,8 +111,16 @@ struct HParams {
     uint32_t swa_window = 0;
     uint32_t swa_pattern = 6;
     float rope_freq_base_swa = 10000.0f;  // RoPE base of sliding-window layers
+    // Additional RoPE parameters (GPT-OSS YaRN: ext_factor > 0 enables the
+    // YaRN extrapolation with the built-in mscale = 1 + 0.1*ln(1/freq_scale)).
+    int rope_n_ctx_orig = 0;
+    float rope_ext_factor = 0.0f;
+    float rope_attn_factor = 1.0f;
+    float rope_beta_fast = 32.0f;
+    float rope_beta_slow = 1.0f;
 
-    bool is_swa(uint32_t il) const { return arch == Arch::GEMMA3 && swa_pattern > 1 && (il % swa_pattern) != (swa_pattern - 1); }
+    bool is_swa(uint32_t il) const { return (arch == Arch::GEMMA3 || arch == Arch::OPENAI_MOE) && swa_pattern > 1 && (il % swa_pattern) != (swa_pattern - 1); }
+    bool has_swa() const { return (arch == Arch::GEMMA3 || arch == Arch::OPENAI_MOE) && swa_window > 0 && swa_pattern > 1; }
 
     uint32_t kv_heads() const { return n_head_kv ? n_head_kv : n_head; }
     uint32_t kv_embd() const { return kv_heads() * head_dim_v; }
@@ -263,6 +272,11 @@ struct Engine {
     ggml_type kv_type_v = GGML_TYPE_F16;
     // Row j of a cache holds the concatenated heads for token position j.
     int n_ctx_pad = 0;  // n_ctx rounded up to kv_pad (graph bucket size)
+    // Gemma 3 sliding-window layers use a packed ring cache of swa_cache_rows
+    // rows (row = pos % swa_cache_rows) instead of n_ctx_pad rows. 0 = every
+    // layer is full context. kv_rows[il] is the row count of layer il.
+    int swa_cache_rows = 0;
+    std::vector<int> kv_rows;
     ggml_context* kv_ctx = nullptr;
     ggml_backend_buffer_t kv_buf = nullptr;      // KV for GPU-resident layers
     ggml_backend_buffer_t kv_buf_cpu = nullptr;  // KV for CPU-resident layers
@@ -298,6 +312,7 @@ struct Engine {
     ggml_tensor* p_inp_ids = nullptr;
     ggml_tensor* p_inp_pos = nullptr;
     ggml_tensor* p_k_idxs = nullptr;
+    ggml_tensor* p_k_idxs_swa = nullptr;  // Gemma 3 ring rows: pos % swa_cache_rows
     ggml_tensor* p_mask = nullptr;
     ggml_tensor* p_mask_swa = nullptr;  // Gemma 3 sliding-window layers only
     ggml_tensor* p_logits = nullptr;
@@ -314,6 +329,7 @@ struct Engine {
     ggml_tensor* d_inp_ids = nullptr;
     ggml_tensor* d_inp_pos = nullptr;
     ggml_tensor* d_k_idxs = nullptr;
+    ggml_tensor* d_k_idxs_swa = nullptr;
     ggml_tensor* d_mask = nullptr;
     ggml_tensor* d_mask_swa = nullptr;
     ggml_tensor* d_logits = nullptr;
@@ -326,6 +342,7 @@ struct Engine {
     ggml_tensor* v_inp_ids = nullptr;
     ggml_tensor* v_inp_pos = nullptr;
     ggml_tensor* v_k_idxs = nullptr;
+    ggml_tensor* v_k_idxs_swa = nullptr;
     ggml_tensor* v_mask = nullptr;
     ggml_tensor* v_mask_swa = nullptr;
     ggml_tensor* v_logits = nullptr;
