@@ -3,6 +3,22 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Tied-embedding output head on GPU: `token_embd.weight` now follows the head
+  device instead of always staying on CPU. For tied models (no
+  `output.weight`, Qwen3-0.6B) the full-vocab output matmul used to run on CPU
+  every token (2 of 1013 CUDA graph nodes); now it runs on the GPU. Qwen3
+  Q4_K_M on CUDA: GPU weights 251 -> 373 MiB, graph nodes 1013/1013 on CUDA
+  (was 1013 CUDA + 2 CPU), steady-state decode graph compute ~5.2 -> 2.6-2.9
+  ms/token (bucket 512), n-gram spec decode on repeated code ~598 -> 1000-1260
+  tok/s, and CUDA logits now match llama.cpp much closer (Qwen3 Q4 KLD 0.0010
+  -> 0.000000, Granite MoE 0.0022/0.0037 -> 0.000001/0.000008, all greedy
+  texts exact).
+- Pinned host staging buffer with async logits readback
+  (`ggml_backend_tensor_get_async` into a host buffer type allocation, then one
+  scheduler sync) for prefill/decode/verify logits, and async input uploads
+  (`ggml_backend_tensor_set_async`) on the CUDA stream;
+  `eval_batch_logits` fetches all verify rows at once and `logits_row` reads the
+  host copy.
 - Greedy n-gram speculative decoding (`--spec N`, `--spec-min-match M`, default
   off) for `generate`, `bench` and `serve`: n-gram lookahead drafter, fixed-size
   verify graph with all-position logits (`Engine::eval_batch_logits` /

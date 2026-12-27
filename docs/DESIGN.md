@@ -48,9 +48,12 @@ version).
 ## Memory and placement
 
 * Weights: placed per tensor. `-ngl` selects the last N layer units for the
-  GPU (blocks plus the output head; token embeddings stay on CPU).
-  `--n-cpu-moe N` keeps routed expert tensors (`*_exps.weight`) of the first N
-  layers on CPU while the rest of their layer stays on GPU. GPU weights go to
+  GPU (blocks plus the output head). `token_embd.weight` follows the head
+  device: when embeddings are tied (no `output.weight`) it is the output head,
+  so a GPU head reads it on the GPU and `model_fit_plan` counts it in the head
+  bytes. On CPU it stays in the normal buffer for `GET_ROWS` and is not
+  repacked. `--n-cpu-moe N` keeps routed expert tensors (`*_exps.weight`) of
+  the first N layers on CPU while the rest of their layer stays on GPU. GPU weights go to
   one GPU buffer, CPU weights to one CPU buffer; on CPU, quantized matmul
   weights that pass `ggml_backend_dev_supports_op` for `MUL_MAT`/`MUL_MAT_ID`
   are placed in the CPU backend's `CPU_REPACK` extra buffer type (interleaved
@@ -61,6 +64,11 @@ version).
   `ggml_row_size` per type.
 * Scheduler: created with `op_offload=false`. nyala does its own placement, so
   the scheduler must not copy host weights to VRAM behind the memory budget.
+* GPU host I/O: inputs use `ggml_backend_tensor_set_async` on the backend
+  stream. Logits use `ggml_backend_tensor_get_async` into a pinned host buffer
+  (`ggml_backend_dev_host_buffer_type`, grown on demand) plus one
+  `ggml_backend_sched_synchronize`, then a host copy. The verify graph copies
+  all rows once into `v_logits_host`.
 * Guards: `model_load` rejects GPU weights that do not fit free device memory;
   `Engine::init` rejects KV cache that does not fit; `-c 0` (`model_auto_ctx`)
   computes the largest context (multiple of 256, at most 32768) that fits after

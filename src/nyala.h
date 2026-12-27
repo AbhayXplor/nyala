@@ -311,6 +311,12 @@ struct Engine {
     ggml_tensor* v_k_idxs = nullptr;
     ggml_tensor* v_mask = nullptr;
     ggml_tensor* v_logits = nullptr;
+    std::vector<float> v_logits_host;  // host copy of verify logits (all rows)
+    // Pinned host staging buffer for async logits readback (GPU mode).
+    ggml_backend_buffer_type_t host_buft = nullptr;
+    ggml_backend_buffer_t stage_buf = nullptr;
+    uint8_t* stage_ptr = nullptr;
+    size_t stage_bytes = 0;
     static constexpr int graph_max_nodes = 8192;
     static constexpr int kv_pad = 256;  // n_kv granularity; keeps graph shapes stable
 
