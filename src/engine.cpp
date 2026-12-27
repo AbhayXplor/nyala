@@ -167,7 +167,8 @@ struct BuildCtx {
     ggml_cgraph* gf = nullptr;
     ggml_tensor* inp_pos = nullptr;
     ggml_tensor* inp_k_idxs = nullptr;  // I64[n_tokens], destination rows in the KV cache
-    ggml_tensor* mask = nullptr;        // F32[n_kv_pad, n_tokens]
+    ggml_tensor* mask = nullptr;        // F32/F16[n_kv_pad, n_tokens] causal mask
+    ggml_tensor* mask_swa = nullptr;    // Gemma 3: sliding-window mask for local layers
     int n_past = 0;
     int n_tokens = 0;
     int n_kv = 0;  // padded KV view width (bucket)
@@ -217,8 +218,15 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     // Llama 3.x RoPE frequency factors (per-layer copy, or the global tensor).
     ggml_tensor* rope_ff = m.blk(il, "rope_freqs.weight");
     if (!rope_ff) rope_ff = m.get("rope_freqs.weight");
-    q = ggml_rope_ext(ctx, q, b.inp_pos, rope_ff, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
-    k = ggml_rope_ext(ctx, k, b.inp_pos, rope_ff, (int) hp.n_rot, hp.rope_type, 0, hp.rope_freq_base, hp.rope_freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
+    // Gemma 3: sliding-window layers use their own RoPE base and no scaling.
+    float rope_base = hp.rope_freq_base;
+    float rope_scale = hp.rope_freq_scale;
+    if (hp.arch == Arch::GEMMA3 && hp.is_swa((uint32_t) il)) {
+        rope_base = hp.rope_freq_base_swa;
+        rope_scale = 1.0f;
+    }
+    q = ggml_rope_ext(ctx, q, b.inp_pos, rope_ff, (int) hp.n_rot, hp.rope_type, 0, rope_base, rope_scale, 0.0f, 1.0f, 32.0f, 1.0f);
+    k = ggml_rope_ext(ctx, k, b.inp_pos, rope_ff, (int) hp.n_rot, hp.rope_type, 0, rope_base, rope_scale, 0.0f, 1.0f, 32.0f, 1.0f);
 
     // Quantized KV rotation: rotate Q/K with one orthonormal Hadamard matrix and
     // V with another (unrotated again after attention). The same matrix per
@@ -259,19 +267,23 @@ static ggml_tensor* build_attention(BuildCtx& b, int il, ggml_tensor* x, bool qk
     ggml_tensor* kall = ggml_permute(ctx, k3, 0, 2, 1, 3);  // [hd, n_kv, kv_heads]
     ggml_tensor* vall = ggml_permute(ctx, v3, 0, 2, 1, 3);  // [hdv, n_kv, kv_heads]
 
+    // Gemma 3 sliding-window layers use the windowed mask.
+    ggml_tensor* amask = b.mask;
+    if (hp.arch == Arch::GEMMA3 && hp.is_swa((uint32_t) il) && b.mask_swa) amask = b.mask_swa;
+
     // q: [hd, n_head, n_tokens] -> [hd, n_tokens, n_head]
     ggml_tensor* qp = ggml_permute(ctx, q, 0, 2, 1, 3);
     ggml_tensor* o = nullptr;
     if (b.e->flash_attn) {
         // Flash attention: q [hd, n_tokens, n_head], k/v [hd, n_kv, kv_heads], mask F16 [n_kv, n_tokens].
-        ggml_tensor* fa = ggml_flash_attn_ext(ctx, qp, kall, vall, b.mask, hp.kq_scale(), 0.0f, 0.0f);
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, qp, kall, vall, amask, hp.kq_scale(), 0.0f, 0.0f);
         ggml_flash_attn_ext_set_n_kv_max(fa, (int32_t) n_kv);
         ggml_prec_set_acc(fa, GGML_PREC_F32);
         o = ggml_reshape_2d(ctx, fa, hdv * n_head, n_tokens);  // [n_head*hdv, n_tokens]
     } else {
         ggml_tensor* kq = ggml_mul_mat(ctx, kall, qp);  // [n_kv, n_tokens, n_head], GQA broadcast over head groups
         ggml_prec_set_acc(kq, GGML_PREC_F32);           // attention scores need F32 range (matches llama.cpp)
-        kq = ggml_soft_max_ext(ctx, kq, b.mask, hp.kq_scale(), 0.0f);
+        kq = ggml_soft_max_ext(ctx, kq, amask, hp.kq_scale(), 0.0f);
 
         ggml_tensor* vt = ggml_cont(ctx, ggml_transpose(ctx, vall));  // [n_kv, hdv, kv_heads]
         ggml_tensor* kqv = ggml_mul_mat(ctx, vt, kq);                  // [hdv, n_tokens, n_head]
@@ -366,6 +378,29 @@ static ggml_tensor* build_layer_dense(BuildCtx& b, int il, ggml_tensor* cur) {
     return ggml_add(ctx, down, ffn_inp);
 }
 
+// Gemma 3 layer: Q/K norm, sandwich norms (post-attention and post-FFW norm
+// before each residual add), tanh-approximated GeGLU FFN, and sliding-window
+// attention on the local layers (window mask + per-layer RoPE base).
+static ggml_tensor* build_layer_gemma3(BuildCtx& b, int il, ggml_tensor* cur) {
+    const HParams& hp = b.m->hp;
+    ggml_context* ctx = b.ctx;
+    const Model& m = *b.m;
+
+    ggml_tensor* inpSA = cur;
+    ggml_tensor* x = rms_w(ctx, cur, m.blk(il, "attn_norm.weight"), hp.rms_eps);
+    ggml_tensor* attn = build_attention(b, il, x, true);
+    attn = rms_w(ctx, attn, m.blk(il, "post_attention_norm.weight"), hp.rms_eps);
+    ggml_tensor* ffn_inp = ggml_add(ctx, attn, inpSA);
+
+    x = rms_w(ctx, ffn_inp, m.blk(il, "ffn_norm.weight"), hp.rms_eps);
+    ggml_tensor* gate = ggml_mul_mat(ctx, m.blk(il, "ffn_gate.weight"), x);
+    ggml_tensor* up = ggml_mul_mat(ctx, m.blk(il, "ffn_up.weight"), x);
+    ggml_tensor* h = ggml_geglu_split(ctx, gate, up);
+    ggml_tensor* down = ggml_mul_mat(ctx, m.blk(il, "ffn_down.weight"), h);
+    down = rms_w(ctx, down, m.blk(il, "post_ffw_norm.weight"), hp.rms_eps);
+    return ggml_add(ctx, down, ffn_inp);
+}
+
 static ggml_tensor* build_layer_granite_moe(BuildCtx& b, int il, ggml_tensor* cur) {
     const HParams& hp = b.m->hp;
     ggml_context* ctx = b.ctx;
@@ -394,7 +429,7 @@ static ggml_tensor* build_layer_granite_moe(BuildCtx& b, int il, ggml_tensor* cu
 // Builds the whole model graph. Returns the logits tensor [n_vocab, 1].
 // `bucket` is the padded KV view width; positions >= n_past + n_tokens are masked.
 static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, ggml_cgraph* gf, ggml_tensor* inp_ids, ggml_tensor* inp_pos,
-                                      ggml_tensor* inp_k_idxs, ggml_tensor* mask, int n_past, int n_tokens, int bucket, bool static_decode, bool all_logits = false) {
+                                      ggml_tensor* inp_k_idxs, ggml_tensor* mask, ggml_tensor* mask_swa, int n_past, int n_tokens, int bucket, bool static_decode, bool all_logits = false) {
     const HParams& hp = m.hp;
 
     ggml_tensor* cur = ggml_get_rows(ctx, m.require("token_embd.weight"), inp_ids);  // [n_embd, n_tokens] F32
@@ -408,6 +443,7 @@ static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, gg
     b.inp_pos = inp_pos;
     b.inp_k_idxs = inp_k_idxs;
     b.mask = mask;
+    b.mask_swa = mask_swa;
     b.n_past = n_past;
     b.n_tokens = n_tokens;
     b.n_kv = bucket;
@@ -415,6 +451,8 @@ static ggml_tensor* build_model_graph(Engine& e, Model& m, ggml_context* ctx, gg
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         if (hp.arch == Arch::QWEN3) {
             cur = build_layer_qwen3(b, (int) il, cur);
+        } else if (hp.arch == Arch::GEMMA3) {
+            cur = build_layer_gemma3(b, (int) il, cur);
         } else if (hp.arch == Arch::GRANITE_MOE || hp.arch == Arch::QWEN3_MOE) {
             cur = build_layer_granite_moe(b, (int) il, cur);
         } else {
@@ -449,6 +487,30 @@ static size_t graph_mem_bytes() {
 // CPU-only mode: compute a persistent, already-allocated graph with a cached
 // ggml_cplan (ggml_backend_graph_plan_create/compute) instead of going through
 // the scheduler and re-planning every call. NYALA_CPU_PLAN=0 turns this off.
+// Host causal mask for one batch: row j covers query position n_past + j.
+// `swa` limits the visible keys to the last swa_window positions (Gemma 3).
+static void fill_mask_host(const HParams& hp, int n_past, int n_tokens, int bucket, bool swa, std::vector<float>& out) {
+    out.assign((size_t) bucket * (size_t) n_tokens, -INFINITY);
+    for (int j = 0; j < n_tokens; ++j) {
+        const int p = n_past + j;
+        const int lo = swa ? std::max(0, p - (int) hp.swa_window + 1) : 0;
+        float* row = out.data() + (size_t) j * (size_t) bucket;
+        for (int k = lo; k <= p && k < bucket; ++k) row[k] = 0.0f;
+    }
+}
+
+static void upload_input(Engine& e, ggml_tensor* t, const void* data, size_t bytes);
+
+static void upload_mask_host(Engine& e, ggml_tensor* t, const std::vector<float>& host) {
+    if (e.flash_attn) {
+        std::vector<ggml_fp16_t> m16(host.size());
+        ggml_fp32_to_fp16_row(host.data(), m16.data(), (int64_t) host.size());
+        upload_input(e, t, m16.data(), m16.size() * sizeof(ggml_fp16_t));
+    } else {
+        upload_input(e, t, host.data(), host.size() * sizeof(float));
+    }
+}
+
 static ggml_status compute_cached(Engine& e, ggml_cgraph* gf, ggml_backend_graph_plan_t& plan) {
     if (!e.env->gpu) {
         const char* v = getenv("NYALA_CPU_PLAN");
@@ -521,7 +583,7 @@ static void free_verify_graph(Engine& e) {
         e.vctx = nullptr;
     }
     e.vgraph = nullptr;
-    e.v_inp_ids = e.v_inp_pos = e.v_k_idxs = e.v_mask = e.v_logits = nullptr;
+    e.v_inp_ids = e.v_inp_pos = e.v_k_idxs = e.v_mask = e.v_mask_swa = e.v_logits = nullptr;
     e.v_n_tokens = 0;
     e.v_bucket = 0;
     e.v_logits_host.clear();
@@ -589,33 +651,14 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
     }
     const size_t k_bytes = (size_t) ggml_row_size(kv_type_k, n_embd_k) * (size_t) n_ctx_pad;
     const size_t v_bytes = (size_t) ggml_row_size(kv_type_v, n_embd_v) * (size_t) n_ctx_pad;
-    const size_t per_layer = k_bytes + v_bytes;
-    kv_bytes = per_layer * hp.n_layer;
+    kv_bytes = (k_bytes + v_bytes) * hp.n_layer;
 
     // KV cache placement follows the layer's weights: GPU-resident layers keep
     // their KV on the GPU, CPU-resident layers keep their KV in host memory
     // (needed for partial offload; llama.cpp does the same).
     const bool gpu_layer = env.gpu && model && !model->layer_dev.empty();
-    size_t gpu_kv_raw = 0, cpu_kv_raw = 0;
-    for (uint32_t il = 0; il < hp.n_layer; ++il) {
-        const bool on_gpu = gpu_layer && il < model->layer_dev.size() && model->layer_dev[(size_t) il] == 1;
-        if (on_gpu) gpu_kv_raw += per_layer;
-        else cpu_kv_raw += per_layer;
-    }
     const size_t gpu_align = env.gpu ? std::max<size_t>(ggml_backend_buft_get_alignment(env.buft), 64) : 64;
     const size_t cpu_align = (env.gpu && env.cpu_buft) ? std::max<size_t>(ggml_backend_buft_get_alignment(env.cpu_buft), 64) : 64;
-    kv_gpu_bytes = gpu_kv_raw ? (gpu_kv_raw + gpu_align - 1) / gpu_align * gpu_align : 0;
-    kv_cpu_bytes = cpu_kv_raw ? (cpu_kv_raw + cpu_align - 1) / cpu_align * cpu_align : 0;
-
-    size_t free_mem = 0, total_mem = 0;
-    ggml_backend_dev_memory(env.dev, &free_mem, &total_mem);
-    if (env.gpu && free_mem > 0 && kv_gpu_bytes + (64ull << 20) > free_mem) {
-        char buf[256];
-        snprintf(buf, sizeof(buf), "not enough device memory for KV cache: need %.0f MiB, free %.0f MiB (reduce --ctx, lower --n-gpu-layers or use --device cpu)",
-                 kv_gpu_bytes / 1048576.0, free_mem / 1048576.0);
-        err = buf;
-        return false;
-    }
 
     kv_ctx = ggml_init({ggml_tensor_overhead() * (2 * hp.n_layer + 16) + 4096, nullptr, true});
     if (!kv_ctx) {
@@ -633,9 +676,41 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
         kv_v.push_back(v);
     }
 
-    // Allocate KV in the buffer of the device that owns each layer.
+    // Exact placement sizes: a buffer type can reserve extra bytes per tensor.
+    // CUDA quantized buffers add one guard row per tensor for flash-attention
+    // reads, so pack with ggml_backend_buft_get_alloc_size, not raw nbytes.
     ggml_backend_buffer_type_t gpu_kv_buft = env.gpu ? env.buft : nullptr;
     ggml_backend_buffer_type_t cpu_kv_buft = env.gpu ? env.cpu_buft : env.buft;
+    auto kv_alloc_size = [&](ggml_backend_buffer_type_t bt, ggml_tensor* t) -> size_t {
+        const size_t n = ggml_nbytes(t);
+        if (!env.gpu || !bt) return n;
+        const size_t a = ggml_backend_buft_get_alloc_size(bt, t);
+        return a > n ? a : n;
+    };
+    auto kv_up = [](size_t v, size_t a) -> size_t { return (v + a - 1) / a * a; };
+    size_t gpu_kv_raw = 0, cpu_kv_raw = 0;
+    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        const bool on_gpu = gpu_layer && il < model->layer_dev.size() && model->layer_dev[(size_t) il] == 1;
+        ggml_tensor* ts[2] = {kv_k[(size_t) il], kv_v[(size_t) il]};
+        for (int ti = 0; ti < 2; ++ti) {
+            if (on_gpu) gpu_kv_raw += kv_up(kv_alloc_size(gpu_kv_buft, ts[ti]), gpu_align);
+            else cpu_kv_raw += kv_up(kv_alloc_size(cpu_kv_buft, ts[ti]), cpu_align);
+        }
+    }
+    kv_gpu_bytes = gpu_kv_raw ? kv_up(gpu_kv_raw, gpu_align) : 0;
+    kv_cpu_bytes = cpu_kv_raw ? kv_up(cpu_kv_raw, cpu_align) : 0;
+
+    size_t free_mem = 0, total_mem = 0;
+    ggml_backend_dev_memory(env.dev, &free_mem, &total_mem);
+    if (env.gpu && free_mem > 0 && kv_gpu_bytes + (64ull << 20) > free_mem) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "not enough device memory for KV cache: need %.0f MiB, free %.0f MiB (reduce --ctx, lower --n-gpu-layers or use --device cpu)",
+                 kv_gpu_bytes / 1048576.0, free_mem / 1048576.0);
+        err = buf;
+        return false;
+    }
+
+    // Allocate KV in the buffer of the device that owns each layer.
     if (kv_gpu_bytes > 0) {
         kv_buf = ggml_backend_buft_alloc_buffer(gpu_kv_buft, kv_gpu_bytes);
         if (!kv_buf) {
@@ -655,23 +730,22 @@ bool Engine::init(Model& m, GgmlEnv& env, int ctx_size, std::string& err) {
     size_t goff = 0, coff = 0;
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         const bool on_gpu = gpu_layer && il < model->layer_dev.size() && model->layer_dev[(size_t) il] == 1;
-        const size_t szs[2] = {k_bytes, v_bytes};
-        const ggml_tensor* ts[2] = {kv_k[(size_t) il], kv_v[(size_t) il]};
+        ggml_tensor* ts[2] = {kv_k[(size_t) il], kv_v[(size_t) il]};
         for (int ti = 0; ti < 2; ++ti) {
             if (on_gpu) {
-                goff = (goff + gpu_align - 1) / gpu_align * gpu_align;
-                if (ggml_backend_tensor_alloc(kv_buf, (ggml_tensor*) ts[ti], gbase + goff) != GGML_STATUS_SUCCESS) {
+                goff = kv_up(goff, gpu_align);
+                if (ggml_backend_tensor_alloc(kv_buf, ts[ti], gbase + goff) != GGML_STATUS_SUCCESS) {
                     err = "KV cache tensor allocation failed (GPU)";
                     return false;
                 }
-                goff += szs[ti];
+                goff += kv_up(kv_alloc_size(gpu_kv_buft, ts[ti]), gpu_align);
             } else {
-                coff = (coff + cpu_align - 1) / cpu_align * cpu_align;
-                if (ggml_backend_tensor_alloc(kv_buf_cpu, (ggml_tensor*) ts[ti], cbase + coff) != GGML_STATUS_SUCCESS) {
+                coff = kv_up(coff, cpu_align);
+                if (ggml_backend_tensor_alloc(kv_buf_cpu, ts[ti], cbase + coff) != GGML_STATUS_SUCCESS) {
                     err = "KV cache tensor allocation failed (CPU)";
                     return false;
                 }
-                coff += szs[ti];
+                coff += kv_up(kv_alloc_size(cpu_kv_buft, ts[ti]), cpu_align);
             }
         }
     }
@@ -763,7 +837,7 @@ void Engine::free() {
         dctx = nullptr;
     }
     dgraph = nullptr;
-    d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_logits = nullptr;
+    d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_mask_swa = d_logits = nullptr;
     d_bucket = 0;
     if (vctx) {
         if (sched) ggml_backend_sched_reset(sched);
@@ -771,7 +845,7 @@ void Engine::free() {
         vctx = nullptr;
     }
     vgraph = nullptr;
-    v_inp_ids = v_inp_pos = v_k_idxs = v_mask = v_logits = nullptr;
+    v_inp_ids = v_inp_pos = v_k_idxs = v_mask = v_mask_swa = v_logits = nullptr;
     v_n_tokens = 0;
     v_bucket = 0;
     if (gctx) {
@@ -780,7 +854,7 @@ void Engine::free() {
         gctx = nullptr;
     }
     pgraph = nullptr;
-    p_inp_ids = p_inp_pos = p_k_idxs = p_mask = p_logits = nullptr;
+    p_inp_ids = p_inp_pos = p_k_idxs = p_mask = p_mask_swa = p_logits = nullptr;
     p_n_tokens = 0;
     p_bucket = 0;
     if (sched) {
@@ -851,7 +925,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
             ggml_free(dctx);
             dctx = nullptr;
             dgraph = nullptr;
-            d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_logits = nullptr;
+            d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_mask_swa = d_logits = nullptr;
             d_bucket = 0;
         }
         // Reuse the prefill graph when the shape (n_tokens, bucket) is unchanged.
@@ -860,12 +934,11 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
             ggml_backend_sched_reset(sched);
             ggml_free(gctx);
             gctx = nullptr;
-            p_inp_ids = p_inp_pos = p_k_idxs = p_mask = p_logits = nullptr;
+            p_inp_ids = p_inp_pos = p_k_idxs = p_mask = p_mask_swa = p_logits = nullptr;
             p_n_tokens = 0;
             p_bucket = 0;
         }
 
-        std::vector<float> mask_host;
         if (!gctx) {
         gctx = ggml_init({graph_mem_bytes(), nullptr, true});
         if (!gctx) {
@@ -887,8 +960,14 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         ggml_tensor* mask = ggml_new_tensor_2d(gctx, flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, bucket, n_tokens);
         ggml_set_name(mask, "kq_mask");
         ggml_set_input(mask);
+        ggml_tensor* mask_swa = nullptr;
+        if (hp.arch == Arch::GEMMA3) {
+            mask_swa = ggml_new_tensor_2d(gctx, flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, bucket, n_tokens);
+            ggml_set_name(mask_swa, "kq_mask_swa");
+            ggml_set_input(mask_swa);
+        }
 
-        ggml_tensor* logits = build_model_graph(*this, *model, gctx, gf_new, inp_ids, inp_pos, inp_k_idxs, mask, n_past, n_tokens, bucket, false);
+        ggml_tensor* logits = build_model_graph(*this, *model, gctx, gf_new, inp_ids, inp_pos, inp_k_idxs, mask, mask_swa, n_past, n_tokens, bucket, false);
 
         if (!ggml_backend_sched_alloc_graph(sched, gf_new)) {
             err = "ggml_backend_sched_alloc_graph failed";
@@ -899,6 +978,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         p_inp_pos = inp_pos;
         p_k_idxs = inp_k_idxs;
         p_mask = mask;
+        p_mask_swa = mask_swa;
         p_logits = logits;
         p_n_tokens = n_tokens;
         p_bucket = bucket;
@@ -908,14 +988,12 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         ggml_tensor* inp_pos = p_inp_pos;
         ggml_tensor* inp_k_idxs = p_k_idxs;
         ggml_tensor* mask = p_mask;
+        ggml_tensor* mask_swa = p_mask_swa;
         ggml_tensor* logits = p_logits;
         ggml_cgraph* gf = pgraph;
 
-        mask_host.assign((size_t) bucket * n_tokens, -INFINITY);
-        for (int j = 0; j < n_tokens; ++j) {
-            float* row = mask_host.data() + (size_t) j * bucket;
-            for (int k = 0; k <= n_past + j; ++k) row[k] = 0.0f;
-        }
+        std::vector<float> mask_host;
+        fill_mask_host(hp, n_past, n_tokens, bucket, false, mask_host);
         std::vector<int32_t> ids32((size_t) n_tokens), pos32((size_t) n_tokens);
         std::vector<int64_t> kidx((size_t) n_tokens);
         for (int i = 0; i < n_tokens; ++i) {
@@ -926,12 +1004,11 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         upload_input(*this, inp_ids, ids32.data(), ids32.size() * sizeof(int32_t));
         upload_input(*this, inp_pos, pos32.data(), pos32.size() * sizeof(int32_t));
         upload_input(*this, inp_k_idxs, kidx.data(), kidx.size() * sizeof(int64_t));
-        if (flash_attn) {
-            std::vector<ggml_fp16_t> m16(mask_host.size());
-            ggml_fp32_to_fp16_row(mask_host.data(), m16.data(), (int64_t) mask_host.size());
-            upload_input(*this, mask, m16.data(), m16.size() * sizeof(ggml_fp16_t));
-        } else {
-            upload_input(*this, mask, mask_host.data(), mask_host.size() * sizeof(float));
+        upload_mask_host(*this, mask, mask_host);
+        if (mask_swa) {
+            std::vector<float> swa_host;
+            fill_mask_host(hp, n_past, n_tokens, bucket, true, swa_host);
+            upload_mask_host(*this, mask_swa, swa_host);
         }
 
         const bool prof = getenv("NYALA_PROFILE") != nullptr;
@@ -960,7 +1037,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         ggml_free(dctx);
         dctx = nullptr;
         dgraph = nullptr;
-        d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_logits = nullptr;
+        d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_mask_swa = d_logits = nullptr;
         d_bucket = 0;
     }
     if (!dgraph) {
@@ -969,7 +1046,7 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
             ggml_backend_sched_reset(sched);
             ggml_free(gctx);
             gctx = nullptr;
-            p_inp_ids = p_inp_pos = p_k_idxs = p_mask = p_logits = nullptr;
+            p_inp_ids = p_inp_pos = p_k_idxs = p_mask = p_mask_swa = p_logits = nullptr;
             p_n_tokens = 0;
             p_bucket = 0;
             pgraph = nullptr;
@@ -999,8 +1076,14 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
         d_mask = ggml_new_tensor_2d(dctx, flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, bucket, 1);
         ggml_set_name(d_mask, "kq_mask");
         ggml_set_input(d_mask);
+        d_mask_swa = nullptr;
+        if (hp.arch == Arch::GEMMA3) {
+            d_mask_swa = ggml_new_tensor_2d(dctx, flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, bucket, 1);
+            ggml_set_name(d_mask_swa, "kq_mask_swa");
+            ggml_set_input(d_mask_swa);
+        }
 
-        d_logits = build_model_graph(*this, *model, dctx, dgraph, d_inp_ids, d_inp_pos, d_k_idxs, d_mask, n_past, 1, bucket, true);
+        d_logits = build_model_graph(*this, *model, dctx, dgraph, d_inp_ids, d_inp_pos, d_k_idxs, d_mask, d_mask_swa, n_past, 1, bucket, true);
         d_bucket = bucket;
 
         if (!ggml_backend_sched_alloc_graph(sched, dgraph)) {
@@ -1016,14 +1099,13 @@ bool Engine::eval(const std::vector<int>& tokens, std::vector<float>& logits_las
     upload_input(*this, d_inp_ids, &id32, sizeof(id32));
     upload_input(*this, d_inp_pos, &pos32, sizeof(pos32));
     upload_input(*this, d_k_idxs, &kidx, sizeof(kidx));
-    std::vector<float> mask_host((size_t) bucket, -INFINITY);
-    for (int k = 0; k <= n_past && k < bucket; ++k) mask_host[(size_t) k] = 0.0f;
-    if (flash_attn) {
-        std::vector<ggml_fp16_t> m16((size_t) bucket);
-        ggml_fp32_to_fp16_row(mask_host.data(), m16.data(), (int64_t) bucket);
-        upload_input(*this, d_mask, m16.data(), m16.size() * sizeof(ggml_fp16_t));
-    } else {
-        upload_input(*this, d_mask, mask_host.data(), mask_host.size() * sizeof(float));
+    std::vector<float> mask_host;
+    fill_mask_host(hp, n_past, 1, bucket, false, mask_host);
+    upload_mask_host(*this, d_mask, mask_host);
+    if (d_mask_swa) {
+        std::vector<float> swa_host;
+        fill_mask_host(hp, n_past, 1, bucket, true, swa_host);
+        upload_mask_host(*this, d_mask_swa, swa_host);
     }
 
     const bool prof = getenv("NYALA_PROFILE") != nullptr;
@@ -1055,6 +1137,7 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
         return false;
     }
     const int bucket = std::min(n_ctx_pad, pad_up(n_past + n_tokens, kv_pad));
+    const HParams& hp = model->hp;
 
     if (vgraph && (v_n_tokens != n_tokens || v_bucket != bucket)) {
         free_plan(*this, v_plan);
@@ -1062,7 +1145,7 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
         ggml_free(vctx);
         vctx = nullptr;
         vgraph = nullptr;
-        v_inp_ids = v_inp_pos = v_k_idxs = v_mask = v_logits = nullptr;
+        v_inp_ids = v_inp_pos = v_k_idxs = v_mask = v_mask_swa = v_logits = nullptr;
         v_n_tokens = 0;
         v_bucket = 0;
     }
@@ -1073,7 +1156,7 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
             ggml_free(dctx);
             dctx = nullptr;
             dgraph = nullptr;
-            d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_logits = nullptr;
+            d_inp_ids = d_inp_pos = d_k_idxs = d_mask = d_mask_swa = d_logits = nullptr;
             d_bucket = 0;
         }
         if (gctx) {
@@ -1082,7 +1165,7 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
             ggml_free(gctx);
             gctx = nullptr;
             pgraph = nullptr;
-            p_inp_ids = p_inp_pos = p_k_idxs = p_mask = p_logits = nullptr;
+            p_inp_ids = p_inp_pos = p_k_idxs = p_mask = p_mask_swa = p_logits = nullptr;
             p_n_tokens = 0;
             p_bucket = 0;
         }
@@ -1104,7 +1187,13 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
         v_mask = ggml_new_tensor_2d(vctx, flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, bucket, n_tokens);
         ggml_set_name(v_mask, "v_kq_mask");
         ggml_set_input(v_mask);
-        v_logits = build_model_graph(*this, *model, vctx, vgraph, v_inp_ids, v_inp_pos, v_k_idxs, v_mask, n_past, n_tokens, bucket, false, true);
+        v_mask_swa = nullptr;
+        if (hp.arch == Arch::GEMMA3) {
+            v_mask_swa = ggml_new_tensor_2d(vctx, flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, bucket, n_tokens);
+            ggml_set_name(v_mask_swa, "v_kq_mask_swa");
+            ggml_set_input(v_mask_swa);
+        }
+        v_logits = build_model_graph(*this, *model, vctx, vgraph, v_inp_ids, v_inp_pos, v_k_idxs, v_mask, v_mask_swa, n_past, n_tokens, bucket, false, true);
         if (!ggml_backend_sched_alloc_graph(sched, vgraph)) {
             err = "ggml_backend_sched_alloc_graph failed (verify)";
             return false;
@@ -1114,11 +1203,8 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
         v_bucket = bucket;
     }
 
-    std::vector<float> mask_host((size_t) bucket * n_tokens, -INFINITY);
-    for (int j = 0; j < n_tokens; ++j) {
-        float* row = mask_host.data() + (size_t) j * bucket;
-        for (int k = 0; k <= n_past + j; ++k) row[k] = 0.0f;
-    }
+    std::vector<float> mask_host;
+    fill_mask_host(hp, n_past, n_tokens, bucket, false, mask_host);
     std::vector<int32_t> ids32((size_t) n_tokens), pos32((size_t) n_tokens);
     std::vector<int64_t> kidx((size_t) n_tokens);
     for (int i = 0; i < n_tokens; ++i) {
@@ -1129,12 +1215,11 @@ bool Engine::eval_batch_logits(const std::vector<int>& tokens, std::string& err)
     upload_input(*this, v_inp_ids, ids32.data(), ids32.size() * sizeof(int32_t));
     upload_input(*this, v_inp_pos, pos32.data(), pos32.size() * sizeof(int32_t));
     upload_input(*this, v_k_idxs, kidx.data(), kidx.size() * sizeof(int64_t));
-    if (flash_attn) {
-        std::vector<ggml_fp16_t> m16(mask_host.size());
-        ggml_fp32_to_fp16_row(mask_host.data(), m16.data(), (int64_t) mask_host.size());
-        upload_input(*this, v_mask, m16.data(), m16.size() * sizeof(ggml_fp16_t));
-    } else {
-        upload_input(*this, v_mask, mask_host.data(), mask_host.size() * sizeof(float));
+    upload_mask_host(*this, v_mask, mask_host);
+    if (v_mask_swa) {
+        std::vector<float> swa_host;
+        fill_mask_host(hp, n_past, n_tokens, bucket, true, swa_host);
+        upload_mask_host(*this, v_mask_swa, swa_host);
     }
 
     const bool prof = getenv("NYALA_PROFILE") != nullptr;

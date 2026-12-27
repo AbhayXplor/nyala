@@ -75,6 +75,7 @@ enum class Arch {
     LLAMA,       // llama: dense transformer (RMSNorm, GQA, RoPE NORM, optional rope_freqs/biases, SwiGLU)
     QWEN2,       // qwen2: dense transformer (RMSNorm, GQA, q/k/v biases, RoPE NEOX, SwiGLU)
     QWEN3_MOE,   // qwen3moe: Qwen3 attention (QK-norm, RoPE NEOX) + MoE FFN (no shared expert)
+    GEMMA3,      // gemma3: QK-norm, GeGLU, 4 norms per layer, sliding-window pattern
 };
 
 const char* arch_name(Arch a);
@@ -104,6 +105,13 @@ struct HParams {
     float embedding_scale = 0.0f;  // 0 => none
     float residual_scale = 0.0f;   // 0 => none
     float logit_scale = 0.0f;      // 0 => none (else divide logits by this)
+    // Gemma 3 sliding-window attention: every swa_pattern-th layer is global;
+    // the others attend only to the last swa_window positions.
+    uint32_t swa_window = 0;
+    uint32_t swa_pattern = 6;
+    float rope_freq_base_swa = 10000.0f;  // RoPE base of sliding-window layers
+
+    bool is_swa(uint32_t il) const { return arch == Arch::GEMMA3 && swa_pattern > 1 && (il % swa_pattern) != (swa_pattern - 1); }
 
     uint32_t kv_heads() const { return n_head_kv ? n_head_kv : n_head; }
     uint32_t kv_embd() const { return kv_heads() * head_dim_v; }
@@ -291,6 +299,7 @@ struct Engine {
     ggml_tensor* p_inp_pos = nullptr;
     ggml_tensor* p_k_idxs = nullptr;
     ggml_tensor* p_mask = nullptr;
+    ggml_tensor* p_mask_swa = nullptr;  // Gemma 3 sliding-window layers only
     ggml_tensor* p_logits = nullptr;
     // Cached CPU graph plans (CPU-only mode); freed with the graph they belong to.
     ggml_backend_graph_plan_t d_plan = nullptr;
@@ -306,6 +315,7 @@ struct Engine {
     ggml_tensor* d_inp_pos = nullptr;
     ggml_tensor* d_k_idxs = nullptr;
     ggml_tensor* d_mask = nullptr;
+    ggml_tensor* d_mask_swa = nullptr;
     ggml_tensor* d_logits = nullptr;
     // Fixed-size verify graph for greedy n-gram speculative decoding: all-position
     // logits for a batch of tokens, read row by row with logits_row().
@@ -317,6 +327,7 @@ struct Engine {
     ggml_tensor* v_inp_pos = nullptr;
     ggml_tensor* v_k_idxs = nullptr;
     ggml_tensor* v_mask = nullptr;
+    ggml_tensor* v_mask_swa = nullptr;
     ggml_tensor* v_logits = nullptr;
     std::vector<float> v_logits_host;  // host copy of verify logits (all rows)
     // Pinned host staging buffer for async logits readback (GPU mode).
