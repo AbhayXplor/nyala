@@ -5,6 +5,35 @@
 ### Added
 - Product direction: intelligent automatic optimization, one local API/UI for
   text and images, and multi-engine fallback where it helps.
+- Smart image method selection and product surface (issues #60, #61):
+  `--image-attn auto` (new default) resolves the image attention kernel from
+  the experience store: the tuned best kernel (`nyala tune --tune-image
+  [--recipe RECIPE] [--tune-attn a,b,...] [--json]`, 256x256 1-step benchmark of
+  working kernels), else a learned kernel, else the `sage2++` default order
+  (`sage2++`, `flash`, `sage`, `sage2`, backend default). Kernels that fail on
+  this hardware are saved in `failed_attn` and skipped on later runs (explicit
+  `--image-attn` is still honored); the current request falls back once to the
+  backend default. VAE tiling now uses a learned threshold: default 2.5 MP,
+  lowered to just below the failed size when a tiling retry was needed and
+  saved per hardware + recipe. `GET /v1/system` adds `image_selection`
+  (requested/active kernel, source tuned/learned/default/user/fallback, tuned
+  flag, learned tiling threshold, failed kernels, reason); the System tab shows
+  text and image selections plus tune commands. New `nyala engines [--json]`
+  lists text/image engines, optimization methods and experience entries. On
+  the RTX 4060 8 GB with flux2-klein-4b, tuning 3 kernels took about 15 s:
+  `sage2++` and `flash` both worked (~0.35-0.73 s per 256x256 1-step image,
+  fastest varies by run), `sage3` failed (needs SM120a) and was remembered; a
+  next start with the tuned kernel marked failed skipped it and chose the next
+  tuned working kernel; a 2048x2048 1-step image completed in 34.0 s with the
+  default auto tiling (33.97 s wall). `tests/smart_image.py` 7/7.
+- Text probe robustness: both engine probes now take two timed samples and keep
+  the better one, and llama.cpp must win by >= 25% (not 10%). Reason: a short
+  external GPU disturbance (another app) made a one-shot probe report 3.7 tok/s
+  for the built-in engine and 5.8 for llama.cpp; the old logic cached llama.cpp
+  for that key and the next serve used it. Two samples and the larger margin
+  keep the decision stable and keep chat behavior (llama-server applies its own
+  chat template, e.g. Qwen3 thinking) consistent. `nyala tune` re-measures on
+  demand.
 - Smart text engine selection and recovery (issue #59): `nyala tune -m MODEL
   [--workload auto|chat|long|even] [--json]` benchmarks the built-in engine and
   a managed `llama-server.exe` on the same prompt, scores them with workload
@@ -15,7 +44,8 @@
   are capped at 64. `serve --text-backend auto` now selects smartly: cached
   decision reused with no benchmark; first run benchmarks once for models
   <= 4 GiB (`--engine-bench auto|on|off`, `--workload`); llama.cpp must beat the
-  built-in engine by >= 10% to be chosen (switch cost + noise margin); built-in
+  built-in engine by >= 25% to be chosen (switch cost, chat-template behavior
+  parity and noise margin); built-in
   incompatibility (e.g. LFM2) is remembered so the next start goes straight to
   llama.cpp. llama-server now gets plan-mapped flags (`-ngl 99` full GPU,
   `-ncmoe`, `-ctk/-ctv`, `-fa`, `-b`, `-c`, `-t`, `-np 1 --no-webui`). Runtime

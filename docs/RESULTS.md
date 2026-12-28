@@ -1252,3 +1252,87 @@ with Qwen3-0.6B, built-in-only rejection, missing binary hint). The forced
 Qwen3-0.6B completion check compares non-stream text with streamed text and both
 were non-empty. Limits: fallback is `serve`-only; it ignores Nyala's prefix
 cache, n-gram speculation and `--n-cpu-moe` split, and uses one server slot.
+
+## 15. Phase: intelligent automatic engine and method selection
+
+Environment: RTX 4060 Laptop 8 GB, i7-13620H, 64 GB RAM, Windows; models
+Qwen3-0.6B Q4_K_M, Qwen3-4B Q4_K_M, LFM2-350M Q4_K_M, flux2-klein-4b (Q4
+diffusion + Q4 text encoder). All numbers are from this laptop and include
+run-to-run noise from other desktop processes.
+
+### 15a. Text engine selection and cache
+
+`nyala tune -m Qwen3-0.6B-Q4_K_M.gguf --workload chat` (ctx 1024, cuda, t=6)
+after the final changes:
+
+| Run | built-in prefill/decode | llama.cpp prefill/decode | chat score built-in / llama | choice |
+|---|---|---|---|---|
+| clean run | 4933.4 / 285.8 tok/s | 1078.1 / 291.9 tok/s | 398.3 / 373.6 | nyala |
+| serve probe (product_api) | 9691.8 / 292.3 tok/s | 4255.1 / 345.6 tok/s | 412.3 / 477.1 | nyala (+15.7%, below the 25% switch margin) |
+
+Qwen3-0.6B on CPU (`--device cpu`): built-in 737.1 / 107.0 (score 144.0) vs
+llama.cpp 544.8 / 108.0 (score 142.1) -> nyala. Qwen3-4B Q4_K_M, workload
+long: built-in 2069.4 / 74.6 (score 326.0) vs llama.cpp 1249.2 / 76.9 (score
+308.5) -> nyala. The built-in engine wins these probes; llama.cpp is kept for
+unsupported architectures, explicit `--text-backend llama`, and cases where it
+wins clearly.
+
+Cache reuse: first `serve` start on a fresh store logged `[auto] engine probe`
+and `source=bench`; the second start logged `[auto] engine nyala (cache,
+bench)` and `source=cache` with no probe (llama-server child not started).
+`--engine-bench off` stored/used `source=heuristic`; a later `--engine-bench
+on` upgraded it to `basis=bench`.
+
+Recovery: `serve --text-backend llama` on Qwen3-0.6B, then
+`taskkill /F /IM llama-server.exe`; the next non-stream chat returned HTTP 200
+and the log showed `[serve] recovered: llama.cpp restarted`; `/v1/system`
+reported `source=recovered`, `fail_llama=1`.
+
+Cached incompatibility: LFM2-350M start 1 recorded `failed_nyala=true` with
+`unsupported architecture 'lfm2'`; start 2 logged `built-in engine unavailable
+(cached)` and served through llama.cpp without loading the built-in engine.
+
+Negative finding / robustness: a one-shot probe made right after other GPU
+work reported built-in 184.0 / 3.7 tok/s vs llama 48.2 / 5.8 tok/s (both far
+below normal, likely external GPU contention). With the old 10% margin this
+cached `llama` for that key and the next serve used llama.cpp (Qwen3 thinking
+output then differed). Fix: both probes keep the better of two timed samples
+and the switch margin is 25%. After the fix the same tests choose the built-in
+engine again. Remaining limit: a disturbance that lasts through both samples
+could still affect the stored result; `nyala tune` re-measures on demand.
+
+### 15b. Image attention selection and failure memory
+
+`nyala tune --tune-image --recipe flux2-klein-4b --tune-attn
+sage2++,sage3,flash`: `sage2++` and `flash` both worked at 256x256 1 step
+(server-side job time roughly 350-730 ms; the faster of the two swapped between
+runs, so the tiny probe ranks close kernels inconsistently); `sage3` failed
+(`needs SM120a` / cannot load component) and was saved in `failed_attn`.
+`serve --image-attn auto` read the tuned kernel (log `[image] attention:
+sage2++ (source=tuned)`), generated a 512x512 1-step image (HTTP 200) and
+reported it in `/v1/system.image_selection` together with the failed list.
+After appending the tuned kernel to `failed_attn`, the next serve start skipped
+it and used the next tuned working kernel (`flash`, `source=tuned`), logged as
+`tuned fallback: fastest working kernel not marked failed`.
+
+### 15c. Learned VAE tiling threshold
+
+With a fresh store, a 2048x2048 1-step image ran with the default auto tiling:
+33.97 s wall (32.37 s generate), log `[image] VAE tiling on for 2048x2048
+(auto)`. 2048x2048 is already above the default 2.5 MP threshold, so no OOM
+retry occurred. The learned-threshold path was verified by setting
+`tiling_over_px=100000`, `tiling_learned=true` in the store: a 512x512
+1-step request auto-tiled (`[image] VAE tiling on for 512x512 (auto)`) and
+`/v1/system.image_selection` reported the learned threshold. A natural OOM
+retry below 2.5 MP (for example 1536x1536 with a resident text model) was not
+reproduced in this round; that path is covered by the retry code and needs a
+real memory failure to store the threshold.
+
+### 15d. Tests
+
+`tests/smart_image.py` 7/7 PASS (about 1 min 50 s; creates a temporary models
+root with a junction to `models/sd` so the real store is not changed).
+Re-run after the probe/margin change: `tests/smart_text.py` 11/11,
+`tests/product_api.py` 11/11, `tests/auto_plan.py` 9/9, `tests/auto_fit.py`
+15/15, `tests/fallback.py` 13/13 PASS. `tests/image_api.py` needs an external
+serve on port 8091 and was not re-run this round.

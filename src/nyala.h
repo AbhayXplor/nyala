@@ -293,6 +293,48 @@ bool experience_text_save(const TextSelectKey& k, const TextSelection& sel);
 std::string text_selection_json(const TextSelection& s);
 std::string experience_path_of(const std::string& models_dir);
 
+// Image selection experience (same store, "image" array): chosen attention
+// kernel, kernels that failed on this hardware, and a learned VAE tiling
+// threshold.
+struct ImageAttnScore {
+    std::string attn;
+    bool ok = false;
+    double ms = 0.0;
+    std::string error;
+};
+struct ImageExperience {
+    bool found = false;
+    std::string key, recipe, hw;
+    std::string attn;               // learned preferred kernel (empty = default)
+    bool tuned = false;             // true after `nyala tune --tune-image`
+    std::string reason;
+    double tiling_over_px = 0.0;    // learned tiling threshold (0 = default 2.5 MP)
+    bool tiling_learned = false;
+    std::vector<std::string> failed_attn;
+    std::vector<ImageAttnScore> scores;
+    double updated = 0.0;
+};
+struct ImageSelection {
+    std::string requested = "auto";  // user request (auto or a kernel name)
+    std::string active = "auto";     // kernel in use ("auto" = backend default)
+    std::string source = "default";  // tuned | learned | default | user | fallback
+    bool tuned = false;
+    double tiling_over_px = 0.0;     // effective threshold (0 = default 2.5 MP)
+    bool tiling_learned = false;
+    std::vector<std::string> failed_attn;
+    std::string reason;
+};
+std::string sd_server_fingerprint(const std::string& sd_dir);
+std::string find_sd_server_path(const std::string& sd_dir);
+std::string make_image_select_key(const std::string& models_dir, const std::string& recipe, const std::string& hw, const std::string& sd_dir);
+bool experience_image_load(const std::string& models_dir, const std::string& key, ImageExperience& out);
+bool experience_image_save(const std::string& models_dir, const std::string& key, const std::string& recipe, const std::string& hw, const ImageExperience& e);
+std::string image_selection_json(const ImageSelection& s);
+// Summary of the experience store for `nyala engines --json` (path, counts, entries).
+std::string experience_summary_json(const std::string& models_dir);
+// `nyala engines [--json]`: available text/image engines, optimization methods and learned state.
+int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const std::string& ggml_dir, const std::string& llama_explicit, bool json);
+
 struct TextProbeResult {
     bool ok = false;      // benchmark produced valid numbers
     bool load_ok = false; // engine loaded / server started
@@ -545,7 +587,7 @@ struct ServeOptions {
     std::string models_dir = "models";  // nyala models root; image models live in models_dir/sd
     std::string sd_dir = "runtime/sd";  // directory that holds sd-server.exe
     int image_idle_ttl = 300;           // idle seconds before image weights leave VRAM (<=0: never)
-    std::string image_attn = "sage2++";  // sd-server --attn-type; "auto" = backend default
+    std::string image_attn = "auto";     // auto = use the learned/default kernel; or an explicit kernel name
     AutoPlan plan;                       // automatic plan chosen before startup
     std::string text_backend = "auto";   // auto | nyala | llama (auto = smart engine selection)
     std::string llama_server;            // optional llama-server.exe path for the fallback engine
@@ -603,9 +645,25 @@ struct ImageManager {
     std::string log_path;
     bool external = false;               // true: using NYALA_SD_URL, no subprocess
     int idle_ttl = -1;                   // passed to sd-server --weight-residency-ttl (>0)
-    std::string attn = "sage2++";        // sd-server --attn-type; "auto" or empty = default
+    std::string attn = "auto";           // requested kernel: auto = learned/default, or explicit name
     bool attn_fallback = false;          // true after an attention kernel failed and we fell back to auto
+    // Automatic image selection inputs (set by CLI/serve).
+    std::string ggml_dir = "runtime/ggml";
+    std::string device = "auto";
+    int threads = 0;
+    // Resolved selection state (lazily computed per recipe; read via image_selection_get).
+    std::string hw;
+    std::string exp_recipe;
+    std::string exp_key;
+    ImageExperience exp;
+    bool exp_loaded = false;
+    std::string attn_resolved;           // kernel passed to sd-server ("auto"/empty = default)
+    std::string attn_source = "default";
+    std::string attn_reason;
+    ImageSelection selection;
+    bool tune_mode = false;              // tuning: run exactly `attn`, no fallbacks/recording
 };
+ImageSelection image_selection_get(ImageManager& m);
 
 // Built-in image recipes (Apache-2.0 weights). `image_recipes_json` returns a
 // JSON array of recipes whose model files are present under models_dir/sd.
@@ -633,9 +691,24 @@ struct ImageCliOptions {
     int width = 0, height = 0, steps = 0, seed = -1;
     float cfg_scale = -1.0f, strength = 0.0f;
     std::string models_dir = "models", sd_dir = "runtime/sd";
-    std::string attn = "sage2++";
+    std::string attn = "auto";
     int vae_tiling = -1;
+    std::string ggml_dir = "runtime/ggml";
+    std::string device = "auto";
+    int threads = 0;
 };
 int cmd_image(const ImageCliOptions& o);
+// `nyala tune --tune-image [--recipe RECIPE] [--tune-attn a,b,...] [--json]`
+struct ImageTuneOptions {
+    std::string recipe;           // empty = first installed recipe
+    std::string models_dir = "models", sd_dir = "runtime/sd", ggml_dir = "runtime/ggml";
+    std::string device = "auto";
+    int threads = 0;
+    std::vector<std::string> candidates;  // empty = default kernel set
+    bool json = false;
+};
+std::vector<std::string> default_image_attn_candidates();  // kernels probed by tune
+std::vector<std::string> runtime_image_attn_order();       // fallback order for auto resolution
+int cmd_tune_image(const ImageTuneOptions& o);
 
 }  // namespace nyala

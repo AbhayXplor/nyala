@@ -30,6 +30,9 @@ static void print_usage() {
         "  plan    -m MODEL.gguf [--json]  show the automatic plan without loading weights\n"
         "  tune    -m MODEL.gguf [--workload auto|chat|long|even] [--json]  benchmark compatible text engines\n"
         "          and remember the best one for this hardware + model + plan + workload\n"
+        "  tune    --tune-image [--recipe RECIPE] [--tune-attn a,b,...] [--json]  benchmark image attention\n"
+        "          kernels and remember the fastest working one + failed kernels\n"
+        "  engines [--json]  show available text/image engines, optimization methods and learned state\n"
         "  image   --recipe RECIPE -p PROMPT [-o out.png] [--width W --height H] [--steps N] [--seed N]\n"
         "          [--cfg-scale F] [--negative TEXT] [--image PATH] [--mask PATH] [--strength F]\n"
         "  pull    TARGET  download a model: text model name (qwen3-0.6b, qwen3-4b, ...), image recipe\n"
@@ -78,7 +81,8 @@ static void print_usage() {
         "  --models-dir DIR  models root (default: models); image models live in DIR/sd\n"
         "  --sd-dir DIR      directory with sd-server.exe for image generation (default: runtime/sd)\n"
         "  --image-idle-ttl SEC  serve: unload image weights from VRAM after SEC idle seconds (default 300; <=0 never)\n"
-        "  --image-attn TYPE     image attention kernel: sage2++ (default), auto, flash, sage, sage2, int8, spark, off\n"
+        "  --image-attn TYPE     image attention kernel: auto (default: learned/tuned kernel or sage2++), flash, sage,\n"
+        "                        sage1, sage2, sage2++, sage3, int8, sol, spark, off; failed kernels are remembered\n"
         "  --vae-tiling MODE     image VAE decode tiling: auto (default; on above 2.5 MP), on, off\n"
         "  --text-backend MODE   serve: auto (default: select the best compatible engine from measurements/cache),\n"
         "                        nyala (built-in only), llama (always use llama-server.exe)\n"
@@ -94,7 +98,7 @@ static void print_usage() {
         "  --image PATH      input image for `image` (reference edit; with --mask: inpaint)\n"
         "  --mask PATH       mask image for `image` inpainting\n"
         "  --strength F      img2img/inpaint strength for `image` (default 0.75 with --mask)\n"
-        "  --json            machine-readable stats for bench / models\n",
+        "  --json            machine-readable output for bench / models / tune / engines\n",
         version());
 }
 
@@ -135,7 +139,9 @@ struct Options {
     std::string models_dir = "models";
     std::string sd_dir = "runtime/sd";
     int image_idle_ttl = 300;
-    std::string image_attn = "sage2++";  // sd-server --attn-type ("auto" = backend default)
+    std::string image_attn = "auto";  // auto = learned/tuned kernel or sage2++; or explicit kernel name
+    bool tune_image = false;          // tune --tune-image: benchmark image attention kernels
+    std::string tune_attn;            // optional comma-separated candidate list for --tune-image
     int vae_tiling = -1;                  // image VAE tiling: -1 auto, 0 off, 1 on
     std::string text_backend = "auto";   // serve: auto | nyala | llama
     std::string llama_server;            // serve: path to llama-server.exe for fallback
@@ -383,6 +389,12 @@ static bool parse_args(int argc, char** argv, Options& o) {
                 return false;
             }
             o.engine_bench = v;
+        } else if (a == "--tune-image") {
+            o.tune_image = true;
+        } else if (a == "--tune-attn") {
+            const char* v = need("--tune-attn");
+            if (!v) return false;
+            o.tune_attn = v;
         } else if (a == "--recipe") {
             const char* v = need("--recipe");
             if (!v) return false;
@@ -1100,6 +1112,28 @@ static std::string tune_score_json(const TextProbeResult& r, double score) {
 // Benchmark every compatible text engine for this hardware + model + plan +
 // workload and save the winner in the experience store (issue #59).
 static int cmd_tune(Options& o) {
+    if (o.tune_image) {
+        ImageTuneOptions io;
+        io.recipe = o.model;
+        io.models_dir = o.models_dir;
+        io.sd_dir = o.sd_dir;
+        io.ggml_dir = o.ggml_dir;
+        io.device = o.device;
+        io.threads = o.threads;
+        io.json = o.json;
+        if (!o.tune_attn.empty()) {
+            std::string list = o.tune_attn;
+            size_t pos = 0;
+            while (pos <= list.size()) {
+                const size_t comma = list.find(',', pos);
+                const std::string item = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                if (!item.empty()) io.candidates.push_back(item);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+        return cmd_tune_image(io);
+    }
     if (o.model.empty()) {
         NYALA_LOG("error: tune needs -m MODEL.gguf");
         return 2;
@@ -1257,6 +1291,7 @@ int main(int argc, char** argv) {
     if (o.cmd == "models") return cmd_models(o.models_dir, o.json);
     if (o.cmd == "plan") return cmd_plan(o);
     if (o.cmd == "tune") return cmd_tune(o);
+    if (o.cmd == "engines") return cmd_engines(o.models_dir, o.sd_dir, o.ggml_dir, o.llama_server, o.json);
     if (o.cmd == "image" || o.cmd == "img") {
         ImageCliOptions io;
         io.recipe = o.model;
@@ -1275,6 +1310,9 @@ int main(int argc, char** argv) {
         io.sd_dir = o.sd_dir;
         io.attn = o.image_attn;
         io.vae_tiling = o.vae_tiling;
+        io.ggml_dir = o.ggml_dir;
+        io.device = o.device;
+        io.threads = o.threads;
         return cmd_image(io);
     }
 

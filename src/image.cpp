@@ -415,6 +415,188 @@ static void parse_job(const std::string& raw, ImageJob& job) {
 }
 
 // ---------------------------------------------------------------------------
+// Automatic attention kernel / tiling selection (experience store, issue #60)
+// ---------------------------------------------------------------------------
+static bool is_auto_attn(const std::string& a) { return a.empty() || a == "auto"; }
+
+std::vector<std::string> runtime_image_attn_order() { return {"sage2++", "flash", "sage", "sage2", "auto"}; }
+
+std::vector<std::string> default_image_attn_candidates() {
+    // Probed by `nyala tune --tune-image`. sage3 is included on purpose: on
+    // older GPUs it fails and the failure is remembered so auto never retries it.
+    return {"sage2++", "flash", "sage", "sage2", "sol", "spark", "sage3", "auto"};
+}
+
+static CRITICAL_SECTION& img_sel_cs() {
+    static CRITICAL_SECTION cs;
+    static const bool init = []() {
+        InitializeCriticalSection(&cs);
+        return true;
+    }();
+    (void) init;
+    return cs;
+}
+
+ImageSelection image_selection_get(ImageManager& m) {
+    EnterCriticalSection(&img_sel_cs());
+    ImageSelection s = m.selection;
+    LeaveCriticalSection(&img_sel_cs());
+    return s;
+}
+
+static void set_image_selection(ImageManager& m, const ImageSelection& s) {
+    EnterCriticalSection(&img_sel_cs());
+    m.selection = s;
+    LeaveCriticalSection(&img_sel_cs());
+}
+
+static std::string image_hw(ImageManager& m) {
+    if (m.hw.empty()) {
+        const int th = m.threads > 0 ? m.threads : 6;
+        m.hw = hw_fingerprint(m.ggml_dir, m.device, th);
+    }
+    return m.hw;
+}
+
+static bool attn_failed(const std::vector<std::string>& failed, const std::string& kernel) {
+    for (const auto& f : failed)
+        if (f == kernel) return true;
+    return false;
+}
+
+static void image_note_failed_attn(ImageManager& m, const std::string& recipe, const std::string& kernel, const std::string& why) {
+    if (is_auto_attn(kernel) || kernel.empty()) return;
+    if (!attn_failed(m.exp.failed_attn, kernel)) m.exp.failed_attn.push_back(kernel);
+    ImageSelection s = image_selection_get(m);
+    if (!attn_failed(s.failed_attn, kernel)) s.failed_attn.push_back(kernel);
+    s.active = "auto";
+    s.source = "fallback";
+    s.reason = "attention kernel '" + kernel + "' failed; using backend default (" + why.substr(0, 120) + ")";
+    set_image_selection(m, s);
+    m.selection = s;
+    if (!m.exp_key.empty()) {
+        m.exp.found = true;
+        m.exp.recipe = recipe;
+        m.exp.hw = m.hw;
+        experience_image_save(m.models_dir, m.exp_key, recipe, m.hw, m.exp);
+    }
+}
+
+static void image_note_tiling_learned(ImageManager& m, const std::string& recipe, long long px) {
+    if (px <= 0) return;
+    const double threshold = (double) (px - 1);
+    if (!m.exp.tiling_learned || threshold < m.exp.tiling_over_px) {
+        m.exp.tiling_over_px = threshold;
+        m.exp.tiling_learned = true;
+        NYALA_LOG("[image] learned VAE tiling threshold for %s: images above %lld px auto-tile (failed without tiling at %lld px)", recipe.c_str(), px - 1, px);
+    }
+    ImageSelection s = image_selection_get(m);
+    s.tiling_over_px = m.exp.tiling_over_px;
+    s.tiling_learned = true;
+    set_image_selection(m, s);
+    m.selection = s;
+    if (!m.exp_key.empty()) {
+        m.exp.found = true;
+        m.exp.recipe = recipe;
+        m.exp.hw = m.hw;
+        experience_image_save(m.models_dir, m.exp_key, recipe, m.hw, m.exp);
+    }
+}
+
+// Resolve the attention kernel and tiling threshold for this recipe + hardware
+// from the experience store, the tune result, or the default fallback order.
+static void resolve_image_selection(ImageManager& m, const std::string& recipe) {
+    if (m.attn.empty()) m.attn = "auto";
+    if (m.tune_mode) {
+        ImageSelection s;
+        s.requested = m.attn;
+        s.active = is_auto_attn(m.attn) ? "auto" : m.attn;
+        s.source = "user";
+        s.reason = "tune candidate";
+        set_image_selection(m, s);
+        m.attn_resolved = s.active;
+        m.attn_source = s.source;
+        m.attn_reason = s.reason;
+        return;
+    }
+    const std::string hw = image_hw(m);
+    if (!m.exp_loaded || m.exp_recipe != recipe) {
+        m.exp_key = make_image_select_key(m.models_dir, recipe, hw, m.sd_dir);
+        m.exp_loaded = experience_image_load(m.models_dir, m.exp_key, m.exp);
+        m.exp_recipe = recipe;
+        m.exp_key = make_image_select_key(m.models_dir, recipe, hw, m.sd_dir);
+    }
+    ImageSelection s;
+    s.requested = m.attn;
+    s.tuned = m.exp.tuned;
+    s.failed_attn = m.exp.failed_attn;
+    s.tiling_over_px = m.exp.tiling_learned ? m.exp.tiling_over_px : 0.0;
+    s.tiling_learned = m.exp.tiling_learned;
+    std::string active, source, why;
+    if (!is_auto_attn(m.attn)) {
+        if (m.attn_fallback) {
+            active = "auto";
+            source = "fallback";
+            why = "kernel '" + m.attn + "' failed earlier; using backend default";
+        } else {
+            active = m.attn;
+            source = "user";
+            why = "explicit --image-attn " + m.attn;
+        }
+    } else if (m.attn_fallback) {
+        active = "auto";
+        source = "fallback";
+        why = "attention kernel failed; using backend default";
+    } else {
+        if (!m.exp.attn.empty() && !attn_failed(m.exp.failed_attn, m.exp.attn)) {
+            active = m.exp.attn;
+            source = m.exp.tuned ? "tuned" : "learned";
+            why = m.exp.tuned ? "tuned best kernel" : "learned kernel";
+            if (!m.exp.reason.empty()) why += ": " + m.exp.reason;
+        } else if (m.exp.tuned) {
+            double best_ms = 0.0;
+            for (const auto& sc : m.exp.scores) {
+                if (!sc.ok || attn_failed(m.exp.failed_attn, sc.attn)) continue;
+                if (active.empty() || sc.ms < best_ms) {
+                    active = sc.attn;
+                    best_ms = sc.ms;
+                }
+            }
+            if (!active.empty()) {
+                source = "tuned";
+                why = "tuned fallback: fastest working kernel not marked failed";
+            }
+        }
+        if (active.empty()) {
+            for (const auto& k : runtime_image_attn_order()) {
+                if (k == "auto" || attn_failed(m.exp.failed_attn, k)) continue;
+                active = k;
+                source = "default";
+                why = "default kernel " + k;
+                if (!m.exp.failed_attn.empty()) why += " (skipping failed: " + m.exp.failed_attn[0] + (m.exp.failed_attn.size() > 1 ? ", ..." : "") + ")";
+                break;
+            }
+            if (active.empty()) {
+                active = "auto";
+                source = "default";
+                why = "preferred kernels are marked failed on this hardware; using backend default";
+            }
+        }
+    }
+    s.active = active;
+    s.source = source;
+    s.reason = why;
+    set_image_selection(m, s);
+    m.selection = s;
+    m.attn_resolved = active;
+    if (m.attn_source != source || m.attn_reason != why) {
+        m.attn_source = source;
+        m.attn_reason = why;
+        NYALA_LOG("[image] attention: %s (source=%s): %s", active.c_str(), source.c_str(), why.c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Managed sd-server subprocess
 // ---------------------------------------------------------------------------
 static std::string tail_file(const std::string& path, size_t max_bytes = 800) {
@@ -533,7 +715,7 @@ bool image_server_ensure(ImageManager& m, std::string& err) {
     std::string cmd = quote_arg(exe) + " --model-dir " + quote_arg(root) + " --listen-ip 127.0.0.1 --listen-port " + std::to_string(port) + " --output-dir " +
                       quote_arg(outdir) + " --max-pending-jobs 8";
     if (m.idle_ttl > 0) cmd += " --weight-residency-ttl " + std::to_string(m.idle_ttl);
-    if (!m.attn.empty() && m.attn != "auto" && !m.attn_fallback) cmd += " --attn-type " + quote_arg(m.attn);
+    if (!is_auto_attn(m.attn_resolved)) cmd += " --attn-type " + quote_arg(m.attn_resolved);
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -689,10 +871,22 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
     const Recipe* r = nullptr;
     if (!recipe_for_request(req.recipe, m.models_dir, r, err).empty()) return false;
     job.recipe = r->id;
-    // Very large images need tiled VAE decode to fit 8 GB class GPUs.
-    bool tile = req.vae_tiling > 0 || (req.vae_tiling < 0 && (long long)req.width * req.height > 2500000LL);
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    resolve_image_selection(m, r->id);
+    const int rw = req.width > 0 ? req.width : r->width;
+    const int rh = req.height > 0 ? req.height : r->height;
+    const long long px = (long long) rw * (long long) rh;
+    const double over_px = m.exp.tiling_learned && m.exp.tiling_over_px > 0.0 ? m.exp.tiling_over_px : 2500000.0;
+    // Very large images need tiled VAE decode to fit 8 GB class GPUs. The
+    // threshold starts at 2.5 MP and is lowered when a tiling retry was needed.
+    bool tile = req.vae_tiling > 0 || (req.vae_tiling < 0 && (double) px > over_px);
+    long long learn_px = 0;
+    bool tile_logged = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
         if (!image_server_ensure(m, err)) return false;
+        if (tile && !tile_logged) {
+            tile_logged = true;
+            NYALA_LOG("[image] VAE tiling on for %dx%d (%s)", rw, rh, req.vae_tiling > 0 ? "requested" : "auto");
+        }
         const std::string payload = build_payload(*r, req, tile);
         const double t0 = now_ms();
         bool attn_err = false, mem_err = false, lost = false;
@@ -743,20 +937,27 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
                 err = "image job completed without images";
                 return false;
             } else {
+                if (learn_px > 0) image_note_tiling_learned(m, r->id, learn_px);
                 return true;
             }
         }
-        const bool sage_on = !m.attn.empty() && m.attn != "auto" && !m.attn_fallback;
-        if (attn_err && sage_on) {
-            NYALA_LOG("warn: attention kernel '%s' failed, retrying with backend default: %s", m.attn.c_str(), err.c_str());
+        if (m.tune_mode) return false;
+        const std::string kernel = m.attn_resolved;
+        const bool kernel_on = !is_auto_attn(kernel);
+        if (attn_err && kernel_on) {
+            NYALA_LOG("warn: attention kernel '%s' failed, retrying with backend default: %s", kernel.c_str(), err.c_str());
+            image_note_failed_attn(m, r->id, kernel, err);
             m.attn_fallback = true;
+            m.attn_resolved = "auto";
             image_server_stop(m);
             err.clear();
             continue;
         }
         if ((mem_err || lost) && !tile) {
             NYALA_LOG("warn: retrying image with VAE tiling after: %s", err.c_str());
+            if (req.vae_tiling < 0) learn_px = px;
             tile = true;
+            tile_logged = false;
             if (lost) image_server_stop(m);
             err.clear();
             continue;
@@ -801,6 +1002,9 @@ int cmd_image(const ImageCliOptions& o) {
     m.models_dir = o.models_dir;
     m.sd_dir = o.sd_dir;
     m.attn = o.attn;
+    m.ggml_dir = o.ggml_dir;
+    m.device = o.device;
+    m.threads = o.threads;
     ImageRequest req;
     req.recipe = o.recipe;
     req.prompt = o.prompt;
@@ -877,6 +1081,164 @@ int cmd_image(const ImageCliOptions& o) {
               (int) job.images_b64.size(), (now_ms() - t0) / 1000.0, job.elapsed_ms / 1000.0, outpath.c_str());
     image_server_stop(m);
     return 0;
+}
+
+// Benchmark attention kernels for one image recipe (256x256, 1 step) and save
+// the fastest working kernel plus the failed list in the experience store.
+int cmd_tune_image(const ImageTuneOptions& o) {
+    const Recipe* r = nullptr;
+    std::string err;
+    if (!recipe_for_request(o.recipe, o.models_dir, r, err).empty()) {
+        NYALA_LOG("error: %s", err.c_str());
+        return 1;
+    }
+    const char* ext = getenv("NYALA_SD_URL");
+    if (ext && *ext) {
+        NYALA_LOG("error: tune --tune-image needs a local sd-server.exe (NYALA_SD_URL is set)");
+        return 1;
+    }
+    if (find_sd_server_path(o.sd_dir).empty()) {
+        NYALA_LOG("error: sd-server.exe not found at %s (see docs/IMAGE.md)", o.sd_dir.c_str());
+        return 1;
+    }
+    std::vector<std::string> cands = o.candidates.empty() ? default_image_attn_candidates() : o.candidates;
+    const int th = o.threads > 0 ? o.threads : 6;
+    const std::string hw = hw_fingerprint(o.ggml_dir, o.device, th);
+    const std::string key = make_image_select_key(o.models_dir, r->id, hw, o.sd_dir);
+    ImageExperience exp;
+    if (!experience_image_load(o.models_dir, key, exp)) exp = ImageExperience();
+    const double keep_tiling_px = exp.tiling_over_px;
+    const bool keep_tiling = exp.tiling_learned;
+    std::vector<std::string> failed = exp.failed_attn;
+    std::vector<ImageAttnScore> scores;
+    NYALA_LOG("[tune] image: %s (%s), %zu attention kernels, 256x256 1 step", r->id, hw.c_str(), cands.size());
+    for (const auto& cand : cands) {
+        ImageAttnScore sc;
+        sc.attn = cand;
+        ImageManager m;
+        m.models_dir = o.models_dir;
+        m.sd_dir = o.sd_dir;
+        m.ggml_dir = o.ggml_dir;
+        m.device = o.device;
+        m.threads = th;
+        m.attn = cand;
+        m.attn_resolved = is_auto_attn(cand) ? "auto" : cand;
+        m.tune_mode = true;
+        ImageRequest warm;
+        warm.recipe = r->id;
+        warm.prompt = "a red fox";
+        warm.width = 128;
+        warm.height = 128;
+        warm.steps = 1;
+        warm.seed = 1;
+        warm.vae_tiling = 0;
+        ImageJob wjob;
+        std::string werr;
+        if (!image_generate(m, warm, wjob, werr)) {
+            sc.ok = false;
+            sc.error = werr.substr(0, 200);
+            image_server_stop(m);
+        } else {
+            ImageRequest t;
+            t.recipe = r->id;
+            t.prompt = "a red fox walking through fresh snow at sunrise";
+            t.width = 256;
+            t.height = 256;
+            t.steps = 1;
+            t.seed = 1;
+            t.vae_tiling = 0;
+            // Two timed runs (second seed) after the warm-up: hides graph
+            // build/first-step noise; keep the faster run's server-side job time.
+            double best_run = 0.0;
+            bool tok_all = true;
+            bool got_image = false;
+            std::string terr;
+            for (int run = 0; run < 2; ++run) {
+                t.seed = 1 + run;
+                ImageJob tjob;
+                const double t0 = now_ms();
+                const bool tok = image_generate(m, t, tjob, terr);
+                if (!tok) {
+                    tok_all = false;
+                    break;
+                }
+                got_image = got_image || !tjob.images_b64.empty();
+                const double ms = tjob.elapsed_ms > 0.0 ? tjob.elapsed_ms : (now_ms() - t0);
+                if (run == 0 || ms < best_run) best_run = ms;
+            }
+            sc.ms = best_run;
+            sc.ok = tok_all && got_image;
+            if (!sc.ok) sc.error = (terr.empty() ? std::string("no image returned") : terr).substr(0, 200);
+            image_server_stop(m);
+        }
+        if (!sc.ok && !is_auto_attn(cand) && !attn_failed(failed, cand)) failed.push_back(cand);
+        scores.push_back(sc);
+        if (sc.ok) NYALA_LOG("[tune] image %-8s %lld ms", cand.c_str(), (long long) (sc.ms + 0.5));
+        else NYALA_LOG("[tune] image %-8s failed: %s", cand.c_str(), sc.error.c_str());
+    }
+    std::string best;
+    double best_ms = 0.0;
+    for (const auto& sc : scores) {
+        if (!sc.ok) continue;
+        if (best.empty() || sc.ms < best_ms) {
+            best = sc.attn;
+            best_ms = sc.ms;
+        }
+    }
+    exp.tiling_over_px = keep_tiling_px;
+    exp.tiling_learned = keep_tiling;
+    exp.failed_attn = failed;
+    exp.tuned = true;
+    exp.scores = scores;
+    if (!best.empty()) {
+        exp.attn = best;
+        exp.failed_attn.erase(std::remove(exp.failed_attn.begin(), exp.failed_attn.end(), best), exp.failed_attn.end());
+        char rb[640];
+        snprintf(rb, sizeof(rb), "tune: %s best at %.0f ms (256x256, 1 step, %zu kernels; failed: %s)", best.c_str(), best_ms, scores.size(),
+                 exp.failed_attn.empty() ? "none" : exp.failed_attn[0].c_str());
+        exp.reason = rb;
+    } else {
+        exp.attn.clear();
+        exp.reason = "tune: no attention kernel succeeded";
+    }
+    bool saved = false;
+    if (!best.empty()) saved = experience_image_save(o.models_dir, key, r->id, hw, exp);
+    if (o.json) {
+        std::string j = "{\"recipe\":\"" + std::string(jq_escape(r->id)) + "\",\"cache\":\"" + jq_escape(experience_path_of(o.models_dir)) + "\",\"hardware\":\"" + jq_escape(hw) +
+                        "\",\"best\":\"" + jq_escape(best) + "\",\"ms\":";
+        char nb[64];
+        snprintf(nb, sizeof(nb), "%.2f", best_ms);
+        j += nb;
+        j += ",\"saved\":" + std::string(saved ? "true" : "false") + ",\"failed_attn\":[";
+        for (size_t i = 0; i < exp.failed_attn.size(); ++i) {
+            if (i) j += ",";
+            j += "\"" + jq_escape(exp.failed_attn[i]) + "\"";
+        }
+        j += "],\"candidates\":[";
+        for (size_t i = 0; i < scores.size(); ++i) {
+            if (i) j += ",";
+            char msb[64];
+            snprintf(msb, sizeof(msb), "%.2f", scores[i].ms);
+            j += "{\"attn\":\"" + jq_escape(scores[i].attn) + "\",\"ok\":" + (scores[i].ok ? "true" : "false") + ",\"ms\":" + msb + ",\"error\":\"" + jq_escape(scores[i].error) + "\"}";
+        }
+        j += "]}";
+        printf("%s\n", j.c_str());
+    } else {
+        printf("Nyala tune image (recipe=%s, 256x256 1 step)\n", r->id);
+        for (const auto& sc : scores) {
+            if (sc.ok) printf("  %-8s %lld ms\n", sc.attn.c_str(), (long long) (sc.ms + 0.5));
+            else printf("  %-8s failed: %s\n", sc.attn.c_str(), sc.error.c_str());
+        }
+        if (!best.empty()) printf("  choice   %s\n", best.c_str());
+        else printf("  choice   none\n");
+        if (!exp.failed_attn.empty()) {
+            printf("  failed  ");
+            for (size_t i = 0; i < exp.failed_attn.size(); ++i) printf("%s%s", i ? ", " : "", exp.failed_attn[i].c_str());
+            printf("\n");
+        }
+        if (saved) printf("  saved    %s\n", experience_path_of(o.models_dir).c_str());
+    }
+    return best.empty() ? 1 : 0;
 }
 
 // Download one file with curl (resumable via .part). Returns true on success.

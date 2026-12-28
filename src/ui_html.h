@@ -412,7 +412,14 @@ async function loadSystem() {
     const models = (local.models || []).filter(m => !/[\\/]sd[\\/]/.test(m.path));
     let html = '<dl class="kv">';
     html += '<dt>Text model</dt><dd>' + esc(sysInfo.text_model) + '</dd>';
-    html += '<dt>Engine</dt><dd>' + (sysInfo.text_backend === 'llama.cpp' ? 'llama.cpp fallback (' + esc(sysInfo.fallback_reason || '') + ')' : 'Nyala built-in') + '</dd>';
+    const es = sysInfo.engine_selection || {};
+    html += '<dt>Engine</dt><dd>' + (sysInfo.text_backend === 'llama.cpp' ? 'llama.cpp (' + esc(sysInfo.fallback_reason || '') + ')' : 'Nyala built-in') + '</dd>';
+    if (es.engine) {
+      const sc = (es.nyala && es.nyala.ok ? 'built-in ' + Number(es.nyala.prefill_tps).toFixed(0) + '/' + Number(es.nyala.decode_tps).toFixed(1) + ' tok/s' : '') +
+                 (es.llama && es.llama.ok ? ' · llama.cpp ' + Number(es.llama.prefill_tps).toFixed(0) + '/' + Number(es.llama.decode_tps).toFixed(1) + ' tok/s' : '');
+      html += '<dt>Engine choice</dt><dd><span class="badge">' + esc(es.engine) + '</span> ' + esc(es.source + '/' + es.basis + ', workload ' + es.workload) +
+              (sc ? ' · ' + esc(sc) : '') + (es.reason ? '<br><span class="muted">' + esc(es.reason) + '</span>' : '') + '</dd>';
+    }
     html += '<dt>Device</dt><dd>' + esc(sysInfo.device) + '</dd>';
     html += '<dt>Context</dt><dd>' + esc(sysInfo.context) + ' tokens</dd>';
     html += '<dt>KV cache</dt><dd>' + esc((p.kv_k || 'f16') + ' / ' + (p.kv_v || 'f16')) + '</dd>';
@@ -422,7 +429,15 @@ async function loadSystem() {
       html += '<dt>Memory estimate</dt><dd>' + esc('weights ' + (p.weights_mib || 0).toFixed(0) + ' MiB; GPU weights ' + (p.est_gpu_weights_mib || 0).toFixed(0) + ' MiB + KV ' + (p.est_gpu_kv_mib || 0).toFixed(0) + ' MiB; spare ' + (p.spare_mib || 0).toFixed(0) + ' MiB') + '</dd>';
     }
     html += '<dt>Runtime</dt><dd>' + esc('threads ' + threads + ', batch ' + (sysInfo.batch || 0) + ', prefix cache on') + '</dd>';
+    const isel = sysInfo.image_selection || {};
     html += '<dt>Image</dt><dd>' + (imgs.length ? esc(imgs.length + ' model(s) ready') : 'no image model installed yet') + '</dd>';
+    if (imgs.length) {
+      const fail = (isel.failed_attn || []).length ? ' · failed kernels: ' + esc((isel.failed_attn || []).join(', ')) : '';
+      const tile = isel.tiling_learned && isel.tiling_over_px > 0 ? ' · tiling learned above ' + esc((isel.tiling_over_px / 1e6).toFixed(2)) + ' MP' : ' · tiling above 2.5 MP';
+      html += '<dt>Image attention</dt><dd><span class="badge">' + esc(isel.active || 'auto') + '</span> ' + esc(isel.source || 'default') + (isel.tuned ? ' (tuned)' : '') + esc(tile + fail) +
+              (isel.reason ? '<br><span class="muted">' + esc(isel.reason) + '</span>' : '') + '</dd>';
+    }
+    html += '<dt>Auto tuning</dt><dd class="muted">Text: <code>nyala tune -m MODEL</code> · Image: <code>nyala tune --tune-image</code> · Engines: <code>nyala engines</code></dd>';
     html += '</dl>';
     html += '<h3>Image models</h3>';
     if (imgs.length) {
