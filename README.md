@@ -131,9 +131,12 @@ Local dependencies (not in git; see [CONTRIBUTING.md](CONTRIBUTING.md)):
   extra fields after that point.
 * `models/` - test GGUF files (never committed).
 
-Tests and benchmarks also call the prebuilt `llama-bench.exe` and
-`llama-completion.exe` from `../work/runtime/unsloth_b13656/`; adjust the
-`LLAMA_DIR` path in the harness if your copy lives elsewhere.
+`bench/compete.py` looks for `llama-bench.exe` in `runtime/llama/` first (copy
+it there from the same prebuilt llama.cpp bundle; `runtime/llama/llama-bench.exe`
+is used on this machine), then `NYALA_LLAMA_DIR`, then the historical
+`../work/runtime/unsloth_b13656/` folder. Some older harness scripts still
+reference that research folder; set `NYALA_LLAMA_DIR` or copy the tools if your
+checkout has no `../work` folder.
 
 ## Usage
 
@@ -208,6 +211,11 @@ bash scripts/nyala.sh serve -m models/LFM2-350M-GGUF/LFM2-350M-Q4_K_M.gguf --por
 
 # text models also download by short name: qwen3-0.6b, gemma3-1b, qwen3-4b, qwen3-30b-a3b, gpt-oss-20b, lfm2-350m
 bash scripts/nyala.sh pull qwen3-4b
+
+# any Hugging Face GGUF repo: exact quant token (Q4_K_M does not match IQ4_XS);
+# --dry-run lists the selected files without downloading
+bash scripts/nyala.sh pull hf://mradermacher/Llama-3.2-1B-Instruct-abliterated-GGUF:Q4_K_M --dry-run
+bash scripts/nyala.sh pull hf://unsloth/Qwen3-0.6B-GGUF:Q8_0
 
 # image models: download a recipe, then generate or edit from the CLI
 bash scripts/nyala.sh pull flux2-klein-4b
@@ -570,20 +578,28 @@ Gemma-2-2B-It Q4_K_M and OLMo-2-0425-1B-Instruct Q4_K_M (CUDA, `--fit -c 1024
 plan fully on GPU.
 
 Competitive benchmark against llama.cpp and Ollama 0.40 with the same GGUF
-weights (`bench/compete.py`, run `20261227_203944_compete`; ctx 4096, prompt
-~256 tokens, 64 generated tokens, greedy; llama-bench decode at depth 256):
+weights (`bench/compete.py`, run `20261228_171821_compete`; ctx 4096, prompt
+~256 tokens, 64 generated tokens, greedy; median of 2 runs; nyala uses its
+automatic plan/batch and flash attention; Ollama is unloaded before each nyala
+run; llama-bench decode at depth 256):
 
-| model | device | nyala pp/tg | llama.cpp pp/tg | Ollama pp/tg | nyala vs Ollama |
-|---|---|---|---|---|---|
-| qwen3-0.6b Q4_K_M | CUDA | 17403 / 364.3 | 19497 / 363.5 | 21153 / 264.8 | 0.82x pp, 1.38x tg |
-| qwen3-0.6b Q4_K_M | CPU | 635 / 75.5 | 646 / 78.5 | 594 / 73.7 | 1.07x pp, 1.02x tg |
-| gemma3-1b Q4_K_M | CUDA | 12216 / 210.7 | 12874 / 205.2 | 5917 / 176.6 | 2.06x pp, 1.19x tg |
-| gemma3-1b Q4_K_M | CPU | 171.3 / 47.6 | 179.2 / 51.1 | 188.8 / 51.2 | 0.91x pp, 0.93x tg |
+| model | device | nyala pp/tg | llama.cpp pp/tg | Ollama pp/tg | nyala vs llama | nyala vs Ollama |
+|---|---|---|---|---|---|---|
+| qwen3-0.6b Q4_K_M | CUDA | 16737 / 367.3 | 18842 / 368.8 | 12162 / 258.3 | 0.89x pp, 1.00x tg | 1.38x pp, 1.42x tg |
+| qwen3-0.6b Q4_K_M | CPU | 652 / 76.7 | 666 / 79.7 | 611 / 74.9 | 0.98x pp, 0.96x tg | 1.07x pp, 1.02x tg |
+| gemma3-1b Q4_K_M | CUDA | 11598 / 210.3 | 12029 / 205.6 | 5082 / 173.9 | 0.96x pp, 1.02x tg | 2.28x pp, 1.21x tg |
+| gemma3-1b Q4_K_M | CPU | 175.8 / 49.3 | 186.4 / 50.6 | 190.7 / 51.7 | 0.94x pp, 0.98x tg | 0.92x pp, 0.95x tg |
 
-* Decode: nyala matches llama.cpp on CUDA (1.00-1.03x) and is 1.19-1.38x faster
-  than Ollama; CPU decode is 0.93-0.96x of llama.cpp.
-* Prefill: nyala is 0.89-0.95x of llama.cpp; against Ollama it ranges 0.82x
-  (qwen3 CUDA) to 2.06x (gemma3 CUDA). The qwen3 prefill gap is open.
+* Decode: nyala matches llama.cpp on CUDA (1.00-1.02x) and is 1.21-1.42x faster
+  than Ollama; CPU decode is 0.96-0.98x of llama.cpp.
+* Prefill: nyala is 0.89-0.96x of llama.cpp; against Ollama it is 1.38-2.28x
+  on CUDA and 0.92-1.07x on CPU. Ollama prefill numbers vary between runs
+  (earlier qwen3 CUDA measured 21.2k tok/s vs 12.2k here), so treat single-run
+  prefill gaps as noisy.
+* Earlier run (median of 3, forced `-b 256`, not unloaded):
+  `20261227_203944_compete`; qwen3 CUDA nyala/llama/Ollama prefill
+  17403/19497/21153 tok/s, decode 364.3/363.5/264.8 tok/s; gemma3 CUDA
+  12216/12874/5917 and 210.7/205.2/176.6.
 * Speculative decoding (`--spec 8`, opt-in, greedy) on repeated code:
   Qwen3-0.6B CUDA n=96 goes from 390 to 2506 tok/s (6.4x, 88/88 drafts
   accepted) after moving verify argmax to the device; on fresh prose it is
@@ -680,12 +696,14 @@ head to the GPU, Qwen3 Q4 prompt 0 differed at a near tie after 64 chars
 
 ## Known limits and next steps
 
-* Competitive gaps after this round: prefill is 0.89-0.95x of llama.cpp (and
-  0.82x of Ollama on qwen3-0.6b CUDA; cause not isolated yet); CPU decode is
-  0.93-0.96x of llama.cpp; `serve` still handles one request at a time while
-  Ollama also serializes by default (no advantage there yet). Speculation is
-  opt-in because `--spec 8` costs about 9% on fresh prose and can flip a
-  near-tie greedy token there.
+* Competitive gaps after this round (latest compete run, RESULTS 24): prefill
+  is 0.89-0.96x of llama.cpp; CPU decode is 0.96-0.98x of llama.cpp; CUDA
+  decode matches llama.cpp and is 1.21-1.42x Ollama; Ollama prefill varies
+  between runs (one run 0.82x on qwen3 CUDA, the next 1.38x), so it is not a
+  stable advantage yet. `serve` still handles one request at a time while
+  Ollama also serializes by default. In `serve`, greedy n-gram speculation is
+  automatic; CLI speculation remains opt-in because `--spec 8` costs about 9%
+  on fresh prose and can flip a near-tie greedy token there.
 * Measurements are noisy on this laptop. CUDA prefill/decode are close to
   llama.cpp (0.90-1.03x / 0.90-0.96x), and CPU decode is at parity at the same
   KV depth (0.96-1.00x; see RESULTS 3h). CPU decode drops with context depth in
@@ -775,8 +793,12 @@ python tests/auto_plan.py           # default auto planning, overrides, CPU fall
 python tests/spec_decode.py         # n-gram speculation correctness and speedup checks
 python tests/product_api.py         # web UI page, streaming chat, async image job, models API
 python tests/fallback.py            # llama.cpp fallback proxy and automatic fallback (LFM2)
+python tests/image_offload.py       # image CPU offload, memory-error retry and learning
+python tests/storage.py             # local GGUF import and hard-link dedupe
+python tests/pull_hf.py             # HF quant matching and --dry-run (network; skips offline)
 python bench/run_bench.py           # nyala vs llama-bench, writes bench/results/<stamp>/
 python bench/compete.py             # nyala vs llama.cpp vs Ollama (same GGUF weights)
+python bench/compete.py --reps 3 --batch 0   # automatic nyala batch, median of 3
 python tests/image_api.py           # unified text + image API (needs `nyala serve` running)
 python tests/serve_concurrent.py    # control endpoints + queued requests under text load
 python bench/image_compete.py       # image engine benchmark vs sd-server direct and sd-cli

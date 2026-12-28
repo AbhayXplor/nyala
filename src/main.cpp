@@ -36,8 +36,9 @@ static void print_usage() {
         "  engines [--json]  show available text/image engines, optimization methods and learned state\n"
         "  image   --recipe RECIPE -p PROMPT [-o out.png] [--width W --height H] [--steps N] [--seed N]\n"
         "          [--cfg-scale F] [--negative TEXT] [--image PATH] [--mask PATH] [--strength F]\n"
-        "  pull    TARGET  download a model: text model name (qwen3-0.6b, qwen3-4b, ...), image recipe\n"
-        "                  (flux2-klein-4b, z-image-turbo), hf://user/repo:QUANT, or URL\n"
+        "  pull    TARGET [--dry-run]  download a model: text model name (qwen3-0.6b, qwen3-4b, ...),\n"
+        "                  image recipe (flux2-klein-4b, z-image-turbo), hf://user/repo:QUANT (exact quant\n"
+        "                  token match) or hf://user/repo/path/file.gguf, or URL; --dry-run lists files\n"
         "  models  [--json]  list local text models and image recipes\n"
         "  import  PATH.gguf [--name NAME]  add a local GGUF to the model store (hard link when possible, else copy)\n"
         "  dedupe  [--apply] [--models] [--runtime] [--json]  find/replace identical model and runtime files with hard links\n"
@@ -119,6 +120,7 @@ static void print_usage() {
         "  --strength F      img2img/inpaint strength for `image` (default 0.75 with --mask)\n"
         "  --name NAME       import: destination folder name in the model store (default: file name without .gguf)\n"
         "  --apply           dedupe: replace duplicate files with hard links (default is a dry-run report)\n"
+        "  --dry-run         pull: list the files that would be downloaded without starting the download\n"
         "  --models          dedupe: scan only the model store; --runtime: scan only the runtime folders\n"
         "  --json            machine-readable output for bench / models / import / dedupe / tune / engines\n",
         version());
@@ -181,6 +183,7 @@ struct Options {
     bool dedupe_apply = false;           // dedupe: replace duplicates with hard links
     bool dedupe_models = false;          // dedupe: scan the model store
     bool dedupe_runtime = false;         // dedupe: scan runtime folders
+    bool dry_run = false;                // pull: show what would be downloaded
     std::string workload = "auto";        // engine scoring: auto/chat | long | even
     std::string engine_bench = "auto";    // serve: auto | on | off
     std::string output_path;
@@ -380,6 +383,8 @@ static bool parse_args(int argc, char** argv, Options& o) {
             o.import_name = v;
         } else if (a == "--apply") {
             o.dedupe_apply = true;
+        } else if (a == "--dry-run") {
+            o.dry_run = true;
         } else if (a == "--models") {
             o.dedupe_models = true;
         } else if (a == "--runtime") {
@@ -1495,12 +1500,12 @@ int main(int argc, char** argv) {
     if (o.cmd == "devices") return cmd_devices(o);
     if (o.cmd == "info") return cmd_info(o);
     if (o.cmd == "pull") {
-        if (o.extra.empty()) return cmd_pull("", o.models_dir);
+        if (o.extra.empty()) return cmd_pull("", o.models_dir, o.dry_run);
         if (o.extra.size() != 1) {
-            NYALA_LOG("error: usage: nyala pull <text-model|recipe|hf://user/repo:QUANT|URL>");
+            NYALA_LOG("error: usage: nyala pull <text-model|recipe|hf://user/repo:QUANT|URL> [--dry-run]");
             return 2;
         }
-        return cmd_pull(o.extra[0], o.models_dir);
+        return cmd_pull(o.extra[0], o.models_dir, o.dry_run);
     }
     if (o.cmd == "models") return cmd_models(o.models_dir, o.json);
     if (o.cmd == "import") {

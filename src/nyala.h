@@ -792,7 +792,7 @@ bool image_job_cancel(ImageManager& m, const std::string& id, std::string& err);
 std::string base64_encode(const std::string& data);
 bool base64_decode(const std::string& text, std::string& out);
 // CLI commands: `nyala pull <target>`, `nyala models`, `nyala image ...`.
-int cmd_pull(const std::string& target, const std::string& models_dir);
+int cmd_pull(const std::string& target, const std::string& models_dir, bool dry_run = false);
 int cmd_models(const std::string& models_dir, bool json);
 // Shared storage: hard-link a local GGUF into models_dir, and report/apply
 // hard-link dedupe of identical model and runtime files.

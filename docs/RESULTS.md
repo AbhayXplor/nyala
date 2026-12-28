@@ -1655,3 +1655,50 @@ so a partly used large GPU relies on reactive retry; offload costs latency;
 sd-server. `image_api.py` is an external-server script and was not applicable
 without a manually started server; CLI and serve image fields were not
 re-validated visually.
+
+## 24. Hugging Face pull matching and competitive benchmark refresh — issue #80
+
+`nyala pull hf://repo:QUANT` now requires the quant to be a whole filename
+token (boundaries `-`, `_`, `.`, `/`, `\` or string ends), so `Q4_XS` does not
+match `IQ4_XS`; when nothing matches it lists up to ten `.gguf` files in the
+repository. `--dry-run` prints the planned URL/destination pairs (also for
+direct URLs and image recipes) without downloading. `tests/pull_hf.py` 7/7
+PASS against the public API: `Q4_XS` rejected with file list, `IQ4_XS` selects
+one file, `Q4_K_M` selects one file, uncensored
+`mradermacher/Llama-3.2-1B-Instruct-abliterated-GGUF:Q4_K_M` dry-run selects
+its Q4_K_M file, flux2-klein recipe dry-run plans 3 files, direct URL dry-run,
+invalid target error.
+
+`bench/compete.py` now resolves `llama-bench.exe` from `runtime/llama/` first
+(copy the matching prebuilt wrapper there), then `NYALA_LLAMA_DIR`, then the
+old research folder; uses nyala's automatic plan/batch by default (`--batch N`
+forces a batch); unloads any Ollama model before each nyala run; skips missing
+engines cleanly.
+
+Refreshed run `bench/results/20261228_171821_compete`, RTX 4060 Laptop 8 GB,
+i7-13620H, threads 6, ctx 4096, pp~256, tg 64, greedy, median of 2, same GGUF
+weights for all engines:
+
+| model | device | engine | prefill tok/s | decode tok/s | nyala/llama | nyala/ollama |
+|---|---|---|---:|---:|---:|---:|
+| qwen3-0.6b Q4_K_M | CUDA | nyala | 16737 | 367.3 | 0.89x pp, 1.00x tg | 1.38x pp, 1.42x tg |
+| | | llama.cpp | 18842 | 368.8 | | |
+| | | Ollama | 12162 | 258.3 | | |
+| qwen3-0.6b Q4_K_M | CPU | nyala | 652 | 76.7 | 0.98x pp, 0.96x tg | 1.07x pp, 1.02x tg |
+| | | llama.cpp | 666 | 79.7 | | |
+| | | Ollama | 611 | 74.9 | | |
+| gemma3-1b Q4_K_M | CUDA | nyala | 11598 | 210.3 | 0.96x pp, 1.02x tg | 2.28x pp, 1.21x tg |
+| | | llama.cpp | 12029 | 205.6 | | |
+| | | Ollama | 5082 | 173.9 | | |
+| gemma3-1b Q4_K_M | CPU | nyala | 175.8 | 49.3 | 0.94x pp, 0.98x tg | 0.92x pp, 0.95x tg |
+| | | llama.cpp | 186.4 | 50.6 | | |
+| | | Ollama | 190.7 | 51.7 | | |
+
+Reading: CUDA decode is at parity with llama.cpp and 1.21-1.42x Ollama;
+CUDA prefill is 0.89-0.96x llama.cpp and 1.38-2.28x Ollama in this run.
+CPU decode is 0.96-0.98x llama.cpp; CPU prefill is 0.94-0.98x llama.cpp and
+0.92-1.07x Ollama. Ollama prefill varies strongly between runs (qwen3 CUDA
+was 21153 tok/s in the earlier run, 12162 here), so the Ollama prefill ratio
+is not stable; the earlier run is kept as history. Limits: median of 2 runs
+is noisier than 3; `llama-bench.exe` is a prebuilt local tool not in git;
+Ollama timing comes from its native durations and uses its own batch/settings.
