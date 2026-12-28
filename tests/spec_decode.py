@@ -184,6 +184,92 @@ def main():
     print(f"{'PASS' if sok else 'FAIL'} serve --spec 8 logged [spec] lines={sspec}")
     ok &= sok
 
+    # 4b) Serve without --spec: automatic greedy n-gram speculation (CPU)
+    def run_serve(extra, logname, fn):
+        sock = socket.socket(); sock.bind(("127.0.0.1", 0)); srv_port = sock.getsockname()[1]; sock.close()
+        lp = ROOT / "logs" / logname
+        lf = open(lp, "w")
+        p = subprocess.Popen([str(NYALA), "--ggml-dir", str(GGML), "--device", "cpu", "-t", "6", "-c", "1024"] + extra +
+                             ["serve", "-m", str(QWEN), "--port", str(srv_port)], env=env(), stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        ready = False
+        try:
+            for _ in range(240):
+                if p.poll() is not None:
+                    break
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=1) as r:
+                        if r.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    pass
+                time.sleep(0.25)
+            res = fn(f"http://127.0.0.1:{srv_port}") if ready else None
+            return res, lp.read_text(errors="replace")
+        finally:
+            p.terminate()
+            try: p.wait(timeout=10)
+            except Exception: p.kill()
+            lf.close()
+
+    def auto_fn(base_url):
+        with urllib.request.urlopen(base_url + "/v1/system", timeout=10) as r:
+            sysj = json.loads(r.read().decode())
+        def post(path, body):
+            req = urllib.request.Request(base_url + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            return urllib.request.urlopen(req, timeout=90)
+        with post("/v1/completions", {"prompt": PROMPTS["code"], "max_tokens": 64, "temperature": 0.0, "seed": 1}) as r:
+            txt = json.loads(r.read().decode())["choices"][0]["text"]
+        chat = {"messages": [{"role": "user", "content": "def add(a, b):\n    return a + b\n\ndef add(a, b):\n    return"}],
+                "max_tokens": 48, "temperature": 0.0, "seed": 1}
+        with post("/v1/chat/completions", chat) as r:
+            plain = json.loads(r.read().decode())["choices"][0]["message"].get("content", "")
+        parts = []
+        with post("/v1/chat/completions", dict(chat, stream=True)) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                d = line[5:].strip()
+                if d == "[DONE]":
+                    break
+                j = json.loads(d)
+                parts.append((j["choices"][0].get("delta") or {}).get("content", ""))
+        return sysj, txt, plain, "".join(parts)
+
+    res, atxt = run_serve([], "auto_spec_serve1.log", auto_fn)
+    if res:
+        sysj, txt, plain_chat, stream_chat = res
+        spj = sysj.get("speculation", {})
+        good = spj.get("enabled") is True and spj.get("automatic") is True and spj.get("draft_tokens") == 8 and spj.get("kind") == "ngram" and \
+            spj.get("min_match") == 5 and \
+            rc_base == 0 and txt == base and plain_chat != "" and plain_chat == stream_chat and \
+            "[serve] greedy speculation: automatic n-gram drafter, 8 draft tokens, suffix match 5" in atxt and "[spec]" in atxt
+        print(f"{'PASS' if good else 'FAIL'} serve auto speculation (no --spec): exact={txt == base} chat_stream_equal={plain_chat == stream_chat} system={spj}")
+        ok &= good
+    else:
+        print("FAIL serve auto speculation: server did not start"); ok = False
+
+    def off_fn(base_url):
+        with urllib.request.urlopen(base_url + "/v1/system", timeout=10) as r:
+            sysj = json.loads(r.read().decode())
+        req = urllib.request.Request(base_url + "/v1/completions", data=json.dumps({"prompt": PROMPTS["code"], "max_tokens": 64, "temperature": 0.0, "seed": 1}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=90) as r:
+            txt = json.loads(r.read().decode())["choices"][0]["text"]
+        return sysj, txt
+
+    res, otxt = run_serve(["--spec", "0"], "auto_spec_serve0.log", off_fn)
+    if res:
+        sysj, txt = res
+        spj = sysj.get("speculation", {})
+        good = spj.get("enabled") is False and spj.get("automatic") is False and spj.get("draft_tokens") == 0 and rc_base == 0 and txt == base and \
+            "[serve] greedy speculation: off (--spec 0)" in otxt and "[spec]" not in otxt
+        print(f"{'PASS' if good else 'FAIL'} serve --spec 0 disables speculation: exact={txt == base} system={spj}")
+        ok &= good
+    else:
+        print("FAIL serve --spec 0: server did not start"); ok = False
+
     # 5) Draft-model speculation (--spec-model) on CUDA: Qwen3-4B target + Qwen3-0.6B draft
     if QWEN4B.exists():
         rc0, base, _, _ = gen_text("cuda", PROMPTS["code"], 48, [], model=QWEN4B)

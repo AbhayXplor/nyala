@@ -607,8 +607,10 @@ struct ServeOptions {
     ggml_type kv_type_v = GGML_TYPE_F16;
     int kv_rot = 1;  // 1 = rotate quantized KV (auto), 0 = off
     bool prefix_cache = true;  // reuse the KV cache across requests on a shared prefix
-    int spec = 0;  // greedy n-gram speculation: max draft tokens (0 = off)
+    int spec = 0;  // greedy n-gram speculation: serve defaults to 8 automatic unless --spec is set
+    bool spec_set = false;  // true when the user passed --spec (serve: disables the automatic default)
     int spec_min_match = 3;  // n-gram suffix length for draft lookup
+    bool spec_min_match_set = false;  // true when the user passed --spec-min-match
     std::string models_dir = "models";  // nyala models root; image models live in models_dir/sd
     std::string sd_dir = "runtime/sd";  // directory that holds sd-server.exe
     int image_idle_ttl = 300;           // idle seconds before image weights leave VRAM (<=0: never)

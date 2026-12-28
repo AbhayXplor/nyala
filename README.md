@@ -57,6 +57,7 @@ What Nyala chooses automatically:
 | Text engine | `auto`: benchmark built-in vs llama.cpp once (models <= 4 GiB; `--engine-bench on` for all) and cache the winner in `models/.cache/nyala_experience.json`; llama.cpp must win by >= 25% to replace the built-in engine; unsupported models fall back to llama.cpp | `--text-backend auto\|nyala\|llama`, `--engine-bench auto\|on\|off`, `--llama-server PATH` |
 | Text workload | `auto` = `chat` (decode-heavy); `long` favors prefill, `even` balances both | `--workload auto\|chat\|long\|even` |
 | Text failure recovery | Restart llama.cpp, else switch to the built-in engine; retry the request; quarantine an engine after repeated failures | `nyala tune`, experience store |
+| Text speculation (serve) | `auto`: greedy requests use n-gram speculation with 8 draft tokens and suffix match 5 unless `--spec` is set; `--spec 0` disables; copy-heavy text gets 2-5x decode, fresh prose stayed neutral (+3%) | `--spec N`, `--spec-min-match M` |
 | Image attention | `auto`: tuned best kernel from the experience store, else `sage2++`; failed kernels are remembered and skipped; one-time fallback to the backend default if a kernel fails | `--image-attn TYPE`, `nyala tune --tune-image` |
 | Image execution | `auto`/`balanced`: fastest tuned option inside the quality gate (mean abs pixel diff <= 12/255) from sd-server linear i8 and step-cache modes; `quality` = raw baseline; `speed` = gate 25/255; failed options are remembered and the request retries the raw baseline | `--image-opt MODE`, `--image-linear`, `--image-cache-mode`, `--image-cache-option`, `nyala tune --tune-image [--tune-opt off\|LIST]` |
 | Image VAE memory | Tiling auto-enabled above 2.5 MP; the threshold is lowered when a tiling retry was needed; retry with tiling on allocation failure | `--vae-tiling auto\|on\|off`, `"vae_tiling"` |
@@ -236,7 +237,7 @@ Options:
 | `--engine-bench auto\|on\|off` | `serve`: `auto` (default) benchmarks engines once for models <= 4 GiB; `on` always benchmarks (upgrades cached heuristic results); `off` uses the heuristic only (no benchmark) |
 | `--llama-server PATH` | `serve`: llama-server.exe for the fallback engine (default `runtime/llama/llama-server.exe`, or env `NYALA_LLAMA_SERVER`) |
 | `--op-offload auto\|on\|off` | scheduler copies host (CPU expert) weights to the GPU for large-batch ops; `auto` (default) probes a prefill of up to 256 tokens at load time and picks on only when it is at least 3% faster; `NYALA_OP_OFFLOAD=1\|0` overrides the probe |
-| `--spec N`, `--spec-min-match M` | greedy speculative decoding with up to `N` draft tokens (default 0 = off): n-gram drafter with suffix length `M` (default 3), also used by `serve` for greedy requests |
+| `--spec N`, `--spec-min-match M` | greedy speculative decoding with up to `N` draft tokens (generate/bench default 0 = off; `serve` default 8 automatic for greedy requests with suffix length 5; `serve --spec 0` disables). n-gram drafter with suffix length `M` (default 3; explicit `--spec` keeps 3; automatic serve uses 5) |
 | `--spec-model PATH` | greedy speculation with a draft model GGUF that has the same vocabulary as the target (`generate` and `bench`; needs `--spec N`, at least 1); the draft model loads on the same device when it fits, else CPU |
 | `--logits-out FILE` | dump last-prompt-token logits (u32 count + f32[n]) |
 | `--bench-tokens N` | synthetic prompt length for `bench` when `-p` is omitted (default 256) |
@@ -301,8 +302,13 @@ the prefill graph. Non-stream responses report
 `usage.prompt_tokens_details.cached_tokens`; the server log prints
 `prompt=... cached=...`. `--prefix-cache off` disables reuse for A/B checks.
 
-With `--spec N`, greedy requests (`temperature: 0`) use the same n-gram
-speculative decoding as the CLI; sampled requests stay on the normal path.
+Greedy requests (`temperature: 0`) use the same n-gram speculative decoding as
+the CLI automatically: serve defaults to 8 draft tokens with suffix match 5
+(no `--spec` needed). `--spec N` sets the draft length explicitly (suffix match
+3 unless `--spec-min-match` is given), and `--spec 0` disables speculation.
+Sampled requests (`temperature > 0`) stay on the normal path.
+`GET /v1/system.speculation` reports `enabled`, `draft_tokens`, `kind`,
+`automatic` and `min_match`.
 
 `stream: true` is supported on both endpoints via server-sent events:
 `Content-Type: text/event-stream`, one `data: {chunk}` JSON object per token
@@ -373,7 +379,10 @@ headers are sent is reported as an error chunk followed by `[DONE]`.
   match exists. It is greedy-only (sampled runs ignore it). After two full
   verify rejects in a row n-gram drafting pauses for 32 tokens, so prose does
   not pay repeated failed-verify cost (CLI and `serve`; the draft-model path is
-  not gated).
+  not gated). In `serve`, greedy n-gram speculation is automatic (8 draft
+  tokens, suffix match 5) unless `--spec` is set; the stricter match avoids
+  rejected drafts on fresh prose (measured 0.75x with match 3 vs +3% with
+  match 5) while keeping copy-heavy speedups. See RESULTS 17.
 * **Backend greedy argmax:** the decode graph has an `ggml_argmax` node; greedy
   GPU decode reads back one `int32` instead of the vocabulary logits row
   (0.6-0.8 MB per token for 151k-202k vocabularies), and the verify graph reads

@@ -429,6 +429,8 @@ async function loadSystem() {
       html += '<dt>Memory estimate</dt><dd>' + esc('weights ' + (p.weights_mib || 0).toFixed(0) + ' MiB; GPU weights ' + (p.est_gpu_weights_mib || 0).toFixed(0) + ' MiB + KV ' + (p.est_gpu_kv_mib || 0).toFixed(0) + ' MiB; spare ' + (p.spare_mib || 0).toFixed(0) + ' MiB') + '</dd>';
     }
     html += '<dt>Runtime</dt><dd>' + esc('threads ' + threads + ', batch ' + (sysInfo.batch || 0) + ', prefix cache on') + '</dd>';
+    const sp = sysInfo.speculation || {};
+    html += '<dt>Greedy speculation</dt><dd>' + (sp.enabled ? esc(sp.kind + ' drafter, ' + sp.draft_tokens + ' draft tokens') + (sp.automatic ? ' · automatic (--spec 0 disables)' : '') : 'off') + '</dd>';
     const isel = sysInfo.image_selection || {};
     html += '<dt>Image</dt><dd>' + (imgs.length ? esc(imgs.length + ' model(s) ready') : 'no image model installed yet') + '</dd>';
     if (imgs.length) {

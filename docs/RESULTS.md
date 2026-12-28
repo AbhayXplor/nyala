@@ -1412,3 +1412,30 @@ quality-gate choice, store entry, serve auto selection (both linear i8 and
 spectrum observed across runs), quality level, explicit overrides, runtime
 fallback and persistence of `opt_failed`. `tests/smart_image.py` 7/7 PASS
 after passing `--tune-opt off` for its attention-only run (about 1 min 50 s).
+
+### 17. Automatic greedy speculation in serve (issue #65)
+
+`serve` now turns on n-gram speculation for greedy requests by default (8 draft
+tokens) unless `--spec` is passed; `--spec 0` disables it. Exploration on
+Qwen3-0.6B Q4_K_M CUDA, `bench -p ... -n 96 --temp 0 --json`, ctx 1024:
+
+| prompt | spec 0 tok/s | spec 8 min-match 3 | spec 8 min-match 5 |
+|---|---:|---:|---:|
+| repeated code | 346.3 | 1952.9 (5.6x; 88/88 accepted) | 1763.4 (88/88 accepted) |
+| sky explanation | 337.7-359.2 | 757.2-855.7 (2.2-2.4x; 64/72 accepted) | 728.8 (2.1x; 64/64) |
+| fresh fox story | 352.9-355.4 | 265.4-272.2 (0.75-0.77x; 2/16 accepted) | 367.2 (+3%; 0 drafts) |
+
+First design with suffix match 3 was a negative result on fresh prose: two
+rejected 8-token verify batches cost about 24% of decode speed. The automatic
+mode therefore uses suffix match 5 (still copies repeated code/text/numbers)
+while explicit `--spec N` keeps the documented default suffix length 3.
+
+`GET /v1/system` reports `speculation: {enabled, draft_tokens, kind,
+automatic, min_match}` and the log prints `[serve] greedy speculation:
+automatic n-gram drafter, 8 draft tokens, suffix match 5 (use --spec 0 to
+disable)`. `tests/spec_decode.py` 19/19 PASS: added serve without `--spec`
+(greedy completions equal the CLI baseline, chat streaming equals non-stream,
+system reports enabled/automatic/8/min_match 5, log shows auto + `[spec]`) and
+serve with `--spec 0` (disabled, exact baseline text, no `[spec]` lines).
+`tests/product_api.py` 11/11 PASS. The System tab row "Greedy speculation" was
+not visually checked.

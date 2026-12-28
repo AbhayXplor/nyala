@@ -208,6 +208,7 @@ struct ServeState {
     int threads = 0;
     bool prefix_cache = true;
     int spec = 0;  // greedy n-gram speculation: max draft tokens (0 = off)
+    bool spec_auto = false;  // true when serve chose the 8-token default (no --spec given)
     int spec_min_match = 3;
     // Single-entry prefix cache: exact token sequence whose KV rows are valid.
     bool kv_valid = false;
@@ -1503,6 +1504,8 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
                  (fb ? ",\"fallback_reason\":\"" + json_escape(active_reason) + "\"" : "") + ",\"device\":\"" + json_escape(dev) +
                  "\",\"context\":" + std::to_string(ctx) + ",\"threads\":" + std::to_string(S.threads) + ",\"batch\":" + std::to_string(batch) +
                  ",\"plan\":" + plan_json(plan_snap) + ",\"engine_selection\":" + text_selection_json(sel_snap) + ",\"image_selection\":" + image_selection_json(image_selection_get(S.img)) +
+                 ",\"speculation\":{\"enabled\":" + std::string(S.spec > 0 ? "true" : "false") + ",\"draft_tokens\":" + std::to_string(S.spec) +
+                 ",\"kind\":\"ngram\",\"automatic\":" + std::string(S.spec_auto ? "true" : "false") + ",\"min_match\":" + std::to_string(S.spec_min_match) + "}" +
                  ",\"experience\":\"" + json_escape(experience_path_of(S.img.models_dir)) +
                  "\",\"models_dir\":\"" + json_escape(S.img.models_dir) + "\",\"image\":{\"running\":" + (running ? "true" : "false") +
                  ",\"url\":\"" + json_escape(img_url) + "\",\"idle_ttl_s\":" + std::to_string(S.img.idle_ttl) + ",\"recipes\":" + image_recipes_json(S.img.models_dir) + "}}";
@@ -1745,8 +1748,17 @@ int serve_run(const ServeOptions& o) {
     S.plan = o.plan;
     S.threads = o.threads;
     S.prefix_cache = o.prefix_cache;
-    S.spec = o.spec;
-    S.spec_min_match = o.spec_min_match;
+    // Automatic execution strategy: greedy requests use n-gram speculation in
+    // serve unless the user sets --spec explicitly (--spec 0 disables it).
+    S.spec = o.spec_set ? std::max(0, std::min(o.spec, 32)) : 8;
+    S.spec_auto = !o.spec_set;
+    // Automatic suffix match is stricter (5 tokens): on fresh prose a 3-token
+    // match proposed rejected drafts (0.75x decode), while 5 tokens kept prose
+    // neutral (+3%) and still matched repeated code/text/numbers. Explicit
+    // --spec keeps the documented 3-token default unless --spec-min-match is set.
+    if (o.spec_min_match_set) S.spec_min_match = o.spec_min_match;
+    else if (S.spec_auto) S.spec_min_match = 5;
+    else S.spec_min_match = o.spec_min_match;
     S.img.models_dir = o.models_dir;
     S.img.sd_dir = o.sd_dir;
     S.img.idle_ttl = o.image_idle_ttl;
@@ -1804,6 +1816,9 @@ int serve_run(const ServeOptions& o) {
     }
     NYALA_LOG("[serve] UI: http://%s:%d/  (browser chat, image generation, system status)", o.host.c_str(), o.port);
     NYALA_LOG("[serve] endpoints: GET /health, /v1/models, /v1/models/local, /v1/system, /v1/jobs/{id}; POST /v1/completions, /v1/chat/completions (SSE when stream=true), /v1/images/generations, /v1/images/edits; prefix_cache=%d, spec=%d", (int) S.prefix_cache, S.spec);
+    if (S.spec_auto) NYALA_LOG("[serve] greedy speculation: automatic n-gram drafter, %d draft tokens, suffix match %d (use --spec 0 to disable)", S.spec, S.spec_min_match);
+    else if (S.spec > 0) NYALA_LOG("[serve] greedy speculation: n-gram drafter, %d draft tokens, suffix match %d", S.spec, S.spec_min_match);
+    else NYALA_LOG("[serve] greedy speculation: off (--spec 0)");
 
     for (;;) {
         SOCKET c = accept(srv, nullptr, nullptr);
