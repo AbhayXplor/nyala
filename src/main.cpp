@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <thread>
 
 #ifdef _WIN32
@@ -27,6 +28,8 @@ static void print_usage() {
         "  bench   -m MODEL.gguf [--bench-tokens N]  measure prefill/decode speed (synthetic tokens when -p is omitted)\n"
         "  serve   -m MODEL.gguf [--port 8080] [--host 127.0.0.1]  unified HTTP API for text and images\n"
         "  plan    -m MODEL.gguf [--json]  show the automatic plan without loading weights\n"
+        "  tune    -m MODEL.gguf [--workload auto|chat|long|even] [--json]  benchmark compatible text engines\n"
+        "          and remember the best one for this hardware + model + plan + workload\n"
         "  image   --recipe RECIPE -p PROMPT [-o out.png] [--width W --height H] [--steps N] [--seed N]\n"
         "          [--cfg-scale F] [--negative TEXT] [--image PATH] [--mask PATH] [--strength F]\n"
         "  pull    TARGET  download a model: text model name (qwen3-0.6b, qwen3-4b, ...), image recipe\n"
@@ -77,10 +80,13 @@ static void print_usage() {
         "  --image-idle-ttl SEC  serve: unload image weights from VRAM after SEC idle seconds (default 300; <=0 never)\n"
         "  --image-attn TYPE     image attention kernel: sage2++ (default), auto, flash, sage, sage2, int8, spark, off\n"
         "  --vae-tiling MODE     image VAE decode tiling: auto (default; on above 2.5 MP), on, off\n"
-        "  --text-backend MODE   serve: auto (default: built-in engine, fall back to llama.cpp if it cannot load the model),\n"
+        "  --text-backend MODE   serve: auto (default: select the best compatible engine from measurements/cache),\n"
         "                        nyala (built-in only), llama (always use llama-server.exe)\n"
-        "  --llama-server PATH   llama-server.exe for the fallback engine (default: runtime/llama/llama-server.exe,\n"
+        "  --llama-server PATH   llama-server.exe for the llama.cpp engine (default: runtime/llama/llama-server.exe,\n"
         "                        or env NYALA_LLAMA_SERVER)\n"
+        "  --workload MODE       engine scoring weights: auto/chat (default: decode-heavy), long (prefill-heavy), even\n"
+        "  --engine-bench MODE   serve: auto (default: benchmark once for models <= 4 GiB when no cached result),\n"
+        "                        on (benchmark once for any model), off (use the cached result or the built-in heuristic)\n"
         "  --recipe NAME     image recipe for `image` (alias for -m)\n"
         "  --negative TEXT   negative prompt for `image`\n"
         "  --cfg-scale F     CFG / guidance scale for `image`\n"
@@ -133,6 +139,8 @@ struct Options {
     int vae_tiling = -1;                  // image VAE tiling: -1 auto, 0 off, 1 on
     std::string text_backend = "auto";   // serve: auto | nyala | llama
     std::string llama_server;            // serve: path to llama-server.exe for fallback
+    std::string workload = "auto";        // engine scoring: auto/chat | long | even
+    std::string engine_bench = "auto";    // serve: auto | on | off
     std::string output_path;
     std::string negative;
     float cfg_scale = -1.0f;
@@ -359,6 +367,22 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--llama-server");
             if (!v) return false;
             o.llama_server = v;
+        } else if (a == "--workload") {
+            const char* v = need("--workload");
+            if (!v) return false;
+            if (!selection_workload_valid(v)) {
+                NYALA_LOG("error: --workload takes auto, chat, long or even");
+                return false;
+            }
+            o.workload = v;
+        } else if (a == "--engine-bench") {
+            const char* v = need("--engine-bench");
+            if (!v) return false;
+            if (strcmp(v, "auto") != 0 && strcmp(v, "on") != 0 && strcmp(v, "off") != 0) {
+                NYALA_LOG("error: --engine-bench takes auto, on or off");
+                return false;
+            }
+            o.engine_bench = v;
         } else if (a == "--recipe") {
             const char* v = need("--recipe");
             if (!v) return false;
@@ -1067,6 +1091,136 @@ static int cmd_plan(Options& o) {
     return 0;
 }
 
+static std::string tune_score_json(const TextProbeResult& r, double score) {
+    char b[160];
+    snprintf(b, sizeof(b), "{\"ok\":%s,\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"score\":%.2f,\"error\":\"", r.ok ? "true" : "false", r.prefill_tps, r.decode_tps, score);
+    return std::string(b) + esc_json(r.error) + "\"}";
+}
+
+// Benchmark every compatible text engine for this hardware + model + plan +
+// workload and save the winner in the experience store (issue #59).
+static int cmd_tune(Options& o) {
+    if (o.model.empty()) {
+        NYALA_LOG("error: tune needs -m MODEL.gguf");
+        return 2;
+    }
+    if (!selection_workload_valid(o.workload)) {
+        NYALA_LOG("error: --workload takes auto, chat, long or even");
+        return 2;
+    }
+    if (!apply_plan(o)) return 1;
+    std::string dev = o.device;
+    if (o.plan.device == "CPU") dev = "cpu";
+    const std::string hw = hw_fingerprint(o.ggml_dir, dev, o.threads);
+    const std::string workload = selection_workload(o.workload);
+    const std::string exe = find_llama_server_path(o.ggml_dir, o.llama_server);
+    const TextSelectKey key = make_text_select_key(o.models_dir, o.model, hw, o.plan, o.batch, o.threads, workload, o.ggml_dir, o.llama_server);
+    const int ctx = o.ctx > 0 ? o.ctx : (o.plan.ctx >= 256 ? o.plan.ctx : 4096);
+
+    TextProbeOptions po;
+    po.ggml_dir = o.ggml_dir;
+    po.device = dev;
+    po.model = o.model;
+    po.threads = o.threads;
+    po.ctx = ctx;
+    po.batch = o.batch;
+    po.n_gpu_layers = o.n_gpu_layers;
+    po.n_cpu_moe = o.n_cpu_moe;
+    po.kv_type_k = o.kv_type_k;
+    po.kv_type_v = o.kv_type_v;
+    po.kv_rot = o.kv_rot;
+    po.flash_attn = o.flash_attn != 0;
+    po.op_offload = o.op_offload;
+    NYALA_LOG("[tune] built-in engine: loading and benchmarking %s", o.model.c_str());
+    TextProbeResult rn = probe_nyala_text(po, 12);
+
+    TextProbeResult rl;
+    if (exe.empty()) {
+        rl.ok = false;
+        rl.error = "llama-server.exe not found (pass --llama-server PATH or place it in runtime/llama/)";
+    } else {
+        std::string root = o.models_dir;
+        for (char& c : root)
+            if (c == '\\') c = '/';
+        CreateDirectoryA(root.c_str(), nullptr);
+        const std::string cache = root + "/.cache";
+        CreateDirectoryA(cache.c_str(), nullptr);
+        LlamaLaunch l;
+        l.exe = exe;
+        l.model = o.model;
+        l.model_id = path_basename(o.model);
+        l.log_path = cache + "/llama-tune.log";
+        l.ctx = ctx;
+        l.threads = o.threads;
+        l.batch = o.batch;
+        int ngl = 99;
+        if (o.device == "cpu") ngl = 0;
+        else if (o.plan.n_units > 0 && o.plan.n_gpu_layers >= o.plan.n_units) ngl = 99;
+        else if (o.n_gpu_layers >= 0) ngl = std::max(0, o.n_gpu_layers - 1);
+        int ncmoe = o.plan.n_cpu_moe > 0 ? o.plan.n_cpu_moe : o.n_cpu_moe;
+        if (o.plan.n_layer > 0 && ncmoe > o.plan.n_layer) ncmoe = o.plan.n_layer;
+        l.ngl = ngl;
+        l.ncmoe = ncmoe < 0 ? 0 : ncmoe;
+        l.kv_k = ggml_type_name(o.kv_type_k);
+        l.kv_v = ggml_type_name(o.kv_type_v);
+        l.flash_attn = o.flash_attn != 0;
+        NYALA_LOG("[tune] llama.cpp engine: starting and benchmarking %s", exe.c_str());
+        rl = probe_llama_text(l, 12);
+        rl.load_ok = rl.load_ok || rl.ok;
+    }
+
+    TextSelection sel;
+    sel.workload = workload;
+    sel.nyala.ok = rn.ok;
+    sel.nyala.prefill_tps = rn.prefill_tps;
+    sel.nyala.decode_tps = rn.decode_tps;
+    sel.nyala.error = rn.error;
+    sel.llama.ok = rl.ok;
+    sel.llama.prefill_tps = rl.prefill_tps;
+    sel.llama.decode_tps = rl.decode_tps;
+    sel.llama.error = rl.error;
+    sel.nyala.score = rn.ok ? selection_score(rn.prefill_tps, rn.decode_tps, workload) : 0.0;
+    sel.llama.score = rl.ok ? selection_score(rl.prefill_tps, rl.decode_tps, workload) : 0.0;
+    sel.nyala.updated = sel.llama.updated = (double) time(nullptr);
+    sel.updated = sel.nyala.updated;
+    sel.failed_nyala = !rn.load_ok;
+    sel.failed_llama = !rl.load_ok;
+    sel.basis = "bench";
+    sel.source = "bench";
+    if (rn.ok && rl.ok) {
+        sel.engine = sel.llama.score > sel.nyala.score * (1.0 + engine_switch_margin()) ? "llama" : "nyala";
+        char rb[640];
+        snprintf(rb, sizeof(rb), "benchmark (%s): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp %.1f prefill, %.1f decode (score %.1f)", workload.c_str(), rn.prefill_tps,
+                 rn.decode_tps, sel.nyala.score, rl.prefill_tps, rl.decode_tps, sel.llama.score);
+        sel.reason = rb;
+    } else if (rn.ok) {
+        sel.engine = "nyala";
+        sel.reason = "llama.cpp could not be benchmarked: " + rl.error.substr(0, 150);
+    } else if (rl.ok) {
+        sel.engine = "llama";
+        sel.reason = "built-in engine could not be benchmarked: " + rn.error.substr(0, 150);
+    } else {
+        sel.reason = "neither engine could be benchmarked; built-in: " + rn.error.substr(0, 150) + "; llama.cpp: " + rl.error.substr(0, 150);
+    }
+    const bool any_ok = rn.ok || rl.ok;
+    if (any_ok) experience_text_save(key, sel);
+    if (o.json) {
+        printf("{\"model\":\"%s\",\"workload\":\"%s\",\"cache\":\"%s\",\"choice\":\"%s\",\"reason\":\"%s\",\"nyala\":%s,\"llama\":%s}\n", esc_json(o.model).c_str(),
+               workload.c_str(), esc_json(experience_path_of(o.models_dir)).c_str(), sel.engine.c_str(), esc_json(sel.reason).c_str(), tune_score_json(rn, sel.nyala.score).c_str(),
+               tune_score_json(rl, sel.llama.score).c_str());
+    } else {
+        printf("Nyala tune (text engines, workload=%s)\n", workload.c_str());
+        if (rn.ok) printf("  built-in  prefill %.1f tok/s, decode %.1f tok/s, score %.1f\n", rn.prefill_tps, rn.decode_tps, sel.nyala.score);
+        else printf("  built-in  failed: %s\n", rn.error.c_str());
+        if (rl.ok) printf("  llama.cpp prefill %.1f tok/s, decode %.1f tok/s, score %.1f\n", rl.prefill_tps, rl.decode_tps, sel.llama.score);
+        else printf("  llama.cpp failed: %s\n", rl.error.c_str());
+        printf("  choice    %s\n", sel.engine.c_str());
+        printf("  reason    %s\n", sel.reason.c_str());
+        if (any_ok) printf("  saved     %s\n", experience_path_of(o.models_dir).c_str());
+    }
+    return any_ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -1102,6 +1256,7 @@ int main(int argc, char** argv) {
     }
     if (o.cmd == "models") return cmd_models(o.models_dir, o.json);
     if (o.cmd == "plan") return cmd_plan(o);
+    if (o.cmd == "tune") return cmd_tune(o);
     if (o.cmd == "image" || o.cmd == "img") {
         ImageCliOptions io;
         io.recipe = o.model;
@@ -1156,6 +1311,8 @@ int main(int argc, char** argv) {
         so.plan = o.plan;
         so.text_backend = o.text_backend;
         so.llama_server = o.llama_server;
+        so.workload = o.workload;
+        so.engine_bench = o.engine_bench;
         return serve_run(so);
     }
     if (o.cmd != "generate" && o.cmd != "gen" && o.cmd != "bench") {
@@ -1164,6 +1321,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.text_backend != "auto" || !o.llama_server.empty()) NYALA_LOG("warning: --text-backend/--llama-server apply to serve (ignored for %s)", o.cmd.c_str());
+    if (o.workload != "auto" || o.engine_bench != "auto") NYALA_LOG("warning: --workload/--engine-bench apply to serve and tune (ignored for %s)", o.cmd.c_str());
     if (o.model.empty()) {
         NYALA_LOG("error: -m MODEL.gguf is required");
         return 2;
