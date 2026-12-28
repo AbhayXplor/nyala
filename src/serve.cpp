@@ -225,6 +225,12 @@ struct ServeState {
         std::string log_path;
         std::string reason;  // why the built-in engine was not used
     } fb;
+    // External text engine: an Ollama server owned by the user (local HTTP).
+    struct External {
+        bool active = false;
+        int port = 0;
+        std::string url, model, version;
+    } ext;
     ServeOptions opts;        // copy of the serve options (engine starts and switches)
     TextSelectKey selkey;     // experience-store key for this model + plan + workload
     TextSelection sel;        // current engine selection (with scores and failures)
@@ -839,7 +845,48 @@ static void relay_chunked_stream(SOCKET up, SOCKET down, std::string buf) {
     }
 }
 
-static Reply proxy_text_request(ServeState& S, SOCKET fd, const std::string& path, const std::string& body) {
+// Set the top-level "model" string in a JSON request body without reserializing
+// other fields (used when proxying to an external OpenAI-compatible server).
+static std::string set_json_model(const std::string& body, const std::string& model) {
+    const std::string key = "\"model\"";
+    const std::string val = "\"" + json_escape(model) + "\"";
+    size_t i = 0;
+    while (i < body.size()) {
+        const size_t pos = body.find(key, i);
+        if (pos == std::string::npos) break;
+        size_t j = pos + key.size();
+        while (j < body.size() && (body[j] == ' ' || body[j] == '\t' || body[j] == '\r' || body[j] == '\n')) j++;
+        if (j >= body.size() || body[j] != ':') {
+            i = pos + key.size();
+            continue;
+        }
+        j++;
+        while (j < body.size() && (body[j] == ' ' || body[j] == '\t' || body[j] == '\r' || body[j] == '\n')) j++;
+        if (j >= body.size() || body[j] != '"') {
+            i = pos + key.size();
+            continue;
+        }
+        size_t end = j + 1;
+        while (end < body.size()) {
+            if (body[end] == '\\') {
+                end += 2;
+                continue;
+            }
+            if (body[end] == '"') {
+                ++end;
+                break;
+            }
+            ++end;
+        }
+        return body.substr(0, pos) + key + ":" + val + body.substr(end);
+    }
+    // No model field: insert one after the opening brace.
+    const size_t open = body.find('{');
+    if (open == std::string::npos) return body;
+    return body.substr(0, open + 1) + key + ":" + val + "," + body.substr(open + 1);
+}
+
+static Reply proxy_upstream_request(SOCKET fd, int port, const std::string& label, const std::string& path, const std::string& body) {
     Reply r;
     bool stream = false;
     {
@@ -849,11 +896,11 @@ static Reply proxy_text_request(ServeState& S, SOCKET fd, const std::string& pat
             if (const JVal* st = req.get("stream"); st && st->type == JVal::BOOL) stream = st->b;
         }
     }
-    SOCKET up = connect_local(S.fb.port, 600);
-    if (up == INVALID_SOCKET) return make_error(502, "llama.cpp fallback server is not reachable");
+    SOCKET up = connect_local(port, 600);
+    if (up == INVALID_SOCKET) return make_error(502, label + " is not reachable");
     if (!send_upstream(up, "POST", path, body, stream ? "text/event-stream" : "*/*")) {
         closesocket(up);
-        return make_error(502, "cannot send request to llama.cpp fallback server");
+        return make_error(502, "cannot send request to " + label);
     }
     std::string buf;
     while (buf.find("\r\n\r\n") == std::string::npos) {
@@ -864,7 +911,7 @@ static Reply proxy_text_request(ServeState& S, SOCKET fd, const std::string& pat
     UpHead h;
     if (he == std::string::npos || !parse_up_head(buf.substr(0, he), h)) {
         closesocket(up);
-        return make_error(502, "invalid response from llama.cpp fallback server");
+        return make_error(502, "invalid response from " + label);
     }
     std::string rest = buf.substr(he + 4);
     if (h.ctype.rfind("text/event-stream", 0) == 0) {
@@ -1085,7 +1132,13 @@ static bool own_engine_start(ServeState& S, const ServeOptions& o, std::string& 
 
 static void publish_state(ServeState& S) {
     EnterCriticalSection(&g_state_cs);
-    if (S.fb.active) {
+    if (S.ext.active) {
+        S.active_backend = "ollama";
+        S.active_device = "ollama";
+        S.active_ctx = 0;
+        S.active_batch = 0;
+        S.active_reason = S.sel.reason;
+    } else if (S.fb.active) {
         S.active_backend = "llama.cpp";
         S.active_device = "llama.cpp";
         S.active_ctx = S.fb.ctx;
@@ -1179,12 +1232,143 @@ static bool serve_recover_text(ServeState& S, const std::string& failed, const s
     return false;
 }
 
+static bool serve_local_model_file(const std::string& p) {
+    FILE* f = fopen(p.c_str(), "rb");
+    if (f) {
+        fclose(f);
+        return true;
+    }
+    return false;
+}
+
+static bool ollama_pick_model(const std::vector<std::string>& models, const std::string& requested, std::string& out, std::string& err) {
+    for (const auto& m : models)
+        if (m == requested) {
+            out = m;
+            return true;
+        }
+    if (requested.find(':') == std::string::npos) {
+        const std::string latest = requested + ":latest";
+        for (const auto& m : models)
+            if (m == latest) {
+                out = m;
+                return true;
+            }
+        std::vector<std::string> base;
+        for (const auto& m : models) {
+            const size_t c = m.find(':');
+            if ((c == std::string::npos ? m : m.substr(0, c)) == requested) base.push_back(m);
+        }
+        if (base.size() == 1) {
+            out = base[0];
+            return true;
+        }
+        if (base.size() > 1) {
+            std::string list;
+            for (const auto& m : base) list += (list.empty() ? "" : ", ") + m;
+            err = "ambiguous model name; matches: " + list;
+            return false;
+        }
+    }
+    std::string avail;
+    for (const auto& m : models) avail += (avail.empty() ? "" : ", ") + m;
+    err = avail.empty() ? "no models installed" : ("installed models: " + avail);
+    return false;
+}
+
+// Serve an installed Ollama model through Nyala's API. Ollama is discovered
+// locally; its native /api/generate timings feed the experience store and
+// requests are proxied to its OpenAI-compatible endpoints.
+static bool serve_ollama_select(ServeState& S, std::string& err) {
+    const ServeOptions& o = S.opts;
+    const std::string url = ollama_default_url(o.ollama_url);
+    const std::string workload = selection_workload(o.workload);
+    S.hw = hw_fingerprint(o.ggml_dir, o.device, o.threads);
+    OllamaInfo info = ollama_discover(url);
+    if (!info.reachable) {
+        err = "Ollama is not reachable at " + url + (info.error.empty() ? "" : " (" + info.error + ")") +
+              "; start Ollama or pass -m MODEL.gguf for a local engine";
+        return false;
+    }
+    std::string resolved, perr;
+    if (!ollama_pick_model(info.models, o.model, resolved, perr)) {
+        err = "Ollama at " + info.url + " has no model '" + o.model + "' (" + perr + ")";
+        return false;
+    }
+    S.model_id = resolved;
+    S.selkey = make_ollama_select_key(o.models_dir, info.url, resolved, info.version, S.hw, workload);
+    TextSelection cached;
+    const bool have_cache = experience_text_load(S.selkey, cached);
+    const double now = (double) time(nullptr);
+    TextSelection sel;
+    sel.workload = workload;
+    sel.updated = now;
+    if (have_cache && cached.engine == "ollama" && cached.ollama.ok) {
+        sel = cached;
+        sel.source = "cache";
+        sel.updated = now;
+    } else if (o.engine_bench == "off") {
+        sel.engine = "ollama";
+        sel.basis = "external";
+        sel.source = "external";
+        sel.ollama.ok = true;
+        sel.ollama.updated = now;
+        sel.reason = "Ollama " + info.url + " (model " + resolved + (info.version.empty() ? "" : ", v" + info.version) + "); probe skipped (--engine-bench off)";
+    } else {
+        const int pctx = o.ctx > 0 ? o.ctx : 4096;
+        const std::string probe_prompt = probe_prompt_text_for(workload, pctx, 12);
+        TextProbeResult rp = probe_ollama_model(info.url, resolved, 12, probe_prompt);
+        sel.engine = "ollama";
+        sel.basis = "external";
+        sel.source = o.text_backend == "ollama" ? "forced" : "external";
+        sel.ollama.ok = rp.ok;
+        sel.ollama.prefill_tps = rp.prefill_tps;
+        sel.ollama.decode_tps = rp.decode_tps;
+        sel.ollama.error = rp.error;
+        sel.ollama.updated = now;
+        sel.ollama.score = rp.ok ? selection_score(rp.prefill_tps, rp.decode_tps, workload) : 0.0;
+        char rb[640];
+        if (rp.ok) {
+            snprintf(rb, sizeof(rb), "external Ollama %s (model %s%s): benchmark (%s, probe %d tokens): %.1f tok/s prefill, %.1f tok/s decode (score %.1f)", info.url.c_str(),
+                     resolved.c_str(), info.version.empty() ? "" : (", v" + info.version).c_str(), workload.c_str(), rp.prompt_tokens, rp.prefill_tps, rp.decode_tps,
+                     sel.ollama.score);
+        } else {
+            snprintf(rb, sizeof(rb), "external Ollama %s (model %s%s): probe failed: %s", info.url.c_str(), resolved.c_str(),
+                     info.version.empty() ? "" : (", v" + info.version).c_str(), rp.error.substr(0, 180).c_str());
+        }
+        sel.reason = rb;
+        if (rp.ok) experience_text_save(S.selkey, sel);
+    }
+    S.sel = sel;
+    S.ext.active = true;
+    S.ext.port = info.port;
+    S.ext.url = info.url;
+    S.ext.model = resolved;
+    S.ext.version = info.version;
+    S.own_compatible = false;
+    publish_state(S);
+    if (S.sel.source == "cache") NYALA_LOG("[auto] engine ollama (cache, %s): %s", S.sel.basis.c_str(), S.sel.reason.c_str());
+    else NYALA_LOG("[auto] engine ollama (%s): %s", S.sel.basis.c_str(), S.sel.reason.c_str());
+    return true;
+}
+
 // Choose and start the text engine: reuse a cached decision, benchmark both
 // compatible engines once, or fall back to the only compatible engine.
 static bool serve_engine_select(ServeState& S, std::string& err) {
     const ServeOptions& o = S.opts;
     const std::string exe = find_llama_server_path(o.ggml_dir, o.llama_server);
     const std::string workload = selection_workload(o.workload);
+    if (!serve_local_model_file(o.model)) {
+        if (o.text_backend == "nyala" || o.text_backend == "llama") {
+            err = "model file not found: " + o.model;
+            return false;
+        }
+        return serve_ollama_select(S, err);
+    }
+    if (o.text_backend == "ollama") {
+        err = "--text-backend ollama needs an Ollama model name, not a local GGUF file";
+        return false;
+    }
     S.hw = hw_fingerprint(o.ggml_dir, o.device, o.threads);
     S.selkey = make_text_select_key(o.models_dir, o.model, S.hw, o.plan, o.batch, o.threads, workload, o.ggml_dir, o.llama_server);
     TextSelection cached;
@@ -1492,6 +1676,8 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
         int ctx = 0, batch = 256;
         TextSelection sel_snap;
         AutoPlan plan_snap;
+        bool ext_active = false;
+        std::string ext_url, ext_model, ext_ver;
         EnterCriticalSection(&g_state_cs);
         backend = S.active_backend;
         dev = S.active_device;
@@ -1500,14 +1686,25 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
         active_reason = S.active_reason;
         sel_snap = S.sel;
         plan_snap = S.plan;
+        ext_active = S.ext.active;
+        ext_url = S.ext.url;
+        ext_model = S.ext.model;
+        ext_ver = S.ext.version;
         LeaveCriticalSection(&g_state_cs);
         const bool fb = (backend == "llama.cpp");
+        const bool spec_on = S.spec > 0 && !ext_active;
+        std::string ext_field;
+        if (ext_active) {
+            ext_field = ",\"ollama\":{\"url\":\"" + json_escape(ext_url) + "\",\"model\":\"" + json_escape(ext_model) + "\",\"version\":\"" + json_escape(ext_ver) +
+                        "\",\"note\":\"external engine owned by Ollama; context and sampling options follow the Ollama model\"}";
+        }
         r.body = "{\"version\":\"" + json_escape(version()) + "\",\"text_model\":\"" + json_escape(S.model_id) + "\",\"text_backend\":\"" + backend + "\"" +
-                 (fb ? ",\"fallback_reason\":\"" + json_escape(active_reason) + "\"" : "") + ",\"device\":\"" + json_escape(dev) +
+                 (fb ? ",\"fallback_reason\":\"" + json_escape(active_reason) + "\"" : "") + ext_field + ",\"device\":\"" + json_escape(dev) +
                  "\",\"context\":" + std::to_string(ctx) + ",\"threads\":" + std::to_string(S.threads) + ",\"batch\":" + std::to_string(batch) +
                  ",\"plan\":" + plan_json(plan_snap) + ",\"engine_selection\":" + text_selection_json(sel_snap) + ",\"image_selection\":" + image_selection_json(image_selection_get(S.img)) +
-                 ",\"speculation\":{\"enabled\":" + std::string(S.spec > 0 ? "true" : "false") + ",\"draft_tokens\":" + std::to_string(S.spec) +
-                 ",\"kind\":\"ngram\",\"automatic\":" + std::string(S.spec_auto ? "true" : "false") + ",\"min_match\":" + std::to_string(S.spec_min_match) + "}" +
+                 ",\"speculation\":{\"enabled\":" + std::string(spec_on ? "true" : "false") + ",\"draft_tokens\":" + std::to_string(spec_on ? S.spec : 0) +
+                 ",\"kind\":\"" + std::string(spec_on ? "ngram" : "none") + "\",\"automatic\":" + std::string((S.spec_auto && !ext_active) ? "true" : "false") + ",\"min_match\":" +
+                 std::to_string(spec_on ? S.spec_min_match : 0) + "}" +
                  ",\"experience\":\"" + json_escape(experience_path_of(S.img.models_dir)) +
                  "\",\"models_dir\":\"" + json_escape(S.img.models_dir) + "\",\"image\":{\"running\":" + (running ? "true" : "false") +
                  ",\"url\":\"" + json_escape(img_url) + "\",\"idle_ttl_s\":" + std::to_string(S.img.idle_ttl) + ",\"recipes\":" + image_recipes_json(S.img.models_dir) + "}}";
@@ -1548,15 +1745,19 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
         ~EngineLock() { LeaveCriticalSection(&cs); }
     };
     EngineLock eng_lock(g_engine_cs);
+    if (S.ext.active) {
+        const std::string body2 = set_json_model(body, S.ext.model);
+        return proxy_upstream_request(fd, S.ext.port, "Ollama server", path, body2);
+    }
     if (S.fb.active) {
-        Reply r = proxy_text_request(S, fd, path, body);
+        Reply r = proxy_upstream_request(fd, S.fb.port, "llama.cpp fallback server", path, body);
         if (r.status != 502) return r;
         if (!allow_recover) return r;
         std::string rerr;
         const bool recovered = serve_recover_text(S, "llama", "llama.cpp server is not reachable", rerr);
         if (!recovered) return r;
         if (S.fb.active) {
-            Reply r2 = proxy_text_request(S, fd, path, body);
+            Reply r2 = proxy_upstream_request(fd, S.fb.port, "llama.cpp fallback server", path, body);
             return r2;
         }
         // Switched to the built-in engine: fall through and handle the request there.
@@ -1664,7 +1865,7 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
         if (allow_recover) {
             std::string rerr;
             if (serve_recover_text(S, "nyala", err, rerr)) {
-                if (S.fb.active) return proxy_text_request(S, fd, path, body);
+                if (S.fb.active) return proxy_upstream_request(fd, S.fb.port, "llama.cpp fallback server", path, body);
                 // Built-in engine reloaded: retry the request once.
                 if (!run_generate(S, prompt_tokens, max_tokens, samp, nullptr, text, n_gen, cached_tokens, finish, err)) {
                     return make_error(err.find("exceeds context") != std::string::npos ? 400 : 500, err);
@@ -1786,6 +1987,10 @@ int serve_run(const ServeOptions& o) {
         NYALA_LOG("error: %s", err.c_str());
         return 1;
     }
+    if (S.ext.active) {
+        S.spec = 0;
+        S.spec_auto = false;
+    }
 
 #ifdef _WIN32
     SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1810,7 +2015,9 @@ int serve_run(const ServeOptions& o) {
         WSACleanup();
         return 1;
     }
-    if (S.fb.active) {
+    if (S.ext.active) {
+        NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, backend=ollama, url=%s, selection=%s)", version(), o.host.c_str(), o.port, S.model_id.c_str(), S.ext.url.c_str(), S.sel.basis.c_str());
+    } else if (S.fb.active) {
         NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, backend=llama.cpp, ctx=%d, selection=%s)", version(), o.host.c_str(), o.port, S.model_id.c_str(), S.fb.ctx, S.sel.basis.c_str());
     } else {
         NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d, selection=%s)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
@@ -1818,7 +2025,9 @@ int serve_run(const ServeOptions& o) {
     }
     NYALA_LOG("[serve] UI: http://%s:%d/  (browser chat, image generation, system status)", o.host.c_str(), o.port);
     NYALA_LOG("[serve] endpoints: GET /health, /v1/models, /v1/models/local, /v1/system, /v1/jobs/{id}; POST /v1/completions, /v1/chat/completions (SSE when stream=true), /v1/images/generations, /v1/images/edits; prefix_cache=%d, spec=%d", (int) S.prefix_cache, S.spec);
-    if (S.spec_auto) NYALA_LOG("[serve] greedy speculation: automatic n-gram drafter, %d draft tokens, suffix match %d (use --spec 0 to disable)", S.spec, S.spec_min_match);
+    if (S.ext.active) {
+        NYALA_LOG("[serve] external engine: Ollama %s at %s (model store and options are managed by Ollama)", S.ext.version.empty() ? "" : ("v" + S.ext.version).c_str(), S.ext.url.c_str());
+    } else if (S.spec_auto) NYALA_LOG("[serve] greedy speculation: automatic n-gram drafter, %d draft tokens, suffix match %d (use --spec 0 to disable)", S.spec, S.spec_min_match);
     else if (S.spec > 0) NYALA_LOG("[serve] greedy speculation: n-gram drafter, %d draft tokens, suffix match %d", S.spec, S.spec_min_match);
     else NYALA_LOG("[serve] greedy speculation: off (--spec 0)");
 

@@ -8,8 +8,9 @@ kernels from the model and free memory, so users do not need to tune inference
 settings. It keeps its own ggml runtime and combines proven open-source
 components where that is better: llama.cpp vocabulary code, stable-diffusion.cpp
 for images, and a managed llama.cpp server fallback for architectures the
-built-in engine does not support yet. One command gives a local web UI and an
-OpenAI-compatible API for text and images.
+built-in engine does not support yet, and a local Ollama server as a third
+external text engine for models already installed in Ollama. One command
+gives a local web UI and an OpenAI-compatible API for text and images.
 
 > The nyala is a small, agile antelope that moves easily through dense bush.
 > The name matches the goal: capable models in a small memory budget.
@@ -54,7 +55,7 @@ What Nyala chooses automatically:
 | KV cache | f16, then q8_0 (with Hadamard rotation) when memory is tight, q4_0 only as last resort | `--kv-type`, `--kv-k`, `--kv-v` |
 | Scheduler op-offload | Load-time prefill probe; on only when >= 3% faster | `--op-offload on\|off` |
 | CPU threads | Physical core count at startup | `-t N` |
-| Text engine | `auto`: benchmark built-in vs llama.cpp once (models <= 4 GiB; `--engine-bench on` for all) and cache the winner in `models/.cache/nyala_experience.json`; the probe prompt follows the workload (~103/239/477 tokens for chat/even/long, same text for both engines); llama.cpp must win by >= 25% to replace the built-in engine; unsupported models fall back to llama.cpp | `--text-backend auto\|nyala\|llama`, `--engine-bench auto\|on\|off`, `--llama-server PATH` |
+| Text engine | `auto`: for a local GGUF file, benchmark built-in vs llama.cpp once (models <= 4 GiB; `--engine-bench on` for all) and cache the winner in `models/.cache/nyala_experience.json`; the probe prompt follows the workload (~103/239/477 tokens for chat/even/long, same text for both engines); llama.cpp must win by >= 25% to replace the built-in engine; unsupported models fall back to llama.cpp. For `-m MODEL_NAME` with no local GGUF file, proxy an installed Ollama model (discovered on localhost, benchmarked natively, cached per model+Ollama version) | `--text-backend auto\|nyala\|llama\|ollama`, `--engine-bench auto\|on\|off`, `--llama-server PATH`, `--ollama-url URL` |
 | Text workload | `auto` = `chat` (decode-heavy); `long` favors prefill, `even` balances both; also sets the probe prompt length | `--workload auto\|chat\|long\|even` |
 | Text failure recovery | Restart llama.cpp, else switch to the built-in engine; retry the request; quarantine an engine after repeated failures | `nyala tune`, experience store |
 | Text speculation (serve) | `auto`: greedy requests use n-gram speculation with 8 draft tokens and suffix match 5 unless `--spec` is set; `--spec 0` disables; copy-heavy text gets 2-5x decode, fresh prose stayed neutral (+3%) | `--spec N`, `--spec-min-match M` |
@@ -190,6 +191,9 @@ bash scripts/nyala.sh --device cuda -c 1024 tune -m models/qwen3-0.6b/Qwen3-0.6B
 # benchmark image attention kernels and remember the fastest working one + failed kernels
 bash scripts/nyala.sh --device cuda tune --tune-image --recipe flux2-klein-4b
 
+# serve an installed Ollama model through the same API/UI (no GGUF copy needed)
+bash scripts/nyala.sh serve -m qwen2.5:3b --port 8080
+
 # show available engines, optimization methods and learned decisions
 bash scripts/nyala.sh engines
 
@@ -232,7 +236,8 @@ Options:
 | `--prefix-cache on\|off` | `serve`: reuse KV rows for the common prefix of consecutive requests (default `on`) |
 | `--auto`, `--no-auto` | automatic planning (default on) when no `-ngl`/`--n-cpu-moe`/`--kv-*` flags are given; `--no-auto` keeps the old manual defaults |
 | `--fit`, `--max-vram-mib N` | force the fit planner (same planner as automatic mode); `--max-vram-mib` caps the budget for testing or small cards |
-| `--text-backend auto\|nyala\|llama` | `serve`: `auto` (default) picks the best engine from the experience store, benchmarks once when there is no usable entry, falls back to llama.cpp if the model cannot load; `nyala` disables llama.cpp; `llama` always uses llama-server.exe |
+| `--text-backend auto\|nyala\|llama\|ollama` | `serve`: `auto` (default) picks the best engine from the experience store, benchmarks once when there is no usable entry, falls back to llama.cpp if the model cannot load; `nyala` disables llama.cpp; `llama` always uses llama-server.exe; `ollama` forces the external Ollama engine for `-m MODEL_NAME` |
+| `--ollama-url URL` | `serve`: local Ollama server for `-m MODEL_NAME` when no local GGUF file exists (default `http://127.0.0.1:11434`, or env `OLLAMA_HOST`; loopback `http://` only) |
 | `--workload auto\|chat\|long\|even` | workload profile for engine scoring and probe prompt length: `auto` = `chat` (prefill weight 0.3, decode 0.7; probe ~103 tokens); `long` = 0.8/0.2 (~477 tokens); `even` = 0.5/0.5 (~239 tokens) |
 | `--engine-bench auto\|on\|off` | `serve`: `auto` (default) benchmarks engines once for models <= 4 GiB; `on` always benchmarks (upgrades cached heuristic results); `off` uses the heuristic only (no benchmark) |
 | `--llama-server PATH` | `serve`: llama-server.exe for the fallback engine (default `runtime/llama/llama-server.exe`, or env `NYALA_LLAMA_SERVER`) |
@@ -269,8 +274,8 @@ Endpoints:
 * `GET /health` -> `{"status":"ok"}`
 * `GET /v1/models` (text model plus installed image recipes), `GET /v1/models/local`
   (local GGUF list, image recipe readiness and the `pull` catalog)
-* `GET /v1/system` -> runtime, text model, text backend (`nyala` or `llama.cpp`),
-  device, context, threads, batch, `plan` object, image status and recipes
+* `GET /v1/system` -> runtime, text model, text backend (`nyala`, `llama.cpp` or `ollama`),
+  device, context, threads, batch, `plan` object, `engine_selection`, image status and recipes; for the external Ollama engine it also has `ollama` (`url`, `model`, `version`)
 * `GET /v1/models`
 * `POST /v1/completions`: `{"prompt": "...", "max_tokens": 64, "temperature": 0.7, "top_p": 0.95, "seed": 1}`
 * `POST /v1/chat/completions`: `{"messages":[{"role":"user","content":"..."}], "max_tokens": 64}`
@@ -293,6 +298,24 @@ fallback process gets `-np 1`, the planned context and `-ngl`, a log at
 `models/.cache/llama-server.log`, and is killed when `nyala` exits (Windows Job
 Object). It is not in git: copy `llama-server.exe` and its DLLs into
 `runtime/llama/` (or pass `--llama-server PATH`). LFM2-350M is tested this way.
+
+**External Ollama engine (`-m MODEL_NAME`):** if `o.model` is not a local file
+and `--text-backend` is `auto` or `ollama`, `serve` asks the local Ollama
+server (`http://127.0.0.1:11434` by default, or `--ollama-url` / `OLLAMA_HOST`)
+for its models. An exact name, a `<name>:latest` alias, or a unique name before
+the tag is resolved (for example `qwen2.5` -> `qwen2.5:3b`). Nyala benchmarks
+the model once with Ollama's native `/api/generate` timings using the same
+workload-aware probe prompt, stores the score in the experience cache under a
+key with URL, model, Ollama version, hardware and workload, and proxies
+`/v1/completions` and `/v1/chat/completions` (JSON and SSE) to Ollama's
+OpenAI-compatible endpoints, rewriting the `model` field to the resolved name.
+`/v1/system` reports `"text_backend":"ollama"`, `engine_selection.engine =
+"ollama"` with the `ollama` score, and top-level `ollama` info. Speculation,
+context size and sampling options follow Ollama's own model settings (Nyala's
+n-gram speculation is off for this engine). Forced `--text-backend nyala` or
+`llama` with a model name, forced `--text-backend ollama` with a local GGUF
+file, and a missing Ollama model fail with clear errors. Local GGUF paths
+always use the local engines.
 
 `serve` keeps a single-entry KV prefix cache. It tracks the tokens whose KV
 rows are live (prompt plus generated tokens that were evaluated) and, on the

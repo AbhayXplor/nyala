@@ -704,6 +704,20 @@ TextSelectKey make_text_select_key(const std::string& models_dir, const std::str
     return k;
 }
 
+TextSelectKey make_ollama_select_key(const std::string& models_dir, const std::string& url, const std::string& model, const std::string& ollama_version,
+                                     const std::string& hw, const std::string& workload) {
+    TextSelectKey k;
+    k.models_dir = models_dir;
+    k.model_path = "ollama:" + model + "@" + url;
+    k.hw = hw;
+    k.plan = "ollama|external";
+    k.workload = selection_workload(workload);
+    k.version = nyala_fingerprint() + "|ollama-" + ollama_version;
+    k.key = "text|v" + std::to_string(kExpVersion) + "|" + k.hw + "|ollama|" + lowered(url) + "|" + lowered(model) + "|" + ollama_version + "|" + k.workload + "|" +
+            k.version;
+    return k;
+}
+
 std::string experience_path_of(const std::string& models_dir) {
 #ifdef _WIN32
     std::string root = slashes(models_dir);
@@ -739,6 +753,7 @@ bool experience_text_load(const TextSelectKey& k, TextSelection& out) {
         s.workload = sv_str(e, "workload", k.workload);
         score_from_json(e.get("nyala"), s.nyala);
         score_from_json(e.get("llama"), s.llama);
+        score_from_json(e.get("ollama"), s.ollama);
         s.failed_nyala = sv_bool(e, "failed_nyala", false);
         s.failed_llama = sv_bool(e, "failed_llama", false);
         s.fail_nyala = (int) sv_num(e, "fail_nyala", 0.0);
@@ -778,10 +793,13 @@ bool experience_text_save(const TextSelectKey& k, const TextSelection& sel) {
     obj_set(e, "updated", jnum(upd));
     EngineScore ny = sel.nyala;
     EngineScore ll = sel.llama;
+    EngineScore ol = sel.ollama;
     if (ny.updated <= 0.0 && ny.ok) ny.updated = upd;
     if (ll.updated <= 0.0 && ll.ok) ll.updated = upd;
+    if (ol.updated <= 0.0 && ol.ok) ol.updated = upd;
     obj_set(e, "nyala", score_json(ny));
     obj_set(e, "llama", score_json(ll));
+    obj_set(e, "ollama", score_json(ol));
     obj_set(e, "failed_nyala", jbool(sel.failed_nyala));
     obj_set(e, "failed_llama", jbool(sel.failed_llama));
     obj_set(e, "fail_nyala", jnum(sel.fail_nyala));
@@ -1039,7 +1057,7 @@ std::string text_selection_json(const TextSelection& s) {
     char b[64];
     snprintf(b, sizeof(b), ",\"updated\":%lld", (long long) s.updated);
     out += b;
-    out += ",\"nyala\":" + score_json_str(s.nyala) + ",\"llama\":" + score_json_str(s.llama);
+    out += ",\"nyala\":" + score_json_str(s.nyala) + ",\"llama\":" + score_json_str(s.llama) + ",\"ollama\":" + score_json_str(s.ollama);
     out += std::string(",\"failed_nyala\":") + (s.failed_nyala ? "true" : "false") + ",\"failed_llama\":" + (s.failed_llama ? "true" : "false");
     out += ",\"fail_nyala\":" + std::to_string(s.fail_nyala) + ",\"fail_llama\":" + std::to_string(s.fail_llama) + "}";
     return out;
@@ -1059,8 +1077,11 @@ std::string llama_server_command(const LlamaLaunch& l) {
     return cmd;
 }
 
-int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const std::string& ggml_dir, const std::string& llama_explicit, bool json) {
+int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const std::string& ggml_dir, const std::string& llama_explicit,
+                const std::string& ollama_url, bool json) {
     const std::string llama = find_llama_server_path(ggml_dir, llama_explicit);
+    const std::string ourl = ollama_default_url(ollama_url);
+    OllamaInfo oinfo = ollama_discover(ourl);
     const std::string sd = find_sd_server_path(sd_dir);
     const char* env_sd = getenv("NYALA_SD_URL");
     const std::string sd_url = (env_sd && *env_sd) ? env_sd : "";
@@ -1081,6 +1102,18 @@ int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const 
     for (const char* f : {"-ngl", "-ncmoe", "-ctk/-ctv", "-fa", "-b", "-c", "-t", "-np 1", "--no-webui"}) flags.arr.push_back(jstr(f));
     obj_set(ll, "plan_mapped_flags", flags);
     obj_set(text, "llama_cpp", ll);
+    SVal ol;
+    ol.type = SVal::OBJ;
+    obj_set(ol, "reachable", jbool(oinfo.reachable));
+    obj_set(ol, "url", jstr(oinfo.url.empty() ? ourl : oinfo.url));
+    obj_set(ol, "version", jstr(oinfo.version));
+    obj_set(ol, "error", jstr(oinfo.error));
+    obj_set(ol, "role", jstr("external text engine; OpenAI-compatible proxy, native benchmark, model store owned by Ollama"));
+    SVal omodels;
+    omodels.type = SVal::ARR;
+    for (const auto& m : oinfo.models) omodels.arr.push_back(jstr(m));
+    obj_set(ol, "models", omodels);
+    obj_set(text, "ollama", ol);
     obj_set(text, "switch_margin", jnum(engine_switch_margin()));
     obj_set(text, "workloads", jstr("auto/chat (0.3 prefill, 0.7 decode), long (0.8/0.2), even (0.5/0.5)"));
     obj_set(root, "text", text);
@@ -1127,6 +1160,14 @@ int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const 
     printf("    built-in   nyala %s (in-process, default selection)\n", version());
     if (!llama.empty()) printf("    llama.cpp  %s (benchmarked when models <= 4 GiB or --engine-bench on; needs +%.0f%% over built-in)\n", llama.c_str(), engine_switch_margin() * 100.0);
     else printf("    llama.cpp  not found (place llama-server.exe in runtime/llama/ or pass --llama-server PATH)\n");
+    if (oinfo.reachable) {
+        printf("    ollama     %s%s (%zu model(s)", (oinfo.url.empty() ? ourl : oinfo.url).c_str(), oinfo.version.empty() ? "" : (" v" + oinfo.version).c_str(), oinfo.models.size());
+        for (size_t i = 0; i < oinfo.models.size() && i < 6; ++i) printf("%s%s", i == 0 ? ": " : ", ", oinfo.models[i].c_str());
+        if (oinfo.models.size() > 6) printf(", ...");
+        printf("); serve -m MODEL_NAME to proxy an installed model\n");
+    } else {
+        printf("    ollama     not reachable at %s%s (install/start Ollama or pass --ollama-url URL)\n", ourl.c_str(), oinfo.error.empty() ? "" : (": " + oinfo.error).c_str());
+    }
     printf("  image\n");
     if (!sd.empty()) printf("    sd-server  %s (%s)\n", sd_external ? sd_url.c_str() : sd.c_str(), sd_external ? "external URL" : "managed subprocess");
     else printf("    sd-server  not found (see docs/IMAGE.md)\n");
@@ -1471,6 +1512,172 @@ TextProbeResult probe_llama_text(const LlamaLaunch& base, int gen_tokens, const 
 #else
     (void) base;
     (void) gen_tokens;
+    r.error = "not supported on this platform";
+    return r;
+#endif
+}
+
+std::string ollama_default_url(const std::string& explicit_url) {
+    std::string u = explicit_url;
+    const char* env = getenv("OLLAMA_HOST");
+    if (u.empty() && env && *env) u = env;
+    if (u.empty()) u = "http://127.0.0.1:11434";
+    if (u.rfind("http://", 0) != 0 && u.rfind("https://", 0) != 0) u = "http://" + u;
+    while (!u.empty() && u.back() == '/') u.pop_back();
+    return u;
+}
+
+// Accept loopback http URLs only: the local Ollama server uses a local port.
+static bool parse_ollama_local_url(const std::string& url, int& port, std::string& err) {
+    std::string u = url;
+    if (u.rfind("https://", 0) == 0) {
+        err = "https is not supported; use http://127.0.0.1:11434";
+        return false;
+    }
+    if (u.rfind("http://", 0) == 0) u = u.substr(7);
+    const size_t slash = u.find('/');
+    if (slash != std::string::npos) u = u.substr(0, slash);
+    if (u.empty()) {
+        err = "empty URL";
+        return false;
+    }
+    std::string host = u;
+    int p = 11434;
+    const size_t colon = u.rfind(':');
+    if (colon != std::string::npos && u.find(':') == colon) {
+        host = u.substr(0, colon);
+        p = atoi(u.c_str() + colon + 1);
+    }
+    const std::string hl = lowered(host);
+    if (hl != "localhost" && hl != "127.0.0.1") {
+        err = "only local Ollama URLs are supported (http://127.0.0.1:11434)";
+        return false;
+    }
+    if (p <= 0 || p > 65535) {
+        err = "invalid port in URL";
+        return false;
+    }
+    port = p;
+    return true;
+}
+
+OllamaInfo ollama_discover(const std::string& url) {
+    OllamaInfo info;
+    info.url = url;
+    std::string err;
+    int port = 0;
+    if (!parse_ollama_local_url(url, port, err)) {
+        info.error = err;
+        return info;
+    }
+    info.port = port;
+    info.url = "http://127.0.0.1:" + std::to_string(port);
+    HttpResult h = http_client(port, "GET", "/api/tags", "", 2);
+    if (h.status != 200) {
+        info.error = h.err.empty() ? ("HTTP " + std::to_string(h.status)) : h.err;
+        return info;
+    }
+    SVal j;
+    SParser p(h.body);
+    if (!p.parse(j) || j.type != SVal::OBJ) {
+        info.error = "invalid JSON from Ollama /api/tags";
+        return info;
+    }
+    if (const SVal* ms = j.get("models"); ms && ms->type == SVal::ARR) {
+        for (const auto& m : ms->arr)
+            if (m.type == SVal::OBJ) {
+                const std::string name = sv_str(m, "name");
+                if (!name.empty()) info.models.push_back(name);
+            }
+    }
+    HttpResult v = http_client(port, "GET", "/api/version", "", 2);
+    if (v.status == 200) {
+        SVal vj;
+        SParser vp(v.body);
+        if (vp.parse(vj) && vj.type == SVal::OBJ) info.version = sv_str(vj, "version");
+    }
+    info.reachable = true;
+    return info;
+}
+
+TextProbeResult probe_ollama_model(const std::string& url, const std::string& model, int gen_tokens, const std::string& prompt_text) {
+    TextProbeResult r;
+#ifdef _WIN32
+    OllamaInfo info = ollama_discover(url);
+    if (!info.reachable) {
+        r.error = "Ollama not reachable at " + url + (info.error.empty() ? "" : ": " + info.error);
+        return r;
+    }
+    const std::string prompt = prompt_text.empty() ? probe_prompt_text_for("chat", 0, gen_tokens) : prompt_text;
+    auto make_body = [&](int np) {
+        char opts[160];
+        snprintf(opts, sizeof(opts), "{\"temperature\":0,\"seed\":7,\"num_predict\":%d}", np);
+        return "{\"model\":\"" + jesc(model) + "\",\"prompt\":\"" + jesc(prompt) + "\",\"stream\":false,\"raw\":true,\"options\":" + opts + "}";
+    };
+    // Warm-up request also lets Ollama load the model; eval timings exclude load.
+    HttpResult w = http_client(info.port, "POST", "/api/generate", make_body(1), 180);
+    if (w.status != 200) {
+        r.error = "Ollama warm-up failed (HTTP " + std::to_string(w.status) + ")" + (w.err.empty() ? "" : ": " + w.err);
+        return r;
+    }
+    double best_score = -1.0, best_pp = 0.0, best_tg = 0.0, best_wall = 0.0;
+    int best_pn = 0, best_gn = 0;
+    std::string last_err;
+    for (int run = 0; run < 2; ++run) {
+        const double t0 = now_ms();
+        HttpResult h = http_client(info.port, "POST", "/api/generate", make_body(gen_tokens), 120);
+        const double wall = now_ms() - t0;
+        if (h.status != 200) {
+            last_err = "Ollama generate failed (HTTP " + std::to_string(h.status) + ")" + (h.err.empty() ? "" : ": " + h.err);
+            continue;
+        }
+        SVal j;
+        SParser jp(h.body);
+        if (!jp.parse(j) || j.type != SVal::OBJ) {
+            last_err = "invalid JSON from Ollama /api/generate";
+            continue;
+        }
+        const std::string oerr = sv_str(j, "error");
+        if (!oerr.empty()) {
+            last_err = "Ollama error: " + oerr;
+            continue;
+        }
+        const int pn = (int) sv_num(j, "prompt_eval_count", 0.0);
+        const int gn = (int) sv_num(j, "eval_count", 0.0);
+        const double pd = sv_num(j, "prompt_eval_duration", 0.0);  // ns
+        const double ed = sv_num(j, "eval_duration", 0.0);        // ns
+        if (pn <= 0 || gn <= 0 || pd <= 0.0 || ed <= 0.0) {
+            last_err = "Ollama response has no timing fields";
+            continue;
+        }
+        const double pp = (double) pn * 1e9 / pd;
+        const double tg = (double) gn * 1e9 / ed;
+        const double score = selection_score(pp, tg, "even");
+        if (score > best_score) {
+            best_score = score;
+            best_pp = pp;
+            best_tg = tg;
+            best_pn = pn;
+            best_gn = gn;
+            best_wall = wall;
+        }
+    }
+    if (best_score < 0.0) {
+        r.error = last_err.empty() ? "Ollama probe failed" : last_err;
+        return r;
+    }
+    r.prefill_tps = best_pp;
+    r.decode_tps = best_tg;
+    r.prompt_tokens = best_pn;
+    r.gen_tokens = best_gn;
+    r.ms = best_wall;
+    r.ok = true;
+    return r;
+#else
+    (void) url;
+    (void) model;
+    (void) gen_tokens;
+    (void) prompt_text;
     r.error = "not supported on this platform";
     return r;
 #endif

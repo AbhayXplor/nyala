@@ -1482,3 +1482,36 @@ backend with the reported scores and the 25% margin instead of assuming the
 built-in engine. `tests/product_api.py` 11/11 PASS after the probe change
 (default chat probe 103 tokens still selects the built-in engine for
 Qwen3-0.6B; streaming chat equals non-stream, image job completes).
+
+### 19. External Ollama text engine (issue #70)
+
+Nyala now uses an installed Ollama server as a third text engine. When `-m` is
+not a local GGUF file, `serve` discovers Ollama (default
+`http://127.0.0.1:11434`, `--ollama-url` or `OLLAMA_HOST`), resolves an
+installed model, benchmarks it through native `/api/generate` timings, and
+proxies OpenAI chat/completions (JSON and SSE) to Ollama. `nyala engines`
+lists reachability, version and model names; `/v1/system` reports
+`text_backend: ollama` with `engine_selection.ollama` scores and model info.
+
+Measured on this machine: Ollama 0.40.21, qwen2.5:3b Q4_K_M, RTX 4060 Laptop,
+float probe prompt 103 tokens (chat), 12 generated tokens. Fresh serve probes:
+8.9-10.3k tok/s prefill, 101-115 tok/s decode, score 143.97-162.90 across two
+runs; the difference between runs shows Ollama's own timing variance. Native
+timings exclude model load time, so the warm-up request does not skew the
+score. Restarted serve with the same store reported source `cache`, the same
+score and reason, and served a chat request without a new probe. Test chat
+with a wrong client model name was rewritten to qwen2.5:3b (response model
+`qwen2.5:3b`, content "Hi"); SSE streaming returned 17 chunks with
+`[DONE]`; `/v1/completions` returned "Hello! How can".
+
+Limits/negative findings: Ollama manages its own context (`/v1/system` context
+is 0, shown as "managed by Ollama"), sampling defaults and model store, so
+Nyala's context, KV and speculation flags do not apply to this engine. The
+integration is loopback `http://` only. Ollama cannot load an arbitrary local
+GGUF file through its API without importing it into the user's Ollama store,
+which Nyala does not change; therefore local GGUF paths only benchmark the
+built-in and llama.cpp engines, and Ollama is selected for models that exist
+only in Ollama. `tests/ollama_engine.py` 16/16 PASS (skips cleanly when Ollama
+is not reachable); `tests/smart_text.py` 12/12 and `tests/product_api.py` 11/11
+still PASS. The System tab engine/choice rows for Ollama were updated in code
+but not visually checked.

@@ -92,9 +92,12 @@ static void print_usage() {
         "  --image-cache-mode M  override sd-server step cache: spectrum, dbcache, cache-dit, taylorseer, easycache\n"
         "  --image-cache-option S  sd-server cache_option string, e.g. warmup=2 or threshold=0.15,warmup=2\n"
         "  --text-backend MODE   serve: auto (default: select the best compatible engine from measurements/cache),\n"
-        "                        nyala (built-in only), llama (always use llama-server.exe)\n"
+        "                        nyala (built-in only), llama (always use llama-server.exe), ollama (external\n"
+        "                        Ollama model name with -m)\n"
         "  --llama-server PATH   llama-server.exe for the llama.cpp engine (default: runtime/llama/llama-server.exe,\n"
         "                        or env NYALA_LLAMA_SERVER)\n"
+        "  --ollama-url URL      external Ollama server for -m MODEL_NAME when no local GGUF exists\n"
+        "                        (default: http://127.0.0.1:11434, or env OLLAMA_HOST)\n"
         "  --workload MODE       engine scoring weights: auto/chat (default: decode-heavy), long (prefill-heavy), even\n"
         "  --engine-bench MODE   serve: auto (default: benchmark once for models <= 4 GiB when no cached result),\n"
         "                        on (benchmark once for any model), off (use the cached result or the built-in heuristic)\n"
@@ -155,8 +158,9 @@ struct Options {
     std::string tune_attn;            // optional comma-separated candidate list for --tune-image
     std::string tune_opt;             // --tune-opt off|a,b,... (default: all execution options)
     int vae_tiling = -1;                  // image VAE tiling: -1 auto, 0 off, 1 on
-    std::string text_backend = "auto";   // serve: auto | nyala | llama
+    std::string text_backend = "auto";   // serve: auto | nyala | llama | ollama
     std::string llama_server;            // serve: path to llama-server.exe for fallback
+    std::string ollama_url;              // serve: external Ollama URL (empty = default)
     std::string workload = "auto";        // engine scoring: auto/chat | long | even
     std::string engine_bench = "auto";    // serve: auto | on | off
     std::string output_path;
@@ -378,8 +382,8 @@ static bool parse_args(int argc, char** argv, Options& o) {
         } else if (a == "--text-backend") {
             const char* v = need("--text-backend");
             if (!v) return false;
-            if (strcmp(v, "auto") != 0 && strcmp(v, "nyala") != 0 && strcmp(v, "llama") != 0) {
-                NYALA_LOG("error: --text-backend takes auto, nyala or llama");
+            if (strcmp(v, "auto") != 0 && strcmp(v, "nyala") != 0 && strcmp(v, "llama") != 0 && strcmp(v, "ollama") != 0) {
+                NYALA_LOG("error: --text-backend takes auto, nyala, llama or ollama");
                 return false;
             }
             o.text_backend = v;
@@ -387,6 +391,10 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--llama-server");
             if (!v) return false;
             o.llama_server = v;
+        } else if (a == "--ollama-url") {
+            const char* v = need("--ollama-url");
+            if (!v) return false;
+            o.ollama_url = v;
         } else if (a == "--workload") {
             const char* v = need("--workload");
             if (!v) return false;
@@ -1350,7 +1358,7 @@ int main(int argc, char** argv) {
     if (o.cmd == "models") return cmd_models(o.models_dir, o.json);
     if (o.cmd == "plan") return cmd_plan(o);
     if (o.cmd == "tune") return cmd_tune(o);
-    if (o.cmd == "engines") return cmd_engines(o.models_dir, o.sd_dir, o.ggml_dir, o.llama_server, o.json);
+    if (o.cmd == "engines") return cmd_engines(o.models_dir, o.sd_dir, o.ggml_dir, o.llama_server, o.ollama_url, o.json);
     if (o.cmd == "image" || o.cmd == "img") {
         ImageCliOptions io;
         io.recipe = o.model;
@@ -1381,11 +1389,26 @@ int main(int argc, char** argv) {
 
     if (o.cmd == "serve") {
         if (o.model.empty()) {
-            NYALA_LOG("error: serve needs -m MODEL.gguf");
+            NYALA_LOG("error: serve needs -m MODEL.gguf or an Ollama model name");
             return 2;
         }
         if (!o.spec_model.empty()) NYALA_LOG("warning: --spec-model is not used by serve (use --spec for n-gram speculation)");
-        if (!apply_plan(o)) return 1;
+        FILE* mf = fopen(o.model.c_str(), "rb");
+        const bool local_model = mf != nullptr;
+        if (mf) fclose(mf);
+        if (!local_model && (o.text_backend == "nyala" || o.text_backend == "llama")) {
+            NYALA_LOG("error: model file not found: %s (--text-backend %s needs a local GGUF file)", o.model.c_str(), o.text_backend.c_str());
+            return 1;
+        }
+        if (local_model && o.text_backend == "ollama") {
+            NYALA_LOG("error: --text-backend ollama needs an Ollama model name (for example -m qwen2.5:3b), not a local GGUF file");
+            return 1;
+        }
+        // An Ollama model name has no local GGUF to plan for; serve_engine_select
+        // discovers the model and starts the external engine.
+        if (local_model) {
+            if (!apply_plan(o)) return 1;
+        }
         ServeOptions so;
         so.ggml_dir = o.ggml_dir;
         so.device = o.device;
@@ -1418,6 +1441,7 @@ int main(int argc, char** argv) {
         so.plan = o.plan;
         so.text_backend = o.text_backend;
         so.llama_server = o.llama_server;
+        so.ollama_url = o.ollama_url;
         so.workload = o.workload;
         so.engine_bench = o.engine_bench;
         return serve_run(so);
@@ -1427,7 +1451,7 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
-    if (o.text_backend != "auto" || !o.llama_server.empty()) NYALA_LOG("warning: --text-backend/--llama-server apply to serve (ignored for %s)", o.cmd.c_str());
+    if (o.text_backend != "auto" || !o.llama_server.empty() || !o.ollama_url.empty()) NYALA_LOG("warning: --text-backend/--llama-server/--ollama-url apply to serve (ignored for %s)", o.cmd.c_str());
     if (o.workload != "auto" || o.engine_bench != "auto") NYALA_LOG("warning: --workload/--engine-bench apply to serve and tune (ignored for %s)", o.cmd.c_str());
     if (o.model.empty()) {
         NYALA_LOG("error: -m MODEL.gguf is required");

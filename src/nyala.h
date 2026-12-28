@@ -254,12 +254,12 @@ struct EngineScore {
     double updated = 0.0;
 };
 struct TextSelection {
-    std::string engine = "nyala";    // nyala | llama
-    std::string source = "default";  // this run: cache | bench | heuristic | fallback | forced | recovered
-    std::string basis = "default";   // stored cause: bench | heuristic | fallback | forced | recovered
+    std::string engine = "nyala";    // nyala | llama | ollama
+    std::string source = "default";  // this run: cache | bench | heuristic | fallback | forced | recovered | external
+    std::string basis = "default";   // stored cause: bench | heuristic | fallback | forced | recovered | external
     std::string reason;
     std::string workload = "chat";
-    EngineScore nyala, llama;
+    EngineScore nyala, llama, ollama;
     bool failed_nyala = false;  // known incompatible or quarantined
     bool failed_llama = false;
     int fail_nyala = 0;
@@ -288,6 +288,8 @@ std::string llama_server_fingerprint(const std::string& exe);
 std::string path_basename(const std::string& path);
 TextSelectKey make_text_select_key(const std::string& models_dir, const std::string& model_path, const std::string& hw, const AutoPlan& plan, int batch,
                                    int threads, const std::string& workload, const std::string& ggml_dir, const std::string& llama_explicit);
+TextSelectKey make_ollama_select_key(const std::string& models_dir, const std::string& url, const std::string& model, const std::string& ollama_version,
+                                     const std::string& hw, const std::string& workload);
 bool experience_text_load(const TextSelectKey& k, TextSelection& out);
 bool experience_text_save(const TextSelectKey& k, const TextSelection& sel);
 std::string text_selection_json(const TextSelection& s);
@@ -357,8 +359,22 @@ bool experience_image_save(const std::string& models_dir, const std::string& key
 std::string image_selection_json(const ImageSelection& s);
 // Summary of the experience store for `nyala engines --json` (path, counts, entries).
 std::string experience_summary_json(const std::string& models_dir);
+// External text engine discovery: local Ollama server (MIT) exposes an
+// OpenAI-compatible API and native timing fields. It is used when -m names an
+// installed Ollama model and no local GGUF file exists.
+struct OllamaInfo {
+    bool reachable = false;
+    std::string url;      // normalized http://host:port
+    std::string version;  // /api/version
+    std::string error;
+    std::vector<std::string> models;  // /api/tags names
+    int port = 11434;
+};
+std::string ollama_default_url(const std::string& explicit_url);
+OllamaInfo ollama_discover(const std::string& url);
 // `nyala engines [--json]`: available text/image engines, optimization methods and learned state.
-int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const std::string& ggml_dir, const std::string& llama_explicit, bool json);
+int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const std::string& ggml_dir, const std::string& llama_explicit,
+                const std::string& ollama_url, bool json);
 
 struct TextProbeResult {
     bool ok = false;      // benchmark produced valid numbers
@@ -401,6 +417,8 @@ TextProbeResult probe_nyala_loaded(Engine& E, Tokenizer& tok, int gen_tokens = 1
 TextProbeResult probe_nyala_text(const TextProbeOptions& o, int gen_tokens = 12);
 TextProbeResult probe_llama_server(int port, int gen_tokens = 12, const std::string& prompt_text = "");
 TextProbeResult probe_llama_text(const LlamaLaunch& base, int gen_tokens = 12, const std::string& workload = "chat");
+// Benchmark an Ollama model through its native /api/generate timing fields.
+TextProbeResult probe_ollama_model(const std::string& url, const std::string& model, int gen_tokens = 12, const std::string& prompt_text = "");
 bool model_validate(const Model& m, std::string& err);
 std::string model_summary(const Model& m);
 
@@ -624,8 +642,9 @@ struct ServeOptions {
     std::string image_cache_mode;        // explicit --image-cache-mode; empty = auto
     std::string image_cache_option;      // explicit --image-cache-option; empty = auto
     AutoPlan plan;                       // automatic plan chosen before startup
-    std::string text_backend = "auto";   // auto | nyala | llama (auto = smart engine selection)
+    std::string text_backend = "auto";   // auto | nyala | llama | ollama (auto = smart engine selection)
     std::string llama_server;            // optional llama-server.exe path for the fallback engine
+    std::string ollama_url;              // external Ollama base URL (default http://127.0.0.1:11434 or OLLAMA_HOST)
     std::string workload = "auto";       // engine scoring workload: auto/chat | long | even
     std::string engine_bench = "auto";   // auto (bench once for models <= 4 GiB) | on | off
 };
