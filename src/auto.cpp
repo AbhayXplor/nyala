@@ -1,5 +1,5 @@
 // auto.cpp - automatic engine selection, persistent experience store and
-// engine probes. Part of nyala (MIT).
+// engine probes. Part of nyala (Apache-2.0).
 //
 // The experience store (models/.cache/nyala_experience.json) records what was
 // measured for a hardware + model + plan + workload + engine-version key, so

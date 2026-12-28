@@ -1,8 +1,8 @@
 # V1 release checklist
 
-Status: release candidate prepared in the private repository (`1.0.0-rc1`).
-Do not tag, publish or flip repository visibility until the owner explicitly
-approves the public launch. The open launch gate is tracked in issue #83.
+Status: release candidate prepared in the public repository (`1.0.0-rc1`).
+Do not tag or publish an official release until the owner explicitly approves
+it. The open launch gate is tracked in issue #83.
 
 ## 1. Release candidate readiness (done in the repository)
 
@@ -45,6 +45,13 @@ approves the public launch. The open launch gate is tracked in issue #83.
   tracked-binary guard and Python syntax.
 - [x] No model weights, DLLs/EXEs, toolchains, caches, result directories or
   credentials are tracked (`git ls-files`, `python tests/repo_check.py`).
+- [x] Release and security audit: no credentials, secrets or sensitive files
+  found in the working tree or Git history. GitHub secret scanning and push
+  protection, Dependabot alerts and private vulnerability reporting are
+  enabled. Nyala's own code is Apache-2.0 (`LICENSE`, `NOTICE`); all
+  third-party MIT licences and copyright notices are preserved.
+- [x] CI actions pinned to commit SHAs; `SECURITY.md` added for private
+  vulnerability reports.
 
 ## 2. Pre-launch tasks (owner approval required)
 
@@ -66,16 +73,15 @@ approves the public launch. The open launch gate is tracked in issue #83.
   "not measured" caveats truthful.
 - [ ] **Legal and naming.** Complete the trademark/domain checks listed in
   [NAMING.md](NAMING.md), review [ATTRIBUTION.md](ATTRIBUTION.md) and model
-  licences, and confirm the MIT licence and copyright line.
+  licences, and confirm the Apache-2.0 licence, `NOTICE` and copyright line.
 - [ ] **Repository presentation.** Upload `assets/nyala-logo.png` as the
   GitHub social preview in repository settings, confirm topics/description and
   add a release notes draft from `CHANGELOG.md`.
 - [ ] **Final version and tag.** Change `src/model.cpp` and README/CHANGELOG
   from `1.0.0-rc1` to `1.0.0` only after sign-off, commit, tag `v1.0.0` on
-  `main`, and push the tag. This step and the visibility change below require
+  `main`, and push the tag. This step requires explicit owner approval.
+- [ ] **Publish.** Create the GitHub release from the tag. This step requires
   explicit owner approval.
-- [ ] **Publish.** Create the GitHub release from the tag, then flip the
-  repository from private to public.
 
 ## 3. After launch
 

@@ -21,6 +21,13 @@
   explicit owner-approved launch gates; issue/milestone triage completed
   (issues #15 and #19 closed as done; non-blocking work moved to Post-V1
   milestones; launch gate tracked in issue #83).
+- Public release and security audit: Nyala's own code relicensed from MIT to
+  Apache License 2.0 (`LICENSE`, `NOTICE`, README, CONTRIBUTING and
+  `docs/ATTRIBUTION.md` updated). All third-party MIT licences and copyright
+  notices are preserved unchanged. Added `SECURITY.md`, pinned CI actions to
+  commit SHAs, enabled GitHub secret scanning, push protection, Dependabot
+  alerts and private vulnerability reporting, and added licence/notice checks
+  to `tests/repo_check.py`.
 
 ### Added
 - Hugging Face pull improvements and competitive benchmark refresh (issue #80):

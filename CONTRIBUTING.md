@@ -66,7 +66,8 @@ runtime bundle are not committed.
 * The runtime does its own GGUF loading, graph building, scheduling, KV cache
   and sampling. Do not add a dependency on another engine doing inference.
 * Any new third-party code or data needs a compatible licence and an entry in
-  [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md).
+  [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md) (and [NOTICE](NOTICE) when its
+  licence requires a notice). Keep existing third-party copyright notices.
 * Keep `NYALA_DEBUG=1` and the JSON stats output useful when you add features.
 
 ## Commit messages
@@ -88,5 +89,6 @@ from `python tests/verify.py`.
 
 ## Licence
 
-By contributing you agree that your work is released under the MIT licence
-(see [LICENSE](LICENSE)).
+By contributing you agree that your work is released under the Apache License
+2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)). Existing third-party
+components keep their own licences (see [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md)).
