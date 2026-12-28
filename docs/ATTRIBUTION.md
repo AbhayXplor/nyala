@@ -65,6 +65,17 @@ What nyala reuses from these binaries:
   only measurements on the user's machine. The OpenAI text endpoints are
   proxied to it. No llama.cpp server code is linked into Nyala.
 
+## Ollama (MIT) - optional external engine
+
+* **Ollama** (https://github.com/ollama/ollama), MIT licence. Nyala does not
+  bundle, link or download Ollama. If a local Ollama server is already running
+  (`http://127.0.0.1:11434` or `--ollama-url`), Nyala discovers its models via
+  `/api/tags`, reads its version via `/api/version`, benchmarks a model through
+  the timing fields of `/api/generate`, and proxies OpenAI-style requests to
+  `/v1/completions` and `/v1/chat/completions`. Only the local HTTP API is
+  used; no Ollama code is vendored. Tested with Ollama 0.40.21. The model
+  weights and their licences belong to the user's Ollama installation.
+
 ## Toolchain
 
 * **w64devkit** 2.12.1 (https://github.com/skeeto/w64devkit), with GCC, binutils,

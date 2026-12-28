@@ -236,6 +236,26 @@ the upstream status/headers, relays chunked SSE incrementally as
 (honoring `Content-Length`). Image routes, UI, model listing and system info
 are unchanged; the built-in engine state is freed before the fallback starts.
 
+## External Ollama engine
+
+If `-m` is not a local file, `serve --text-backend auto` (or `ollama`) asks the
+local Ollama server (`ollama_default_url`; loopback `http://` only) for its
+model list and version with `ollama_discover`. A model name resolves by exact
+match, `<name>:latest`, or a unique name before the tag. The model is
+benchmarked once with `probe_ollama_model`: a warm-up request loads the model,
+then two `/api/generate` requests with `raw: true`, `temperature: 0`,
+`seed: 7`, the workload-aware probe prompt and 12 predicted tokens; prefill and
+decode rates come from `prompt_eval_count/prompt_eval_duration` and
+`eval_count/eval_duration`. The better balanced score is kept. The experience
+key (`make_ollama_select_key`) includes hardware, URL, model, Ollama version,
+workload and Nyala build, so a cached score is reused until one of those
+changes. Requests are proxied with raw body forwarding and the top-level
+`model` field set to the resolved Ollama name; JSON and SSE streaming follow
+the llama.cpp proxy path. Nyala's n-gram speculation is off for this engine,
+and context, sampling defaults and the model store stay under Ollama's control.
+Forced local backends with a model name, forced Ollama with a local GGUF path,
+missing models and an unreachable Ollama return clear errors before serving.
+
 ## Web UI
 
 `src/ui_html.h` holds one self-contained HTML page (inline CSS/JS, no external
@@ -251,8 +271,9 @@ stream), `/v1/images/generations|edits` (async submit), `/v1/jobs/{id}` and
 parser. Every connection runs on its own worker thread. Text requests use the
 built-in engine and serialize on `g_engine_cs`; image, job, model-listing,
 system, health and UI routes do not take that lock. When the llama.cpp fallback
-is active, text requests are proxied to it instead (it runs one slot, so they
-serialize upstream). Completions and chat support SSE streaming
+or the external Ollama engine is active, text requests are proxied to it
+instead (llama.cpp runs one slot; external requests serialize on the same
+lock). Completions and chat support SSE streaming
 (`stream: true`): one JSON chunk per token, then a finish chunk and `[DONE]`.
 Errors after the stream headers are sent become an error chunk.
 
@@ -289,6 +310,12 @@ automatic placement, KV types, batch and threads. `serve --text-backend auto`:
    engine is quarantined for that key. Recovery state, scores, source
    (`bench`, `cache`, `heuristic`, `fallback`, `forced`, `recovered`) and fail
    counters are returned by `GET /v1/system.engine_selection`.
+
+**External Ollama selection.** When `-m` is a model name instead of a local
+GGUF file, `serve` uses the Ollama path above: engine `ollama`, basis
+`external`, source `external`, `cache` or `forced`, with the native score in
+`engine_selection.ollama`. A cached Ollama decision is reused without a new
+probe after the model is confirmed present in `/api/tags`.
 
 `nyala tune -m MODEL [--workload ...] [--json]` runs both probes explicitly and
 saves the winner with `basis=bench`. llama-server is started with

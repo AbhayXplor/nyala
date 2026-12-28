@@ -5,6 +5,25 @@
 ### Added
 - Product direction: intelligent automatic optimization, one local API/UI for
   text and images, and multi-engine fallback where it helps.
+- External Ollama text engine (issue #70): when `-m` is not a local GGUF file
+  and `--text-backend` is `auto` or `ollama`, serve discovers the local Ollama
+  server (`--ollama-url`, env `OLLAMA_HOST`, default
+  `http://127.0.0.1:11434`), resolves an installed model name, benchmarks it
+  once through native `/api/generate` timings with the same workload-aware
+  probe prompt, and caches the score under a key with URL, model, Ollama
+  version, hardware and workload. Requests to `/v1/completions` and
+  `/v1/chat/completions` (JSON and SSE) are proxied to Ollama's
+  OpenAI-compatible endpoints with the `model` field rewritten to the resolved
+  model. `/v1/system` reports `text_backend: ollama`, `engine_selection.ollama`
+  with the score, top-level `ollama` info and speculation off; `nyala engines`
+  lists Ollama reachability, version and models. No binaries or downloads are
+  added. Measured (qwen2.5:3b, Ollama 0.40.21, RTX 4060): probe ~8.9-10.3k
+  tok/s prefill, ~101-115 tok/s decode, score 144-163 across runs; cached
+  restart reuses the score and still serves streaming chat. Forced local
+  backend with a model name, forced ollama with a local file, and missing
+  models fail with clear errors. `tests/ollama_engine.py` 16/16 (skips cleanly
+  when Ollama is absent); `tests/smart_text.py` 12/12 and
+  `tests/product_api.py` 11/11 still pass.
 - Workload-aware text engine probe length (issue #66): the built-in and
   llama.cpp probes now prefill the same prompt sized by workload: ~103 tokens
   for `chat`, ~239 for `even`, ~477 for `long` at context >= 1024 (shortened

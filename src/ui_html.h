@@ -413,17 +413,23 @@ async function loadSystem() {
     let html = '<dl class="kv">';
     html += '<dt>Text model</dt><dd>' + esc(sysInfo.text_model) + '</dd>';
     const es = sysInfo.engine_selection || {};
-    html += '<dt>Engine</dt><dd>' + (sysInfo.text_backend === 'llama.cpp' ? 'llama.cpp (' + esc(sysInfo.fallback_reason || '') + ')' : 'Nyala built-in') + '</dd>';
+    const extOllama = sysInfo.text_backend === 'ollama';
+    html += '<dt>Engine</dt><dd>' + (sysInfo.text_backend === 'llama.cpp' ? 'llama.cpp (' + esc(sysInfo.fallback_reason || '') + ')' : extOllama ? 'Ollama external engine' + (sysInfo.ollama && sysInfo.ollama.url ? ' (' + esc(sysInfo.ollama.url) + ', model ' + esc(sysInfo.ollama.model || '') + ')' : '') : 'Nyala built-in') + '</dd>';
     if (es.engine) {
       const sc = (es.nyala && es.nyala.ok ? 'built-in ' + Number(es.nyala.prefill_tps).toFixed(0) + '/' + Number(es.nyala.decode_tps).toFixed(1) + ' tok/s' : '') +
-                 (es.llama && es.llama.ok ? ' · llama.cpp ' + Number(es.llama.prefill_tps).toFixed(0) + '/' + Number(es.llama.decode_tps).toFixed(1) + ' tok/s' : '');
+                 (es.llama && es.llama.ok ? ' · llama.cpp ' + Number(es.llama.prefill_tps).toFixed(0) + '/' + Number(es.llama.decode_tps).toFixed(1) + ' tok/s' : '') +
+                 (es.ollama && es.ollama.ok ? ' · ollama ' + Number(es.ollama.prefill_tps).toFixed(0) + '/' + Number(es.ollama.decode_tps).toFixed(1) + ' tok/s' : '');
       html += '<dt>Engine choice</dt><dd><span class="badge">' + esc(es.engine) + '</span> ' + esc(es.source + '/' + es.basis + ', workload ' + es.workload) +
               (sc ? ' · ' + esc(sc) : '') + (es.reason ? '<br><span class="muted">' + esc(es.reason) + '</span>' : '') + '</dd>';
     }
     html += '<dt>Device</dt><dd>' + esc(sysInfo.device) + '</dd>';
-    html += '<dt>Context</dt><dd>' + esc(sysInfo.context) + ' tokens</dd>';
-    html += '<dt>KV cache</dt><dd>' + esc((p.kv_k || 'f16') + ' / ' + (p.kv_v || 'f16')) + '</dd>';
-    html += '<dt>Plan</dt><dd><span class="badge">' + esc(p.mode || 'manual') + '</span> ' + esc(p.reason || '') + '</dd>';
+    html += '<dt>Context</dt><dd>' + (extOllama ? 'managed by Ollama' : esc(sysInfo.context) + ' tokens') + '</dd>';
+    if (!extOllama) {
+      html += '<dt>KV cache</dt><dd>' + esc((p.kv_k || 'f16') + ' / ' + (p.kv_v || 'f16')) + '</dd>';
+      html += '<dt>Plan</dt><dd><span class="badge">' + esc(p.mode || 'manual') + '</span> ' + esc(p.reason || '') + '</dd>';
+    } else {
+      html += '<dt>Plan</dt><dd><span class="badge">external</span> model, context and sampling are managed by Ollama</dd>';
+    }
     if (p.gpu) {
       html += '<dt>Placement</dt><dd>' + esc(p.gpu_layers + '/' + p.units + ' layer units on GPU, ' + p.n_cpu_moe + '/' + p.layers + ' expert layers on CPU') + '</dd>';
       html += '<dt>Memory estimate</dt><dd>' + esc('weights ' + (p.weights_mib || 0).toFixed(0) + ' MiB; GPU weights ' + (p.est_gpu_weights_mib || 0).toFixed(0) + ' MiB + KV ' + (p.est_gpu_kv_mib || 0).toFixed(0) + ' MiB; spare ' + (p.spare_mib || 0).toFixed(0) + ' MiB') + '</dd>';
@@ -492,7 +498,7 @@ async function init() {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     sysInfo = await r.json();
     $('ver').textContent = sysInfo.version || '';
-    const dev = sysInfo.text_backend === 'llama.cpp' ? ' · llama.cpp fallback' : (sysInfo.plan && sysInfo.plan.reason ? (' · ' + sysInfo.plan.mode) : '');
+    const dev = sysInfo.text_backend === 'llama.cpp' ? ' · llama.cpp fallback' : sysInfo.text_backend === 'ollama' ? ' · Ollama external' : (sysInfo.plan && sysInfo.plan.reason ? (' · ' + sysInfo.plan.mode) : '');
     $('status').textContent = sysInfo.text_model + ' · ' + sysInfo.device + dev;
     $('status').title = (sysInfo.plan && sysInfo.plan.reason) || '';
     const recipes = (sysInfo.image && sysInfo.image.recipes) || [];
