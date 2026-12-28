@@ -54,7 +54,9 @@ What Nyala chooses automatically:
 | KV cache | f16, then q8_0 (with Hadamard rotation) when memory is tight, q4_0 only as last resort | `--kv-type`, `--kv-k`, `--kv-v` |
 | Scheduler op-offload | Load-time prefill probe; on only when >= 3% faster | `--op-offload on\|off` |
 | CPU threads | Physical core count at startup | `-t N` |
-| Text engine | Built-in engine first; managed llama.cpp fallback when the model cannot load | `--text-backend auto\|nyala\|llama`, `--llama-server PATH` |
+| Text engine | `auto`: benchmark built-in vs llama.cpp once (models <= 4 GiB; `--engine-bench on` for all) and cache the winner in `models/.cache/nyala_experience.json`; llama.cpp must win by >= 10% to replace the built-in engine; unsupported models fall back to llama.cpp | `--text-backend auto\|nyala\|llama`, `--engine-bench auto\|on\|off`, `--llama-server PATH` |
+| Text workload | `auto` = `chat` (decode-heavy); `long` favors prefill, `even` balances both | `--workload auto\|chat\|long\|even` |
+| Text failure recovery | Restart llama.cpp, else switch to the built-in engine; retry the request; quarantine an engine after repeated failures | `nyala tune`, experience store |
 | Image attention | `sage2++` default; one-time fallback to the backend default if the kernel fails | `--image-attn TYPE` |
 | Image VAE memory | Tiling auto-enabled above 2.5 MP; retry with tiling on allocation failure | `--vae-tiling auto\|on\|off`, `"vae_tiling"` |
 | Image VRAM | Weights unloaded after 300 s idle so text keeps the GPU | `--image-idle-ttl SEC` |
@@ -90,10 +92,11 @@ inference-engine/
     image.cpp     image recipes, pull/model store, managed sd-server subprocess, jobs
     ui_html.h     built-in web UI (self-contained HTML/CSS/JS, no external assets)
     main.cpp      CLI: devices, info, plan, generate/gen, bench, serve, image, pull, models
-    serve.cpp     HTTP server + web UI + OpenAI-style text/image routes + llama.cpp fallback proxy
+    serve.cpp     HTTP server + web UI + OpenAI-style text/image routes + engine selection/recovery
+    auto.cpp      experience store, hardware/model fingerprints, engine probes, llama-server launcher
   tools/          gguf_dump.py, ref_logits.cpp (llama.cpp reference logits oracle)
   tests/          verify.py, serve_prefix.py, auto_fit.py, auto_plan.py, spec_decode.py,
-                  product_api.py, fallback.py, image_api.py, serve_concurrent.py; results/ (not committed)
+                  product_api.py, fallback.py, smart_text.py, image_api.py, serve_concurrent.py; results/ (not committed)
   bench/          run_bench.py (nyala vs llama-bench), compete.py (nyala vs llama.cpp vs Ollama), results/ (not committed)
   scripts/        build.sh, build_tools.sh, nyala.sh
   reference/llama_b13656_mix/  pinned ABI headers + MIT licence for the runtime bundle
@@ -178,6 +181,10 @@ bash scripts/nyala.sh --device cuda -c 1024 generate \
 # show the automatic plan without loading weights (human text or --json)
 bash scripts/nyala.sh --device cuda plan -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf
 
+# benchmark built-in vs llama.cpp for a model/workload and save the winner
+# to the experience store (serve reuses it without benchmarking again)
+bash scripts/nyala.sh --device cuda -c 1024 tune -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --workload chat
+
 # HTTP API + web UI at http://127.0.0.1:8080/ (OpenAI-style, SSE with "stream": true)
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 serve \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
@@ -217,7 +224,9 @@ Options:
 | `--prefix-cache on\|off` | `serve`: reuse KV rows for the common prefix of consecutive requests (default `on`) |
 | `--auto`, `--no-auto` | automatic planning (default on) when no `-ngl`/`--n-cpu-moe`/`--kv-*` flags are given; `--no-auto` keeps the old manual defaults |
 | `--fit`, `--max-vram-mib N` | force the fit planner (same planner as automatic mode); `--max-vram-mib` caps the budget for testing or small cards |
-| `--text-backend auto\|nyala\|llama` | `serve`: `auto` (default) uses the built-in engine and falls back to llama.cpp if the model cannot load; `nyala` disables the fallback; `llama` always uses llama-server.exe |
+| `--text-backend auto\|nyala\|llama` | `serve`: `auto` (default) picks the best engine from the experience store, benchmarks once when there is no usable entry, falls back to llama.cpp if the model cannot load; `nyala` disables llama.cpp; `llama` always uses llama-server.exe |
+| `--workload auto\|chat\|long\|even` | workload profile for engine scoring: `auto` = `chat` (prefill weight 0.3, decode 0.7); `long` = 0.8/0.2; `even` = 0.5/0.5 |
+| `--engine-bench auto\|on\|off` | `serve`: `auto` (default) benchmarks engines once for models <= 4 GiB; `on` always benchmarks (upgrades cached heuristic results); `off` uses the heuristic only (no benchmark) |
 | `--llama-server PATH` | `serve`: llama-server.exe for the fallback engine (default `runtime/llama/llama-server.exe`, or env `NYALA_LLAMA_SERVER`) |
 | `--op-offload auto\|on\|off` | scheduler copies host (CPU expert) weights to the GPU for large-batch ops; `auto` (default) probes a prefill of up to 256 tokens at load time and picks on only when it is at least 3% faster; `NYALA_OP_OFFLOAD=1\|0` overrides the probe |
 | `--spec N`, `--spec-min-match M` | greedy speculative decoding with up to `N` draft tokens (default 0 = off): n-gram drafter with suffix length `M` (default 3), also used by `serve` for greedy requests |

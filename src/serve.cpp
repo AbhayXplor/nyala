@@ -224,6 +224,17 @@ struct ServeState {
         std::string log_path;
         std::string reason;  // why the built-in engine was not used
     } fb;
+    ServeOptions opts;        // copy of the serve options (engine starts and switches)
+    TextSelectKey selkey;     // experience-store key for this model + plan + workload
+    TextSelection sel;        // current engine selection (with scores and failures)
+    std::string hw;           // hardware fingerprint
+    bool own_compatible = false;  // built-in engine can run this model
+    // Snapshots for GET /v1/system (written under g_state_cs; never blocks on inference).
+    std::string active_backend = "nyala";
+    std::string active_device;
+    int active_ctx = 0;
+    int active_batch = 256;
+    std::string active_reason;
 };
 
 struct Reply {
@@ -482,6 +493,11 @@ static bool g_engine_cs_init = []() {
     InitializeCriticalSection(&g_engine_cs);
     return true;
 }();
+static CRITICAL_SECTION g_state_cs;
+static bool g_state_cs_init = []() {
+    InitializeCriticalSection(&g_state_cs);
+    return true;
+}();
 
 static Reply handle_image(ServeState& S, const std::string& path, const std::string& body) {
     JVal req;
@@ -635,19 +651,7 @@ static std::string qarg(const std::string& s) {
     return out;
 }
 
-static std::string find_llama_server(const ServeOptions& o) {
-    if (!o.llama_server.empty()) return local_file_exists(o.llama_server) ? o.llama_server : "";
-    const char* env = getenv("NYALA_LLAMA_SERVER");
-    if (env && *env) return local_file_exists(env) ? std::string(env) : "";
-    std::string gd = o.ggml_dir;
-    for (char& c : gd)
-        if (c == '\\') c = '/';
-    while (!gd.empty() && gd.back() == '/') gd.pop_back();
-    const std::string cands[] = {gd + "/../llama/llama-server.exe", gd + "/llama-server.exe"};
-    for (const auto& c : cands)
-        if (local_file_exists(c)) return c;
-    return "";
-}
+static std::string find_llama_server(const ServeOptions& o) { return find_llama_server_path(o.ggml_dir, o.llama_server); }
 
 static int fallback_free_port() {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -921,7 +925,7 @@ static void text_fallback_stop(ServeState& S) {
     S.fb.port = 0;
 }
 
-static bool text_fallback_start(ServeState& S, const ServeOptions& o, const std::string& exe, int ctx, const std::string& reason, std::string& err) {
+static bool text_fallback_start(ServeState& S, const ServeOptions& o, const std::string& exe, int ctx, const std::string& reason, bool mark_fallback, std::string& err) {
     std::string root = o.models_dir;
     for (char& c : root)
         if (c == '\\') c = '/';
@@ -935,10 +939,32 @@ static bool text_fallback_start(ServeState& S, const ServeOptions& o, const std:
         return false;
     }
     const int batch = o.batch > 0 ? o.batch : 256;
-    const int ngl = (o.device == "cpu") ? 0 : (o.n_gpu_layers < 0 ? 99 : o.n_gpu_layers);
     const int threads = o.threads > 0 ? o.threads : 6;
-    std::string cmd = qarg(exe) + " -m " + qarg(o.model) + " --host 127.0.0.1 --port " + std::to_string(port) + " -c " + std::to_string(ctx) + " -t " + std::to_string(threads) +
-                      " -ngl " + std::to_string(ngl) + " -b " + std::to_string(batch) + " -np 1 --no-webui -a " + qarg(S.model_id);
+    // Map the built-in plan to llama.cpp flags: -ngl counts transformer blocks
+    // (layer units in Nyala = blocks + output head), plus expert split, KV
+    // types and flash attention.
+    int ngl = 99;
+    if (o.device == "cpu") ngl = 0;
+    else if (o.plan.n_units > 0 && o.plan.n_gpu_layers >= o.plan.n_units) ngl = 99;
+    else if (o.n_gpu_layers >= 0) ngl = std::max(0, o.n_gpu_layers - 1);
+    int ncmoe = o.plan.n_cpu_moe > 0 ? o.plan.n_cpu_moe : o.n_cpu_moe;
+    if (o.plan.n_layer > 0 && ncmoe > o.plan.n_layer) ncmoe = o.plan.n_layer;
+    if (ncmoe < 0) ncmoe = 0;
+    LlamaLaunch l;
+    l.exe = exe;
+    l.model = o.model;
+    l.model_id = S.model_id;
+    l.log_path = S.fb.log_path;
+    l.port = port;
+    l.ctx = ctx;
+    l.threads = threads;
+    l.ngl = ngl;
+    l.ncmoe = ncmoe;
+    l.batch = batch;
+    l.kv_k = ggml_type_name(o.kv_type_k);
+    l.kv_v = ggml_type_name(o.kv_type_v);
+    l.flash_attn = o.flash_attn;
+    const std::string cmd = llama_server_command(l);
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -953,7 +979,7 @@ static bool text_fallback_start(ServeState& S, const ServeOptions& o, const std:
     PROCESS_INFORMATION pi{};
     std::vector<char> cmdbuf(cmd.begin(), cmd.end());
     cmdbuf.push_back('\0');
-    NYALA_LOG("[serve] llama.cpp fallback: starting %s (log: %s)", exe.c_str(), S.fb.log_path.c_str());
+    NYALA_LOG("[serve] llama.cpp engine: starting %s (log: %s)", exe.c_str(), S.fb.log_path.c_str());
     const BOOL ok = CreateProcessA(exe.c_str(), cmdbuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     if (logf != INVALID_HANDLE_VALUE) CloseHandle(logf);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
@@ -986,23 +1012,454 @@ static bool text_fallback_start(ServeState& S, const ServeOptions& o, const std:
             S.fb.ctx = ctx;
             S.fb.batch = batch;
             S.fb.reason = reason;
-            S.plan.gpu = false;
-            S.plan.fallback = true;
-            S.plan.device = "llama.cpp";
-            S.plan.ctx = ctx;
-            S.plan.reason = "built-in engine unavailable; using llama.cpp fallback: " + reason;
-            NYALA_LOG("[serve] text backend: llama.cpp fallback (port=%d, ctx=%d, ngl=%d, threads=%d)", port, ctx, ngl, threads);
+            if (mark_fallback) {
+                S.plan.gpu = false;
+                S.plan.fallback = true;
+                S.plan.device = "llama.cpp";
+                S.plan.ctx = ctx;
+                S.plan.reason = (reason.rfind("built-in engine unavailable", 0) == 0) ? reason : ("built-in engine unavailable; using llama.cpp fallback: " + reason);
+            }
+            NYALA_LOG("[serve] text backend: llama.cpp (port=%d, ctx=%d, ngl=%d, ncmoe=%d, kv=%s/%s, fa=%d, threads=%d)", port, ctx, ngl, ncmoe, l.kv_k.c_str(), l.kv_v.c_str(),
+                       (int) l.flash_attn, threads);
             return true;
         }
         Sleep(150);
     }
     const std::string tail = read_tail(S.fb.log_path);
     text_fallback_stop(S);
-    err = "llama.cpp fallback server did not become ready in 180 s: " + tail;
+    err = "llama.cpp server did not become ready in 180 s: " + tail;
     return false;
 }
 
-static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method, const std::string& path, const std::string& body) {
+// ---------------------------------------------------------------------------
+// Smart text engine selection and runtime recovery (issue #59)
+// ---------------------------------------------------------------------------
+static int serve_select_ctx(const ServeOptions& o) {
+    if (o.ctx > 0) return o.ctx;
+    if (o.plan.ctx >= 256) return o.plan.ctx;
+    return 4096;
+}
+
+static void own_engine_stop(ServeState& S) {
+    S.eng.free();
+    S.tok.free();
+    model_free(S.model);
+    env_free(S.env);
+    S.env = GgmlEnv();
+    S.model = Model();
+    S.tok = Tokenizer();
+    S.eng = Engine();
+    S.kv_valid = false;
+    S.kv_tokens.clear();
+}
+
+static bool own_engine_start(ServeState& S, const ServeOptions& o, std::string& err) {
+    own_engine_stop(S);
+    if (!env_init(S.env, o.ggml_dir, o.device, o.threads, err)) return false;
+    S.model.n_gpu_layers = o.n_gpu_layers;
+    S.model.n_cpu_moe = o.n_cpu_moe;
+    if (!model_load(S.model, S.env, o.model, err)) {
+        own_engine_stop(S);
+        return false;
+    }
+    if (!S.tok.load(o.model, err)) {
+        own_engine_stop(S);
+        return false;
+    }
+    S.eng.n_batch = o.batch > 0 ? o.batch : 256;
+    S.eng.flash_attn = o.flash_attn;
+    S.eng.op_offload = o.op_offload;
+    S.eng.kv_type_k = o.kv_type_k;
+    S.eng.kv_type_v = o.kv_type_v;
+    S.eng.kv_rot = o.kv_rot;
+    const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
+    if (!S.eng.init(S.model, S.env, ctx, err) || !S.eng.autotune(err)) {
+        own_engine_stop(S);
+        return false;
+    }
+    S.kv_valid = false;
+    S.kv_tokens.clear();
+    return true;
+}
+
+static void publish_state(ServeState& S) {
+    EnterCriticalSection(&g_state_cs);
+    if (S.fb.active) {
+        S.active_backend = "llama.cpp";
+        S.active_device = "llama.cpp";
+        S.active_ctx = S.fb.ctx;
+        S.active_batch = S.fb.batch;
+        S.active_reason = S.fb.reason;
+    } else {
+        S.active_backend = "nyala";
+        S.active_device = S.env.dev ? std::string(ggml_backend_dev_name(S.env.dev)) : std::string("CPU");
+        S.active_ctx = S.eng.n_ctx;
+        S.active_batch = S.eng.n_batch;
+        S.active_reason = S.sel.reason;
+    }
+    LeaveCriticalSection(&g_state_cs);
+}
+
+// Switch to the other compatible engine after a hard failure. The caller holds
+// g_engine_cs (no text request is using the engine). Updates the experience
+// store so the next start also knows what failed.
+static bool serve_recover_text(ServeState& S, const std::string& failed, const std::string& reason, std::string& err) {
+    ServeOptions& o = S.opts;
+    NYALA_LOG("[serve] text engine failure on %s: %s", failed.c_str(), reason.c_str());
+    TextSelection sel = S.sel;
+    sel.workload = selection_workload(o.workload);
+    const std::string exe = find_llama_server_path(o.ggml_dir, o.llama_server);
+    const int ctx = serve_select_ctx(o);
+    const double now = (double) time(nullptr);
+    if (failed == "nyala") {
+        sel.fail_nyala++;
+        sel.nyala.ok = false;
+        sel.nyala.error = reason.substr(0, 180);
+        if (sel.fail_nyala >= 2) sel.failed_nyala = true;
+        if (exe.empty()) {
+            err = "built-in engine failed and llama-server.exe is not available";
+            S.sel = sel;
+            return false;
+        }
+        own_engine_stop(S);
+        if (!text_fallback_start(S, o, exe, ctx, "recovered from built-in engine failure: " + reason.substr(0, 140), false, err)) return false;
+        sel.engine = "llama";
+        sel.source = "recovered";
+        sel.basis = "recovered";
+        sel.failed_llama = false;
+        sel.reason = "switched to llama.cpp after built-in engine failure: " + reason.substr(0, 140);
+        sel.updated = now;
+        S.sel = sel;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        NYALA_LOG("[serve] recovered: now using llama.cpp (%s)", S.sel.reason.c_str());
+        return true;
+    }
+    sel.fail_llama++;
+    sel.llama.ok = false;
+    sel.llama.error = reason.substr(0, 180);
+    if (sel.fail_llama >= 2) sel.failed_llama = true;
+    const int ctx_eff = ctx;
+    if (!exe.empty()) {
+        text_fallback_stop(S);
+        std::string lerr;
+        if (text_fallback_start(S, o, exe, ctx_eff, "restarted llama.cpp after failure: " + reason.substr(0, 120), false, lerr)) {
+            sel.engine = "llama";
+            sel.source = "recovered";
+            sel.basis = "recovered";
+            sel.reason = "restarted llama.cpp after failure: " + reason.substr(0, 140);
+            sel.failed_llama = sel.fail_llama >= 2;
+            sel.updated = now;
+            S.sel = sel;
+            experience_text_save(S.selkey, S.sel);
+            publish_state(S);
+            NYALA_LOG("[serve] recovered: llama.cpp restarted (%s)", S.sel.reason.c_str());
+            return true;
+        }
+        err = lerr;
+    }
+    text_fallback_stop(S);
+    std::string oerr;
+    if (own_engine_start(S, o, oerr)) {
+        S.own_compatible = true;
+        sel.engine = "nyala";
+        sel.source = "recovered";
+        sel.basis = "recovered";
+        sel.reason = "switched to built-in engine after llama.cpp failure: " + reason.substr(0, 140);
+        sel.failed_llama = sel.fail_llama >= 2;
+        sel.updated = now;
+        S.sel = sel;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        NYALA_LOG("[serve] recovered: now using built-in engine (%s)", S.sel.reason.c_str());
+        return true;
+    }
+    err = "no text engine could be recovered: llama: " + (err.empty() ? reason : err) + "; built-in: " + oerr;
+    return false;
+}
+
+// Choose and start the text engine: reuse a cached decision, benchmark both
+// compatible engines once, or fall back to the only compatible engine.
+static bool serve_engine_select(ServeState& S, std::string& err) {
+    const ServeOptions& o = S.opts;
+    const std::string exe = find_llama_server_path(o.ggml_dir, o.llama_server);
+    const std::string workload = selection_workload(o.workload);
+    S.hw = hw_fingerprint(o.ggml_dir, o.device, o.threads);
+    S.selkey = make_text_select_key(o.models_dir, o.model, S.hw, o.plan, o.batch, o.threads, workload, o.ggml_dir, o.llama_server);
+    TextSelection cached;
+    const bool have_cache = experience_text_load(S.selkey, cached);
+    if (have_cache) S.sel = cached;
+    unsigned long long model_bytes = 0;
+    {
+        FILE* mf = fopen(o.model.c_str(), "rb");
+        if (mf) {
+            fseek(mf, 0, SEEK_END);
+            const long sz = ftell(mf);
+            if (sz > 0) model_bytes = (unsigned long long) sz;
+            fclose(mf);
+        }
+    }
+    const bool can_bench = (o.engine_bench == "on") || (o.engine_bench == "auto" && model_bytes > 0 && model_bytes <= (4ull << 30));
+    const int ctx = serve_select_ctx(o);
+    const double now = (double) time(nullptr);
+
+    // Forced llama.cpp keeps the explicit behavior.
+    if (o.text_backend == "llama") {
+        if (exe.empty()) {
+            NYALA_LOG("error: llama-server.exe not found (pass --llama-server PATH or place it in runtime/llama/)");
+            return false;
+        }
+        if (!text_fallback_start(S, o, exe, ctx, "selected by --text-backend llama", true, err)) return false;
+        S.sel = TextSelection();
+        S.sel.engine = "llama";
+        S.sel.basis = "forced";
+        S.sel.source = "forced";
+        S.sel.reason = "selected by --text-backend llama";
+        S.sel.workload = workload;
+        S.sel.updated = now;
+        S.sel.failed_nyala = have_cache ? cached.failed_nyala : false;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        return true;
+    }
+
+    const bool upgrade_heuristic = have_cache && S.sel.basis == "heuristic" && can_bench && !exe.empty() && !S.sel.failed_llama;
+    const bool reuse_cached = have_cache && !upgrade_heuristic;
+
+    // Cached llama.cpp decision: start it directly (no need to load the built-in engine).
+    if (reuse_cached && S.sel.engine == "llama" && !S.sel.failed_llama) {
+        if (!exe.empty()) {
+            std::string lerr;
+            if (text_fallback_start(S, o, exe, ctx, S.sel.reason, false, lerr)) {
+                if (S.sel.failed_nyala) NYALA_LOG("[serve] built-in engine unavailable (cached): %s", S.sel.nyala.error.c_str());
+                S.sel.source = "cache";
+                S.sel.workload = workload;
+                publish_state(S);
+                NYALA_LOG("[auto] engine llama.cpp (cache, %s): %s", S.sel.basis.c_str(), S.sel.reason.c_str());
+                return true;
+            }
+            NYALA_LOG("[serve] cached llama.cpp engine failed to start: %s", lerr.c_str());
+            S.sel.fail_llama++;
+            if (S.sel.fail_llama >= 2) S.sel.failed_llama = true;
+            S.sel.llama.ok = false;
+            S.sel.llama.error = lerr.substr(0, 180);
+        }
+    }
+
+    // Try the built-in engine unless the cache says it cannot load this model
+    // and llama.cpp was cached as the working choice.
+    const bool skip_own = have_cache && cached.engine == "llama" && cached.failed_nyala && reuse_cached;
+    bool own_ok = false;
+    std::string own_err;
+    if (skip_own) {
+        own_err = cached.nyala.error;
+        NYALA_LOG("[serve] built-in engine unavailable (cached): %s", own_err.c_str());
+    } else {
+        own_ok = own_engine_start(S, o, own_err);
+        if (!own_ok && o.text_backend != "nyala") NYALA_LOG("[serve] built-in engine unavailable: %s", own_err.c_str());
+    }
+    S.own_compatible = own_ok;
+
+    if (o.text_backend == "nyala") {
+        if (!own_ok) {
+            NYALA_LOG("error: %s", own_err.c_str());
+            return false;
+        }
+        S.sel = TextSelection();
+        S.sel.engine = "nyala";
+        S.sel.basis = "forced";
+        S.sel.source = "forced";
+        S.sel.reason = "selected by --text-backend nyala";
+        S.sel.workload = workload;
+        S.sel.updated = now;
+        S.sel.nyala.ok = true;
+        S.sel.nyala.updated = now;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        return true;
+    }
+
+    // Built-in engine cannot load this model: managed llama.cpp fallback.
+    if (!own_ok) {
+        if (exe.empty()) {
+            NYALA_LOG("error: %s", own_err.c_str());
+            NYALA_LOG("hint: automatic fallback to llama.cpp needs llama-server.exe (pass --llama-server PATH or place it in runtime/llama/)");
+            return false;
+        }
+        const std::string reason = "built-in engine unavailable; using llama.cpp fallback: " + own_err;
+        NYALA_LOG("[serve] %s", reason.c_str());
+        if (!text_fallback_start(S, o, exe, ctx, reason, true, err)) {
+            NYALA_LOG("error: %s", err.c_str());
+            return false;
+        }
+        S.sel = have_cache ? cached : TextSelection();
+        S.sel.engine = "llama";
+        S.sel.source = have_cache ? "cache" : "fallback";
+        S.sel.basis = "fallback";
+        S.sel.reason = reason;
+        S.sel.workload = workload;
+        S.sel.updated = now;
+        S.sel.failed_nyala = true;
+        S.sel.failed_llama = false;
+        S.sel.nyala.ok = false;
+        S.sel.nyala.error = own_err;
+        S.sel.nyala.updated = now;
+        S.sel.llama.ok = true;
+        S.sel.llama.updated = now;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        NYALA_LOG("[auto] engine llama.cpp (%s): %s", S.sel.basis.c_str(), S.sel.reason.c_str());
+        return true;
+    }
+
+    // Built-in is compatible. If the cached decision was llama.cpp but its
+    // start failed above, recover to the built-in engine and remember it.
+    if (reuse_cached && cached.engine == "llama" && !cached.failed_llama) {
+        TextSelection sel = S.sel;
+        sel.engine = "nyala";
+        sel.source = "recovered";
+        sel.basis = "recovered";
+        sel.reason = "llama.cpp failed to start; using built-in engine (" + sel.llama.error.substr(0, 120) + ")";
+        sel.workload = workload;
+        sel.updated = now;
+        S.sel = sel;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        NYALA_LOG("[auto] engine nyala (recovered): %s", S.sel.reason.c_str());
+        return true;
+    }
+
+    // Cached built-in decision: reuse without benchmarking.
+    if (reuse_cached && S.sel.engine == "nyala") {
+        S.sel.source = "cache";
+        S.sel.workload = workload;
+        publish_state(S);
+        NYALA_LOG("[auto] engine nyala (cache, %s): %s", S.sel.basis.c_str(), S.sel.reason.c_str());
+        return true;
+    }
+
+    // Fresh decision without a benchmark: built-in engine heuristic.
+    if (!can_bench || exe.empty() || S.sel.failed_llama) {
+        TextSelection sel;
+        if (have_cache) {
+            sel = S.sel;
+            if (sel.failed_llama) sel.failed_llama = true;
+        }
+        sel.engine = "nyala";
+        sel.basis = "heuristic";
+        sel.source = "heuristic";
+        sel.reason = exe.empty() ? "built-in engine selected (llama-server.exe not found)"
+                                 : (sel.failed_llama ? "built-in engine selected (llama.cpp previously failed)"
+                                                     : "built-in engine selected (benchmark skipped: --engine-bench off or model larger than 4 GiB; run nyala tune -m MODEL to measure)");
+        sel.workload = workload;
+        sel.updated = now;
+        sel.failed_nyala = false;
+        sel.nyala.ok = true;
+        sel.nyala.updated = now;
+        if (exe.empty()) {
+            sel.llama.ok = false;
+            sel.llama.error = "llama-server.exe not found";
+        }
+        S.sel = sel;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        NYALA_LOG("[auto] engine nyala (%s): %s", sel.basis.c_str(), sel.reason.c_str());
+        return true;
+    }
+
+    // Benchmark both compatible engines once and remember the winner.
+    NYALA_LOG("[auto] engine probe: benchmarking built-in and llama.cpp (workload=%s)", workload.c_str());
+    TextSelection sel;
+    if (have_cache) {
+        sel.fail_nyala = cached.fail_nyala;
+        sel.fail_llama = cached.fail_llama;
+    }
+    sel.workload = workload;
+    sel.updated = now;
+    TextProbeResult rn = probe_nyala_loaded(S.eng, S.tok, 12);
+    S.kv_valid = false;
+    S.kv_tokens.clear();
+    sel.nyala.ok = rn.ok;
+    sel.nyala.prefill_tps = rn.prefill_tps;
+    sel.nyala.decode_tps = rn.decode_tps;
+    sel.nyala.error = rn.error;
+    sel.nyala.updated = now;
+    sel.nyala.score = rn.ok ? selection_score(rn.prefill_tps, rn.decode_tps, workload) : 0.0;
+    own_engine_stop(S);
+
+    TextProbeResult rl;
+    std::string llama_start_err;
+    const bool llama_started = text_fallback_start(S, o, exe, ctx, "engine probe", false, llama_start_err);
+    if (llama_started) {
+        rl = probe_llama_server(S.fb.port, 12);
+        rl.load_ok = true;
+        text_fallback_stop(S);
+    } else {
+        rl.ok = false;
+        rl.error = llama_start_err;
+    }
+    sel.llama.ok = rl.ok;
+    sel.llama.prefill_tps = rl.prefill_tps;
+    sel.llama.decode_tps = rl.decode_tps;
+    sel.llama.error = rl.error;
+    sel.llama.updated = now;
+    sel.llama.score = rl.ok ? selection_score(rl.prefill_tps, rl.decode_tps, workload) : 0.0;
+    sel.failed_nyala = false;
+    sel.failed_llama = !llama_started;
+
+    char rb[640];
+    if (rn.ok && rl.ok) {
+        snprintf(rb, sizeof(rb), "benchmark (%s): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp %.1f prefill, %.1f decode (score %.1f)", workload.c_str(), rn.prefill_tps,
+                 rn.decode_tps, sel.nyala.score, rl.prefill_tps, rl.decode_tps, sel.llama.score);
+    } else if (rn.ok && !rl.ok) {
+        snprintf(rb, sizeof(rb), "benchmark (%s): built-in score %.1f; llama.cpp probe failed: %s", workload.c_str(), sel.nyala.score, rl.error.substr(0, 120).c_str());
+    } else if (!rn.ok && rl.ok) {
+        snprintf(rb, sizeof(rb), "benchmark (%s): llama.cpp score %.1f; built-in probe failed: %s", workload.c_str(), sel.llama.score, rn.error.substr(0, 120).c_str());
+    } else {
+        snprintf(rb, sizeof(rb), "benchmark failed for both engines; built-in: %s; llama.cpp: %s", rn.error.substr(0, 80).c_str(), rl.error.substr(0, 80).c_str());
+    }
+    sel.reason = rb;
+    bool choose_llama = rl.ok && (!rn.ok || sel.llama.score > sel.nyala.score * (1.0 + engine_switch_margin()));
+    if (choose_llama) {
+        if (text_fallback_start(S, o, exe, ctx, sel.reason, false, err)) {
+            sel.engine = "llama";
+        } else {
+            sel.failed_llama = true;
+            sel.engine = "nyala";
+            sel.source = "recovered";
+            sel.basis = "recovered";
+            sel.reason += "; llama.cpp restart failed, using built-in: " + err.substr(0, 120);
+            if (!own_engine_start(S, o, err)) return false;
+            choose_llama = false;
+        }
+    } else {
+        if (!own_engine_start(S, o, err)) {
+            if (exe.empty() || !text_fallback_start(S, o, exe, ctx, "built-in reload failed", true, err)) {
+                NYALA_LOG("error: %s", err.c_str());
+                return false;
+            }
+            sel.engine = "llama";
+            sel.failed_nyala = true;
+            sel.nyala.ok = false;
+            sel.nyala.error = "built-in reload failed: " + err.substr(0, 120);
+            sel.source = "recovered";
+            sel.basis = "recovered";
+        } else {
+            sel.engine = "nyala";
+        }
+    }
+    if (sel.basis != "recovered") {
+        sel.basis = "bench";
+        sel.source = "bench";
+    }
+    S.sel = sel;
+    experience_text_save(S.selkey, S.sel);
+    publish_state(S);
+    NYALA_LOG("[auto] engine %s (%s): %s", S.sel.engine.c_str(), S.sel.basis.c_str(), S.sel.reason.c_str());
+    return true;
+}
+
+static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method, const std::string& path, const std::string& body, bool allow_recover = true) {
     if (method == "GET" && path == "/health") return {200, "{\"status\":\"ok\"}"};
     if (method == "GET" && (path == "/" || path == "/index.html" || path == "/ui")) {
         Reply r;
@@ -1028,14 +1485,25 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
             const char* ext = getenv("NYALA_SD_URL");
             img_url = (ext && *ext) ? std::string(ext) : "http://127.0.0.1:" + std::to_string(S.img.port);
         }
-        const bool fb = S.fb.active;
-        const std::string dev = fb ? std::string("llama.cpp") : std::string(ggml_backend_dev_name(S.env.dev));
-        const int ctx = fb ? S.fb.ctx : S.eng.n_ctx;
-        const int batch = fb ? S.fb.batch : S.eng.n_batch;
-        r.body = "{\"version\":\"" + json_escape(version()) + "\",\"text_model\":\"" + json_escape(S.model_id) + "\",\"text_backend\":\"" + (fb ? "llama.cpp" : "nyala") + "\"" +
-                 (fb ? ",\"fallback_reason\":\"" + json_escape(S.fb.reason) + "\"" : "") + ",\"device\":\"" + json_escape(dev) +
+        std::string backend, dev, active_reason;
+        int ctx = 0, batch = 256;
+        TextSelection sel_snap;
+        AutoPlan plan_snap;
+        EnterCriticalSection(&g_state_cs);
+        backend = S.active_backend;
+        dev = S.active_device;
+        ctx = S.active_ctx;
+        batch = S.active_batch;
+        active_reason = S.active_reason;
+        sel_snap = S.sel;
+        plan_snap = S.plan;
+        LeaveCriticalSection(&g_state_cs);
+        const bool fb = (backend == "llama.cpp");
+        r.body = "{\"version\":\"" + json_escape(version()) + "\",\"text_model\":\"" + json_escape(S.model_id) + "\",\"text_backend\":\"" + backend + "\"" +
+                 (fb ? ",\"fallback_reason\":\"" + json_escape(active_reason) + "\"" : "") + ",\"device\":\"" + json_escape(dev) +
                  "\",\"context\":" + std::to_string(ctx) + ",\"threads\":" + std::to_string(S.threads) + ",\"batch\":" + std::to_string(batch) +
-                 ",\"plan\":" + plan_json(S.plan) + ",\"models_dir\":\"" + json_escape(S.img.models_dir) + "\",\"image\":{\"running\":" + (running ? "true" : "false") +
+                 ",\"plan\":" + plan_json(plan_snap) + ",\"engine_selection\":" + text_selection_json(sel_snap) + ",\"experience\":\"" + json_escape(experience_path_of(S.img.models_dir)) +
+                 "\",\"models_dir\":\"" + json_escape(S.img.models_dir) + "\",\"image\":{\"running\":" + (running ? "true" : "false") +
                  ",\"url\":\"" + json_escape(img_url) + "\",\"idle_ttl_s\":" + std::to_string(S.img.idle_ttl) + ",\"recipes\":" + image_recipes_json(S.img.models_dir) + "}}";
         return r;
     }
@@ -1065,15 +1533,29 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
     }
     if (path != "/v1/completions" && path != "/v1/chat/completions") return make_error(404, "unknown endpoint: " + path);
     if (method != "POST") return make_error(405, "use POST for " + path);
-    if (S.fb.active) return proxy_text_request(S, fd, path, body);
-    // One Engine and one KV cache: text requests run one at a time. Health,
-    // model listing, system info and image routes do not take this lock.
+    // One text request at a time: protects the built-in engine's KV cache and
+    // makes engine switches safe after a failure. Health, model listing,
+    // system info, UI and image routes do not take this lock.
     struct EngineLock {
         CRITICAL_SECTION& cs;
         explicit EngineLock(CRITICAL_SECTION& c) : cs(c) { EnterCriticalSection(&cs); }
         ~EngineLock() { LeaveCriticalSection(&cs); }
     };
     EngineLock eng_lock(g_engine_cs);
+    if (S.fb.active) {
+        Reply r = proxy_text_request(S, fd, path, body);
+        if (r.status != 502) return r;
+        if (!allow_recover) return r;
+        std::string rerr;
+        const bool recovered = serve_recover_text(S, "llama", "llama.cpp server is not reachable", rerr);
+        if (!recovered) return r;
+        if (S.fb.active) {
+            Reply r2 = proxy_text_request(S, fd, path, body);
+            return r2;
+        }
+        // Switched to the built-in engine: fall through and handle the request there.
+        allow_recover = false;
+    }
 
     JVal req;
     JParser p(body);
@@ -1158,6 +1640,10 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
         bool ok = run_generate(S, prompt_tokens, max_tokens, samp, [&](const std::string& piece) { chunk(piece, nullptr); }, text, n_gen, cached_tokens, finish, err);
         if (!ok) {
             send_all(fd, "data: {\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}\n\n");
+            if (allow_recover && err.find("exceeds context") == std::string::npos) {
+                std::string rerr;
+                serve_recover_text(S, "nyala", err, rerr);
+            }
         } else {
             chunk("", finish.c_str());
         }
@@ -1168,7 +1654,21 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
     }
 
     if (!run_generate(S, prompt_tokens, max_tokens, samp, nullptr, text, n_gen, cached_tokens, finish, err)) {
-        return make_error(500, err);
+        if (err.find("exceeds context") != std::string::npos) return make_error(400, err);
+        if (allow_recover) {
+            std::string rerr;
+            if (serve_recover_text(S, "nyala", err, rerr)) {
+                if (S.fb.active) return proxy_text_request(S, fd, path, body);
+                // Built-in engine reloaded: retry the request once.
+                if (!run_generate(S, prompt_tokens, max_tokens, samp, nullptr, text, n_gen, cached_tokens, finish, err)) {
+                    return make_error(err.find("exceeds context") != std::string::npos ? 400 : 500, err);
+                }
+            } else {
+                return make_error(500, err);
+            }
+        } else {
+            return make_error(500, err);
+        }
     }
     NYALA_LOG("[serve] %s prompt=%d cached=%d gen=%d finish=%s", is_chat ? "chat" : "completion", pt, cached_tokens, n_gen, finish.c_str());
     Reply r;
@@ -1240,6 +1740,7 @@ int serve_run(const ServeOptions& o) {
         return 1;
     }
 #endif
+    S.opts = o;
     S.plan = o.plan;
     S.threads = o.threads;
     S.prefix_cache = o.prefix_cache;
@@ -1256,73 +1757,11 @@ int serve_run(const ServeOptions& o) {
         const size_t sl = id.find_last_of('/');
         S.model_id = sl == std::string::npos ? id : id.substr(sl + 1);
     }
-
-    // Try the built-in engine first (unless --text-backend llama). On failure,
-    // --text-backend auto starts the managed llama.cpp fallback if available.
-    bool own_ok = true;
-    std::string own_err;
-    if (o.text_backend != "llama") {
-        if (!env_init(S.env, o.ggml_dir, o.device, o.threads, err)) {
-            own_ok = false;
-            own_err = err;
-        }
-        if (own_ok) {
-            S.model.n_gpu_layers = o.n_gpu_layers;
-            S.model.n_cpu_moe = o.n_cpu_moe;
-            if (!model_load(S.model, S.env, o.model, err)) {
-                own_ok = false;
-                own_err = err;
-            }
-        }
-        if (own_ok && !S.tok.load(o.model, err)) {
-            own_ok = false;
-            own_err = err;
-        }
-        if (own_ok) {
-            S.eng.n_batch = o.batch > 0 ? o.batch : 256;
-            S.eng.flash_attn = o.flash_attn;
-            S.eng.op_offload = o.op_offload;
-            S.eng.kv_type_k = o.kv_type_k;
-            S.eng.kv_type_v = o.kv_type_v;
-            S.eng.kv_rot = o.kv_rot;
-            const int ctx = o.ctx > 0 ? o.ctx : model_auto_ctx(S.model, S.env, o.kv_type_k, o.kv_type_v);
-            if (!S.eng.init(S.model, S.env, ctx, err) || !S.eng.autotune(err)) {
-                own_ok = false;
-                own_err = err;
-            }
-        }
-        if (!own_ok) {
-            NYALA_LOG("[serve] built-in engine unavailable: %s", own_err.c_str());
-            S.eng.free();
-            S.tok.free();
-            model_free(S.model);
-            env_free(S.env);
-            S.env = GgmlEnv();
-            S.model = Model();
-            S.tok = Tokenizer();
-            S.eng = Engine();
-        }
-    } else {
-        own_ok = false;
-        own_err = "selected by --text-backend llama";
-    }
-    if (!own_ok) {
-        if (o.text_backend == "nyala") {
-            NYALA_LOG("error: %s", own_err.c_str());
-            return 1;
-        }
-        const std::string exe = find_llama_server(o);
-        if (exe.empty()) {
-            if (o.text_backend == "llama") NYALA_LOG("error: llama-server.exe not found (pass --llama-server PATH or place it in runtime/llama/)");
-            else NYALA_LOG("error: %s", own_err.c_str());
-            NYALA_LOG("hint: automatic fallback to llama.cpp needs llama-server.exe (pass --llama-server PATH or place it in runtime/llama/)");
-            return 1;
-        }
-        const int fctx = std::max(256, o.ctx > 0 ? o.ctx : 4096);
-        if (!text_fallback_start(S, o, exe, fctx, own_err, err)) {
-            NYALA_LOG("error: %s", err.c_str());
-            return 1;
-        }
+    // Select and start the text engine: cached decision, one-time benchmark of
+    // both engines, or the only compatible engine (see auto.cpp, issue #59).
+    if (!serve_engine_select(S, err)) {
+        NYALA_LOG("error: %s", err.c_str());
+        return 1;
     }
 
 #ifdef _WIN32
@@ -1349,10 +1788,10 @@ int serve_run(const ServeOptions& o) {
         return 1;
     }
     if (S.fb.active) {
-        NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, backend=llama.cpp fallback, ctx=%d)", version(), o.host.c_str(), o.port, S.model_id.c_str(), S.fb.ctx);
+        NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, backend=llama.cpp, ctx=%d, selection=%s)", version(), o.host.c_str(), o.port, S.model_id.c_str(), S.fb.ctx, S.sel.basis.c_str());
     } else {
-        NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
-                   ggml_backend_dev_name(S.env.dev), S.eng.n_ctx, (int) S.eng.flash_attn);
+        NYALA_LOG("[serve] %s on http://%s:%d  (model=%s, device=%s, ctx=%d, fa=%d, selection=%s)", model_summary(S.model).c_str(), o.host.c_str(), o.port, S.model_id.c_str(),
+                   ggml_backend_dev_name(S.env.dev), S.eng.n_ctx, (int) S.eng.flash_attn, S.sel.basis.c_str());
     }
     NYALA_LOG("[serve] UI: http://%s:%d/  (browser chat, image generation, system status)", o.host.c_str(), o.port);
     NYALA_LOG("[serve] endpoints: GET /health, /v1/models, /v1/models/local, /v1/system, /v1/jobs/{id}; POST /v1/completions, /v1/chat/completions (SSE when stream=true), /v1/images/generations, /v1/images/edits; prefix_cache=%d, spec=%d", (int) S.prefix_cache, S.spec);

@@ -236,6 +236,100 @@ struct AutoPlan {
 };
 // JSON object for an AutoPlan (no trailing newline).
 std::string plan_json(const AutoPlan& p);
+
+// ---------------------------------------------------------------------------
+// Automatic engine selection, persistent experience store and engine probes
+// (auto.cpp). The store learns which compatible engine and methods work best
+// for a given hardware + model + plan + workload and reuses them without
+// benchmarking again.
+// ---------------------------------------------------------------------------
+struct Tokenizer;
+struct Engine;
+struct EngineScore {
+    bool ok = false;  // benchmark produced valid numbers
+    double prefill_tps = 0.0;
+    double decode_tps = 0.0;
+    double score = 0.0;  // workload-weighted harmonic throughput
+    std::string error;
+    double updated = 0.0;
+};
+struct TextSelection {
+    std::string engine = "nyala";    // nyala | llama
+    std::string source = "default";  // this run: cache | bench | heuristic | fallback | forced | recovered
+    std::string basis = "default";   // stored cause: bench | heuristic | fallback | forced | recovered
+    std::string reason;
+    std::string workload = "chat";
+    EngineScore nyala, llama;
+    bool failed_nyala = false;  // known incompatible or quarantined
+    bool failed_llama = false;
+    int fail_nyala = 0;
+    int fail_llama = 0;
+    double updated = 0.0;
+};
+struct TextSelectKey {
+    std::string models_dir;
+    std::string model_path;
+    std::string hw;
+    std::string plan;
+    std::string workload = "chat";
+    std::string version;  // nyala exe + llama-server fingerprints
+    std::string key;
+};
+std::string selection_workload(const std::string& requested);  // auto/empty -> chat
+bool selection_workload_valid(const std::string& requested);
+double selection_score(double prefill_tps, double decode_tps, const std::string& workload);
+double engine_switch_margin();  // challenger must beat the built-in engine by this fraction
+std::string plan_fingerprint(const AutoPlan& p, int batch, int threads);
+std::string hw_fingerprint(const std::string& ggml_dir, const std::string& device, int threads);
+std::string model_fingerprint(const std::string& model_path);
+std::string nyala_fingerprint();
+std::string find_llama_server_path(const std::string& ggml_dir, const std::string& explicit_path);
+std::string llama_server_fingerprint(const std::string& exe);
+std::string path_basename(const std::string& path);
+TextSelectKey make_text_select_key(const std::string& models_dir, const std::string& model_path, const std::string& hw, const AutoPlan& plan, int batch,
+                                   int threads, const std::string& workload, const std::string& ggml_dir, const std::string& llama_explicit);
+bool experience_text_load(const TextSelectKey& k, TextSelection& out);
+bool experience_text_save(const TextSelectKey& k, const TextSelection& sel);
+std::string text_selection_json(const TextSelection& s);
+std::string experience_path_of(const std::string& models_dir);
+
+struct TextProbeResult {
+    bool ok = false;      // benchmark produced valid numbers
+    bool load_ok = false; // engine loaded / server started
+    double prefill_tps = 0.0;
+    double decode_tps = 0.0;
+    double ms = 0.0;
+    int prompt_tokens = 0;
+    int gen_tokens = 0;
+    std::string error;
+};
+struct TextProbeOptions {
+    std::string ggml_dir;
+    std::string device;  // cuda | cpu | auto
+    std::string model;
+    int threads = 6;
+    int ctx = 4096;
+    int batch = 256;
+    int n_gpu_layers = -1;
+    int n_cpu_moe = 0;
+    ggml_type kv_type_k = GGML_TYPE_F16;
+    ggml_type kv_type_v = GGML_TYPE_F16;
+    int kv_rot = 1;
+    bool flash_attn = true;
+    int op_offload = -1;
+};
+struct LlamaLaunch {
+    std::string exe, model, model_id, log_path;
+    int port = 0;  // 0 = pick a free port
+    int ctx = 4096, threads = 6, ngl = 99, ncmoe = 0, batch = 256;
+    std::string kv_k = "f16", kv_v = "f16";
+    bool flash_attn = true;
+};
+std::string llama_server_command(const LlamaLaunch& l);
+TextProbeResult probe_nyala_loaded(Engine& E, Tokenizer& tok, int gen_tokens = 12);
+TextProbeResult probe_nyala_text(const TextProbeOptions& o, int gen_tokens = 12);
+TextProbeResult probe_llama_server(int port, int gen_tokens = 12);
+TextProbeResult probe_llama_text(const LlamaLaunch& base, int gen_tokens = 12);
 bool model_validate(const Model& m, std::string& err);
 std::string model_summary(const Model& m);
 
@@ -453,8 +547,10 @@ struct ServeOptions {
     int image_idle_ttl = 300;           // idle seconds before image weights leave VRAM (<=0: never)
     std::string image_attn = "sage2++";  // sd-server --attn-type; "auto" = backend default
     AutoPlan plan;                       // automatic plan chosen before startup
-    std::string text_backend = "auto";   // auto | nyala | llama (llama.cpp fallback subprocess)
+    std::string text_backend = "auto";   // auto | nyala | llama (auto = smart engine selection)
     std::string llama_server;            // optional llama-server.exe path for the fallback engine
+    std::string workload = "auto";       // engine scoring workload: auto/chat | long | even
+    std::string engine_bench = "auto";   // auto (bench once for models <= 4 GiB) | on | off
 };
 int serve_run(const ServeOptions& o);
 

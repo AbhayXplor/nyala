@@ -20,7 +20,7 @@ CXXFLAGS=(-O2 -std=c++17 -finput-charset=UTF-8 -fno-strict-aliasing
           -I "$ENG/reference/llama_b13656_mix/ggml_include"
           -I "$ENG/reference/llama_b13656_mix/include"
           -I "$ENG/src")
-SRCS=(ggml_env.cpp model.cpp tokenizer.cpp engine.cpp serve.cpp image.cpp main.cpp)
+SRCS=(ggml_env.cpp model.cpp tokenizer.cpp engine.cpp auto.cpp serve.cpp image.cpp main.cpp)
 
 JOBS="${NYALA_BUILD_JOBS:-4}"
 declare -a PIDS=()

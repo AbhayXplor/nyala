@@ -5,6 +5,31 @@
 ### Added
 - Product direction: intelligent automatic optimization, one local API/UI for
   text and images, and multi-engine fallback where it helps.
+- Smart text engine selection and recovery (issue #59): `nyala tune -m MODEL
+  [--workload auto|chat|long|even] [--json]` benchmarks the built-in engine and
+  a managed `llama-server.exe` on the same prompt, scores them with workload
+  weights (chat 0.3 prefill/0.7 decode, long 0.8/0.2, even 0.5/0.5, harmonic
+  mean of the weighted rates) and saves the winner to
+  `models/.cache/nyala_experience.json`. Entries are keyed by hardware, model,
+  plan, workload, nyala build and llama-server build, expire after 30 days and
+  are capped at 64. `serve --text-backend auto` now selects smartly: cached
+  decision reused with no benchmark; first run benchmarks once for models
+  <= 4 GiB (`--engine-bench auto|on|off`, `--workload`); llama.cpp must beat the
+  built-in engine by >= 10% to be chosen (switch cost + noise margin); built-in
+  incompatibility (e.g. LFM2) is remembered so the next start goes straight to
+  llama.cpp. llama-server now gets plan-mapped flags (`-ngl 99` full GPU,
+  `-ncmoe`, `-ctk/-ctv`, `-fa`, `-b`, `-c`, `-t`, `-np 1 --no-webui`). Runtime
+  recovery: a failed llama.cpp request restarts the child and retries once;
+  if that fails the built-in engine (when compatible) takes over; repeated
+  failures quarantine the engine; the retry returns the recovered response.
+  `GET /v1/system` adds `engine_selection` (engine, source
+  bench/cache/heuristic/fallback/recovered, scores, fail counters) and
+  `experience`. Measured here (RTX 4060 8 GB, Qwen3-0.6B Q4, ctx 1024):
+  built-in 4.3-7.9k tok/s prefill / 290-345 decode vs llama.cpp 0.9-2.2k /
+  250-366; built-in wins both workloads. Forced llama.cpp + killed child:
+  next chat returned 200 via restart (`source=recovered`, `fail_llama=1`).
+  Tests: `tests/smart_text.py` 11/11; `auto_plan`, `auto_fit`, `product_api`,
+  `fallback` still pass.
 - Automatic planning by default (issue #55): without placement flags, `generate`,
   `bench` and `serve` run the fit planner (`--auto`, default on; explicit
   `-ngl`/`--n-cpu-moe`/`--kv-*` flags skip it; `--no-auto` restores old manual
