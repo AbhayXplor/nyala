@@ -436,6 +436,13 @@ async function loadSystem() {
       const tile = isel.tiling_learned && isel.tiling_over_px > 0 ? ' · tiling learned above ' + esc((isel.tiling_over_px / 1e6).toFixed(2)) + ' MP' : ' · tiling above 2.5 MP';
       html += '<dt>Image attention</dt><dd><span class="badge">' + esc(isel.active || 'auto') + '</span> ' + esc(isel.source || 'default') + (isel.tuned ? ' (tuned)' : '') + esc(tile + fail) +
               (isel.reason ? '<br><span class="muted">' + esc(isel.reason) + '</span>' : '') + '</dd>';
+      const optName = isel.opt_name || 'baseline';
+      const optCache = isel.cache_mode ? (isel.cache_mode + (isel.cache_option ? '(' + isel.cache_option + ')' : '')) : 'off';
+      const optDiff = isel.opt_diff ? ' · mean diff ' + esc(Number(isel.opt_diff).toFixed(1)) + '/255' : '';
+      const optMs = isel.opt_ms ? ' · ' + esc(Number(isel.opt_ms).toFixed(0)) + ' ms' : '';
+      const optFail = (isel.opt_failed || []).length ? ' · failed options: ' + esc((isel.opt_failed || []).join(', ')) : '';
+      html += '<dt>Image execution</dt><dd><span class="badge">' + esc(optName) + '</span> ' + esc(isel.opt_source || 'baseline') +
+              ' · linear ' + esc(isel.linear || 'raw') + ' · cache ' + esc(optCache) + esc(optDiff + optMs + optFail) + '</dd>';
     }
     html += '<dt>Auto tuning</dt><dd class="muted">Text: <code>nyala tune -m MODEL</code> · Image: <code>nyala tune --tune-image</code> · Engines: <code>nyala engines</code></dd>';
     html += '</dl>';

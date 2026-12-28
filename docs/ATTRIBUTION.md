@@ -44,6 +44,12 @@ What nyala reuses from these binaries:
   `runtime/ggml/`.
 * Nyala's own code in `src/image.cpp` handles the subprocess lifecycle,
   HTTP client, request mapping, job polling, recipes, downloads and CLI.
+* Image execution-option quality checks use Windows Imaging Component (WIC,
+  a Windows system COM library: `wincodec.h`, `windowscodecs`, `ole32`,
+  `shlwapi`) to decode generated PNGs. No PNG decoder code is vendored. The
+  option flags reused are sd-server's own `--linear-type`, `cache_mode` and
+  `cache_option`; the measured quality cost (mean absolute pixel difference)
+  is Nyala's own code.
 
 ## llama.cpp server fallback (MIT)
 

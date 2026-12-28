@@ -141,7 +141,7 @@ def main():
         check("engines --json lists engines, methods and store", ok, f"rc={rc} text={list(te.keys())} image={list(im.keys())} exp={list(ex.keys())}")
 
         # 2. tune image (limited candidate set for speed; sage3 expected to fail)
-        rc, out, err = nyala(["--device", "cuda", "--models-dir", str(tmp), "tune", "--tune-image", "--recipe", RECIPE, "--tune-attn", "sage2++,sage3,flash", "--json"])
+        rc, out, err = nyala(["--device", "cuda", "--models-dir", str(tmp), "tune", "--tune-image", "--recipe", RECIPE, "--tune-attn", "sage2++,sage3,flash", "--tune-opt", "off", "--json"])
         tj = {}
         lines = [l for l in out.splitlines() if l.startswith("{")]
         if lines:

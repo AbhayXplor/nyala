@@ -5,6 +5,29 @@
 ### Added
 - Product direction: intelligent automatic optimization, one local API/UI for
   text and images, and multi-engine fallback where it helps.
+- Quality-gated image execution options (issue #64): `nyala tune --tune-image`
+  now also benchmarks sd-server execution options at 512x512 4 steps against
+  the raw baseline: `--linear-type i8`, step caches (`spectrum` warmup=2,
+  `dbcache` threshold=0.15/warmup=2 and threshold=0.5/warmup=1) and their
+  combinations. Output PNGs are decoded with Windows WIC and compared by mean
+  absolute RGB difference (0..255). `--tune-opt off|all|a,b,...` limits this step.
+  The experience entry stores `opt_tuned`, per-option `ms`/`diff`/`error` and
+  `opt_failed`. New `--image-opt auto|balanced|quality|speed` (default `auto`)
+  picks the fastest successful tuned option with mean diff <= 12/255
+  (`speed`: <= 25/255; `quality`: raw baseline). Explicit `--image-linear`,
+  `--image-cache-mode` and `--image-cache-option` override the choice. The
+  linear type is passed as an sd-server startup flag (a running local server
+  restarts when it changes); cache mode/option travel in each job payload. A
+  failed optimized option is remembered in `opt_failed`, the request retries
+  once with the raw baseline, and later runs skip it. `/v1/system.image_selection`
+  adds `opt_level`, `opt_name`, `opt_source`, `linear`, `cache_mode`,
+  `cache_option`, `opt_diff`, `opt_ms`, `opt_failed`; the System tab shows an
+  Image execution row. Measured (flux2-klein-4b, 1024x1024 4 steps, seed 3):
+  raw 7.25 s; linear i8 6.07 s (-16%, mean diff ~10-11/255); spectrum warmup=2
+  5.74 s (-21%, diff 10.3); i8+spectrum 4.57 s (-37%, diff 14.2, speed gate only);
+  dbcache threshold=0.5,warmup=1 4.63 s (-36%, diff 25.2). At 4 steps the
+  default step-cache options reused 0 steps, so warmup options are required.
+  `tests/image_opt.py` 9/9.
 - Smart image method selection and product surface (issues #60, #61):
   `--image-attn auto` (new default) resolves the image attention kernel from
   the experience store: the tuned best kernel (`nyala tune --tune-image

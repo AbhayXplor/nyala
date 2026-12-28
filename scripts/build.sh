@@ -42,7 +42,7 @@ for pid in "${PIDS[@]}"; do wait "$pid"; done
 
 "$CXX" "${OBJS[@]}" -o "$OUT" \
     -L "$ENG/runtime/ggml" -lllama -lggml -lggml-base \
-    -lws2_32 \
+    -lws2_32 -lole32 -lwindowscodecs -lshlwapi -luuid \
     -static-libgcc -static-libstdc++
 
 echo "built $OUT"

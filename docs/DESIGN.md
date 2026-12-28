@@ -305,5 +305,22 @@ below the current tiling threshold retries with tiling enabled and lowers the
 learned threshold to just below that image size on success.
 `nyala tune --tune-image` benchmarks candidate kernels at 256x256, 1 step after
 a 128x128 warm-up (two timed runs per kernel) and saves the fastest working one
-and the failed list. `GET /v1/system.image_selection` exposes the resolved
-state; `nyala engines [--json]` summarizes engines, methods and store entries.
+and the failed list. It then benchmarks quality-gated execution options
+(`linear_i8`, step caches `spectrum`/`dbcache` and combinations; `--tune-opt
+off|LIST`) at 512x512, 4 steps: two timed runs per option, PNG decode through
+Windows WIC, plus the raw baseline image as reference; the entry stores
+`opt_tuned`, per-option `ms`/`diff`/`error` (`opts`) and `opt_failed`.
+`image_generate` resolves the execution option before starting sd-server:
+explicit `--image-linear`/`--image-cache-mode` flags win (source `user`); else
+`--image-opt auto|balanced` picks the fastest ok option not in `opt_failed`
+with mean pixel diff <= 12/255 (raw baseline always allowed), `speed` uses 25,
+`quality` forces the raw baseline. `--linear-type` is a startup flag, so a
+running local sd-server is stopped and restarted when the resolved linear type
+changes; `cache_mode`/`cache_option` are sent in each job payload. If an
+optimized option fails, it is added to `opt_failed`, saved, and the request is
+retried once with the raw baseline (session state `opt_fallback`). The outcome
+is exposed in `GET /v1/system.image_selection` (`opt_level`, `opt_name`,
+`opt_source` baseline/tuned/user/fallback, `linear`, `cache_mode`,
+`cache_option`, `opt_diff`, `opt_ms`, `opt_failed`); `nyala engines [--json]`
+summarizes engines, methods and store entries. With an external `NYALA_SD_URL`
+server only per-request cache fields are applied, not the linear flag.
