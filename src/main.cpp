@@ -97,8 +97,11 @@ static void print_usage() {
         "                        Ollama model name with -m)\n"
         "  --llama-server PATH   llama-server.exe for the llama.cpp engine (default: runtime/llama/llama-server.exe,\n"
         "                        or env NYALA_LLAMA_SERVER)\n"
-        "  --ollama-url URL      external Ollama server for -m MODEL_NAME when no local GGUF exists\n"
-        "                        (default: http://127.0.0.1:11434, or env OLLAMA_HOST)\n"
+        "  --ollama-url URL      external Ollama server for -m MODEL_NAME when no local GGUF exists,\n"
+        "                        or as a same-model candidate for a local GGUF (default: http://127.0.0.1:11434,\n"
+        "                        or env OLLAMA_HOST)\n"
+        "  --ollama-model NAME   pair a local GGUF with this installed Ollama model (default: auto-match\n"
+        "                        by GGUF architecture, shape and quantization via /api/show)\n"
         "  --workload MODE       engine scoring weights: auto/chat (default: decode-heavy), long (prefill-heavy), even\n"
         "  --engine-bench MODE   serve: auto (default: benchmark once for models <= 4 GiB when no cached result),\n"
         "                        on (benchmark once for any model), off (use the cached result or the built-in heuristic)\n"
@@ -163,6 +166,7 @@ struct Options {
     std::string text_backend = "auto";   // serve: auto | nyala | llama | ollama
     std::string llama_server;            // serve: path to llama-server.exe for fallback
     std::string ollama_url;              // serve: external Ollama URL (empty = default)
+    std::string ollama_model;            // serve/tune: explicit Ollama model paired with a local GGUF
     std::string workload = "auto";        // engine scoring: auto/chat | long | even
     std::string engine_bench = "auto";    // serve: auto | on | off
     std::string output_path;
@@ -398,6 +402,10 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--ollama-url");
             if (!v) return false;
             o.ollama_url = v;
+        } else if (a == "--ollama-model") {
+            const char* v = need("--ollama-model");
+            if (!v) return false;
+            o.ollama_model = v;
         } else if (a == "--workload") {
             const char* v = need("--workload");
             if (!v) return false;
@@ -1232,7 +1240,45 @@ static int cmd_tune(Options& o) {
     const std::string hw = hw_fingerprint(o.ggml_dir, dev, o.threads);
     const std::string workload = selection_workload(o.workload);
     const std::string exe = find_llama_server_path(o.ggml_dir, o.llama_server);
-    const TextSelectKey key = make_text_select_key(o.models_dir, o.model, hw, o.plan, o.batch, o.threads, workload, o.ggml_dir, o.llama_server);
+    // Same-model Ollama candidate: explicit --ollama-model or GGUF metadata match.
+    OllamaMatch om;
+    const std::string ourl = ollama_default_url(o.ollama_url);
+    if (!o.ollama_model.empty()) {
+        OllamaInfo oi = ollama_discover(ourl);
+        if (!oi.reachable) {
+            om.error = "Ollama not reachable at " + ourl + (oi.error.empty() ? "" : ": " + oi.error);
+        } else {
+            std::string want = o.ollama_model;
+            bool found_name = false;
+            for (const auto& m : oi.models)
+                if (m == want) found_name = true;
+            if (!found_name && want.find(':') == std::string::npos) {
+                for (const auto& m : oi.models)
+                    if (m == want + ":latest") {
+                        want += ":latest";
+                        found_name = true;
+                    }
+            }
+            if (!found_name) {
+                om.error = "Ollama has no model '" + o.ollama_model + "'";
+            } else {
+                om.found = true;
+                om.url = oi.url;
+                om.port = oi.port;
+                om.version = oi.version;
+                om.model = want;
+                om.reason = "explicit --ollama-model " + want;
+            }
+        }
+    } else {
+        GgufSignature sig;
+        std::string serr;
+        if (!gguf_signature(o.model, sig, serr)) om.error = serr;
+        else om = ollama_match_model(ourl, sig);
+    }
+    const bool om_found = om.found;
+    const std::string om_tag = om_found ? ("ollama=" + om.model + "@" + om.url + "@" + om.version) : std::string();
+    const TextSelectKey key = make_text_select_key(o.models_dir, o.model, hw, o.plan, o.batch, o.threads, workload, o.ggml_dir, o.llama_server, om_tag);
     const int ctx = o.ctx > 0 ? o.ctx : (o.plan.ctx >= 256 ? o.plan.ctx : 4096);
 
     TextProbeOptions po;
@@ -1288,6 +1334,15 @@ static int cmd_tune(Options& o) {
         rl.load_ok = rl.load_ok || rl.ok;
     }
 
+    TextProbeResult ro;
+    if (om_found) {
+        NYALA_LOG("[tune] Ollama engine: benchmarking %s (%s)", om.model.c_str(), om.reason.c_str());
+        ro = probe_ollama_model(om.url, om.model, 12, probe_prompt_text_for(workload, ctx, 12));
+    } else {
+        ro.ok = false;
+        ro.error = om.error.empty() ? "no matching Ollama model" : om.error;
+    }
+
     TextSelection sel;
     sel.workload = workload;
     sel.nyala.ok = rn.ok;
@@ -1298,41 +1353,79 @@ static int cmd_tune(Options& o) {
     sel.llama.prefill_tps = rl.prefill_tps;
     sel.llama.decode_tps = rl.decode_tps;
     sel.llama.error = rl.error;
+    sel.ollama.ok = ro.ok;
+    sel.ollama.prefill_tps = ro.prefill_tps;
+    sel.ollama.decode_tps = ro.decode_tps;
+    sel.ollama.error = ro.error;
     sel.nyala.score = rn.ok ? selection_score(rn.prefill_tps, rn.decode_tps, workload) : 0.0;
     sel.llama.score = rl.ok ? selection_score(rl.prefill_tps, rl.decode_tps, workload) : 0.0;
-    sel.nyala.updated = sel.llama.updated = (double) time(nullptr);
+    sel.ollama.score = ro.ok ? selection_score(ro.prefill_tps, ro.decode_tps, workload) : 0.0;
+    sel.nyala.updated = sel.llama.updated = sel.ollama.updated = (double) time(nullptr);
     sel.updated = sel.nyala.updated;
     sel.failed_nyala = !rn.load_ok;
     sel.failed_llama = !rl.load_ok;
+    sel.failed_ollama = false;
     sel.basis = "bench";
     sel.source = "bench";
+    // Select the highest-scoring qualified engine; challengers must beat the
+    // built-in engine by the switch margin. If built-in fails, choose the best
+    // remaining engine.
+    sel.engine = "nyala";
+    double best_score = rn.ok ? sel.nyala.score : 0.0;
+    if (rl.ok && (!rn.ok || sel.llama.score > sel.nyala.score * (1.0 + engine_switch_margin())) && sel.llama.score > best_score) {
+        sel.engine = "llama";
+        best_score = sel.llama.score;
+    }
+    if (ro.ok && (!rn.ok || sel.ollama.score > sel.nyala.score * (1.0 + engine_switch_margin())) && sel.ollama.score > best_score) {
+        sel.engine = "ollama";
+        best_score = sel.ollama.score;
+    }
+    if (!rn.ok && !rl.ok && !ro.ok) sel.engine = "nyala";
+    char rb[1024];
+    const int probe_tokens = rn.ok ? rn.prompt_tokens : (rl.ok ? rl.prompt_tokens : (ro.ok ? ro.prompt_tokens : 0));
     if (rn.ok && rl.ok) {
-        sel.engine = sel.llama.score > sel.nyala.score * (1.0 + engine_switch_margin()) ? "llama" : "nyala";
-        char rb[640];
         snprintf(rb, sizeof(rb), "benchmark (%s, probe %d tokens): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp %.1f prefill, %.1f decode (score %.1f)", workload.c_str(), rn.prompt_tokens,
                  rn.prefill_tps, rn.decode_tps, sel.nyala.score, rl.prefill_tps, rl.decode_tps, sel.llama.score);
-        sel.reason = rb;
     } else if (rn.ok) {
-        sel.engine = "nyala";
-        sel.reason = "llama.cpp could not be benchmarked: " + rl.error.substr(0, 150);
+        snprintf(rb, sizeof(rb), "benchmark (%s, probe %d tokens): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp failed: %s", workload.c_str(), rn.prompt_tokens,
+                 rn.prefill_tps, rn.decode_tps, sel.nyala.score, rl.error.substr(0, 120).c_str());
     } else if (rl.ok) {
-        sel.engine = "llama";
-        sel.reason = "built-in engine could not be benchmarked: " + rn.error.substr(0, 150);
+        snprintf(rb, sizeof(rb), "benchmark (%s, probe %d tokens): llama.cpp %.1f prefill, %.1f decode (score %.1f); built-in failed: %s", workload.c_str(), rl.prompt_tokens,
+                 rl.prefill_tps, rl.decode_tps, sel.llama.score, rn.error.substr(0, 120).c_str());
     } else {
-        sel.reason = "neither engine could be benchmarked; built-in: " + rn.error.substr(0, 150) + "; llama.cpp: " + rl.error.substr(0, 150);
+        snprintf(rb, sizeof(rb), "benchmark failed for local engines; built-in: %s; llama.cpp: %s", rn.error.substr(0, 120).c_str(), rl.error.substr(0, 120).c_str());
     }
-    const bool any_ok = rn.ok || rl.ok;
+    std::string reason = rb;
+    if (om_found && ro.ok) {
+        snprintf(rb, sizeof(rb), "; Ollama %s (%s): %.1f prefill, %.1f decode (score %.1f)", om.model.c_str(), om.reason.c_str(), ro.prefill_tps, ro.decode_tps, sel.ollama.score);
+        reason += rb;
+    } else if (om_found) {
+        snprintf(rb, sizeof(rb), "; Ollama %s probe failed: %s", om.model.c_str(), ro.error.substr(0, 120).c_str());
+        reason += rb;
+    }
+    if (probe_tokens > 0 && reason.find("probe ") == std::string::npos) {
+        snprintf(rb, sizeof(rb), " [probe %d tokens]", probe_tokens);
+        reason += rb;
+    }
+    sel.reason = reason;
+    const bool any_ok = rn.ok || rl.ok || ro.ok;
     if (any_ok) experience_text_save(key, sel);
+    std::string ollama_json = "null";
+    if (om_found) {
+        ollama_json = std::string("{\"model\":\"") + esc_json(om.model) + "\",\"url\":\"" + esc_json(om.url) + "\",\"match\":\"" + esc_json(om.reason) + "\",\"result\":" + tune_score_json(ro, sel.ollama.score) + "}";
+    }
     if (o.json) {
-        printf("{\"model\":\"%s\",\"workload\":\"%s\",\"cache\":\"%s\",\"choice\":\"%s\",\"reason\":\"%s\",\"nyala\":%s,\"llama\":%s}\n", esc_json(o.model).c_str(),
+        printf("{\"model\":\"%s\",\"workload\":\"%s\",\"cache\":\"%s\",\"choice\":\"%s\",\"reason\":\"%s\",\"nyala\":%s,\"llama\":%s,\"ollama\":%s}\n", esc_json(o.model).c_str(),
                workload.c_str(), esc_json(experience_path_of(o.models_dir)).c_str(), sel.engine.c_str(), esc_json(sel.reason).c_str(), tune_score_json(rn, sel.nyala.score).c_str(),
-               tune_score_json(rl, sel.llama.score).c_str());
+               tune_score_json(rl, sel.llama.score).c_str(), ollama_json.c_str());
     } else {
         printf("Nyala tune (text engines, workload=%s)\n", workload.c_str());
         if (rn.ok) printf("  built-in  prefill %.1f tok/s, decode %.1f tok/s, score %.1f (probe %d prompt tokens)\n", rn.prefill_tps, rn.decode_tps, sel.nyala.score, rn.prompt_tokens);
         else printf("  built-in  failed: %s\n", rn.error.c_str());
         if (rl.ok) printf("  llama.cpp prefill %.1f tok/s, decode %.1f tok/s, score %.1f (probe %d prompt tokens)\n", rl.prefill_tps, rl.decode_tps, sel.llama.score, rl.prompt_tokens);
         else printf("  llama.cpp failed: %s\n", rl.error.c_str());
+        if (om_found && ro.ok) printf("  ollama    prefill %.1f tok/s, decode %.1f tok/s, score %.1f (probe %d prompt tokens, model %s, %s)\n", ro.prefill_tps, ro.decode_tps, sel.ollama.score, ro.prompt_tokens, om.model.c_str(), om.reason.c_str());
+        else printf("  ollama    unavailable: %s\n", (om_found ? ro.error : om.error).c_str());
         printf("  choice    %s\n", sel.engine.c_str());
         printf("  reason    %s\n", sel.reason.c_str());
         if (any_ok) printf("  saved     %s\n", experience_path_of(o.models_dir).c_str());
@@ -1418,13 +1511,11 @@ int main(int argc, char** argv) {
             NYALA_LOG("error: model file not found: %s (--text-backend %s needs a local GGUF file)", o.model.c_str(), o.text_backend.c_str());
             return 1;
         }
-        if (local_model && o.text_backend == "ollama") {
-            NYALA_LOG("error: --text-backend ollama needs an Ollama model name (for example -m qwen2.5:3b), not a local GGUF file");
-            return 1;
-        }
         // An Ollama model name has no local GGUF to plan for; serve_engine_select
-        // discovers the model and starts the external engine.
-        if (local_model) {
+        // discovers the model and starts the external engine. A local GGUF with
+        // --text-backend ollama is paired with an Ollama model (auto-match or
+        // --ollama-model) and does not need the local planner either.
+        if (local_model && o.text_backend != "ollama") {
             if (!apply_plan(o)) return 1;
         }
         ServeOptions so;
@@ -1460,6 +1551,7 @@ int main(int argc, char** argv) {
         so.text_backend = o.text_backend;
         so.llama_server = o.llama_server;
         so.ollama_url = o.ollama_url;
+        so.ollama_model = o.ollama_model;
         so.workload = o.workload;
         so.engine_bench = o.engine_bench;
         return serve_run(so);
@@ -1469,7 +1561,7 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
-    if (o.text_backend != "auto" || !o.llama_server.empty() || !o.ollama_url.empty()) NYALA_LOG("warning: --text-backend/--llama-server/--ollama-url apply to serve (ignored for %s)", o.cmd.c_str());
+    if (o.text_backend != "auto" || !o.llama_server.empty() || !o.ollama_url.empty() || !o.ollama_model.empty()) NYALA_LOG("warning: --text-backend/--llama-server/--ollama-url/--ollama-model apply to serve/tune (ignored for %s)", o.cmd.c_str());
     if (o.workload != "auto" || o.engine_bench != "auto") NYALA_LOG("warning: --workload/--engine-bench apply to serve and tune (ignored for %s)", o.cmd.c_str());
     if (o.model.empty()) {
         NYALA_LOG("error: -m MODEL.gguf is required");

@@ -229,6 +229,7 @@ struct ServeState {
     struct External {
         bool active = false;
         int port = 0;
+        bool local_fallback = false;  // local GGUF exists: switch to it if Ollama fails
         std::string url, model, version;
     } ext;
     ServeOptions opts;        // copy of the serve options (engine starts and switches)
@@ -1345,6 +1346,7 @@ static bool serve_ollama_select(ServeState& S, std::string& err) {
     S.ext.url = info.url;
     S.ext.model = resolved;
     S.ext.version = info.version;
+    S.ext.local_fallback = false;
     S.own_compatible = false;
     publish_state(S);
     if (S.sel.source == "cache") NYALA_LOG("[auto] engine ollama (cache, %s): %s", S.sel.basis.c_str(), S.sel.reason.c_str());
@@ -1352,8 +1354,125 @@ static bool serve_ollama_select(ServeState& S, std::string& err) {
     return true;
 }
 
-// Choose and start the text engine: reuse a cached decision, benchmark both
-// compatible engines once, or fall back to the only compatible engine.
+// Resolve an Ollama model paired with a local GGUF: explicit --ollama-model,
+// or automatic /api/show metadata match (same architecture, shape and quant).
+static bool serve_local_ollama_candidate(ServeState& S, const ServeOptions& o, OllamaMatch& om) {
+    (void) S;
+    const std::string url = ollama_default_url(o.ollama_url);
+    if (!o.ollama_model.empty()) {
+        OllamaInfo info = ollama_discover(url);
+        if (!info.reachable) {
+            om.error = "Ollama not reachable at " + url + (info.error.empty() ? "" : ": " + info.error);
+            return false;
+        }
+        std::string resolved, perr;
+        if (!ollama_pick_model(info.models, o.ollama_model, resolved, perr)) {
+            om.error = "Ollama has no model '" + o.ollama_model + "' (" + perr + ")";
+            return false;
+        }
+        om.found = true;
+        om.url = info.url;
+        om.port = info.port;
+        om.version = info.version;
+        om.model = resolved;
+        om.reason = "explicit --ollama-model " + resolved;
+        return true;
+    }
+    GgufSignature sig;
+    std::string serr;
+    if (!gguf_signature(o.model, sig, serr)) {
+        om.error = serr;
+        return false;
+    }
+    om = ollama_match_model(url, sig);
+    return om.found;
+}
+
+static void serve_ext_activate(ServeState& S, const OllamaMatch& om, bool local_fallback) {
+    S.ext.active = true;
+    S.ext.port = om.port;
+    S.ext.url = om.url;
+    S.ext.model = om.model;
+    S.ext.version = om.version;
+    S.ext.local_fallback = local_fallback;
+}
+
+// Runtime recovery for a local GGUF served through Ollama: stop the external
+// engine, remember the failure and start the best local engine.
+static bool serve_recover_ollama(ServeState& S, const std::string& reason, std::string& err) {
+    ServeOptions& o = S.opts;
+    NYALA_LOG("[serve] text engine failure on ollama: %s", reason.c_str());
+    TextSelection sel = S.sel;
+    sel.workload = selection_workload(o.workload);
+    const double now = (double) time(nullptr);
+    sel.fail_ollama++;
+    sel.ollama.ok = false;
+    sel.ollama.error = reason.substr(0, 180);
+    if (sel.fail_ollama >= 2) sel.failed_ollama = true;
+    const std::string exe = find_llama_server_path(o.ggml_dir, o.llama_server);
+    const int ctx = serve_select_ctx(o);
+    S.ext.active = false;
+    S.ext.port = 0;
+    S.ext.local_fallback = false;
+    S.ext.url.clear();
+    S.ext.model.clear();
+    S.ext.version.clear();
+    const bool want_llama = !exe.empty() && !sel.failed_llama && sel.llama.ok &&
+                            (!sel.nyala.ok || sel.llama.score > sel.nyala.score * (1.0 + engine_switch_margin()));
+    const bool first_llama = want_llama;
+    if (first_llama) {
+        std::string lerr;
+        if (text_fallback_start(S, o, exe, ctx, "recovered from Ollama failure: " + reason.substr(0, 120), false, lerr)) {
+            sel.engine = "llama";
+            sel.source = "recovered";
+            sel.basis = "recovered";
+            sel.reason = "switched to llama.cpp after Ollama failure: " + reason.substr(0, 140);
+            sel.updated = now;
+            S.sel = sel;
+            experience_text_save(S.selkey, S.sel);
+            publish_state(S);
+            NYALA_LOG("[serve] recovered: now using llama.cpp (%s)", S.sel.reason.c_str());
+            return true;
+        }
+        err = lerr;
+    }
+    std::string oerr;
+    if (own_engine_start(S, o, oerr)) {
+        S.own_compatible = true;
+        sel.engine = "nyala";
+        sel.source = "recovered";
+        sel.basis = "recovered";
+        sel.reason = "switched to built-in engine after Ollama failure: " + reason.substr(0, 140);
+        sel.updated = now;
+        S.sel = sel;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        NYALA_LOG("[serve] recovered: now using built-in engine (%s)", S.sel.reason.c_str());
+        return true;
+    }
+    if (!first_llama && !exe.empty()) {
+        std::string lerr;
+        if (text_fallback_start(S, o, exe, ctx, "recovered from Ollama failure: " + reason.substr(0, 120), false, lerr)) {
+            sel.engine = "llama";
+            sel.source = "recovered";
+            sel.basis = "recovered";
+            sel.reason = "switched to llama.cpp after Ollama failure: " + reason.substr(0, 140);
+            sel.updated = now;
+            S.sel = sel;
+            experience_text_save(S.selkey, S.sel);
+            publish_state(S);
+            NYALA_LOG("[serve] recovered: now using llama.cpp (%s)", S.sel.reason.c_str());
+            return true;
+        }
+        oerr += "; llama: " + lerr;
+    }
+    err = "no local text engine could be recovered after Ollama failure: " + (oerr.empty() ? reason : oerr);
+    return false;
+}
+
+// Choose and start the text engine: reuse a cached decision, benchmark the
+// compatible engines (built-in, llama.cpp and a matching Ollama model) once,
+// or fall back to the only compatible engine.
 static bool serve_engine_select(ServeState& S, std::string& err) {
     const ServeOptions& o = S.opts;
     const std::string exe = find_llama_server_path(o.ggml_dir, o.llama_server);
@@ -1365,12 +1484,27 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
         }
         return serve_ollama_select(S, err);
     }
-    if (o.text_backend == "ollama") {
-        err = "--text-backend ollama needs an Ollama model name, not a local GGUF file";
-        return false;
+    // Local GGUF: pair with an Ollama model (same architecture, shape and
+    // quantization). The cache key includes the candidate tag so a newly
+    // installed Ollama model gets one fresh three-engine benchmark.
+    OllamaMatch om;
+    bool om_found = false;
+    std::string om_tag;
+    {
+        om_found = serve_local_ollama_candidate(S, o, om);
+        if (om_found) {
+            om_tag = "ollama=" + om.model + "@" + om.url + "@" + om.version;
+        } else if (o.text_backend == "ollama") {
+            err = "cannot use Ollama for local model " + o.model + ": " + (om.error.empty() ? "no matching model" : om.error);
+            return false;
+        } else if (o.text_backend == "auto" && !o.ollama_model.empty()) {
+            NYALA_LOG("warning: Ollama model '%s' unavailable: %s; using local engines", o.ollama_model.c_str(), om.error.c_str());
+        } else if (o.text_backend == "auto") {
+            NYALA_LOG("[auto] ollama candidate: %s", om.error.empty() ? "no match" : om.error.c_str());
+        }
     }
     S.hw = hw_fingerprint(o.ggml_dir, o.device, o.threads);
-    S.selkey = make_text_select_key(o.models_dir, o.model, S.hw, o.plan, o.batch, o.threads, workload, o.ggml_dir, o.llama_server);
+    S.selkey = make_text_select_key(o.models_dir, o.model, S.hw, o.plan, o.batch, o.threads, workload, o.ggml_dir, o.llama_server, om_tag);
     TextSelection cached;
     const bool have_cache = experience_text_load(S.selkey, cached);
     if (have_cache) S.sel = cached;
@@ -1387,6 +1521,40 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
     const bool can_bench = (o.engine_bench == "on") || (o.engine_bench == "auto" && model_bytes > 0 && model_bytes <= (4ull << 30));
     const int ctx = serve_select_ctx(o);
     const double now = (double) time(nullptr);
+
+    // Forced Ollama for a local model: benchmark/probe once and serve it.
+    if (o.text_backend == "ollama") {
+        TextSelection sel;
+        sel.workload = workload;
+        sel.updated = now;
+        sel.engine = "ollama";
+        sel.basis = "forced";
+        sel.source = "forced";
+        if (o.engine_bench != "off") {
+            const std::string probe_prompt = probe_prompt_text_for(workload, ctx, 12);
+            TextProbeResult ro = probe_ollama_model(om.url, om.model, 12, probe_prompt);
+            sel.ollama.ok = ro.ok;
+            sel.ollama.prefill_tps = ro.prefill_tps;
+            sel.ollama.decode_tps = ro.decode_tps;
+            sel.ollama.error = ro.error;
+            sel.ollama.updated = now;
+            sel.ollama.score = ro.ok ? selection_score(ro.prefill_tps, ro.decode_tps, workload) : 0.0;
+            char fb[640];
+            if (ro.ok) snprintf(fb, sizeof(fb), "Ollama model %s (%s): benchmark (%s, probe %d tokens): %.1f tok/s prefill, %.1f tok/s decode (score %.1f)", om.model.c_str(), om.reason.c_str(),
+                                workload.c_str(), ro.prompt_tokens, ro.prefill_tps, ro.decode_tps, sel.ollama.score);
+            else snprintf(fb, sizeof(fb), "Ollama model %s (%s): forced; probe failed: %s", om.model.c_str(), om.reason.c_str(), ro.error.substr(0, 180).c_str());
+            sel.reason = fb;
+        } else {
+            sel.reason = "Ollama model " + om.model + " (" + om.reason + "); forced by --text-backend ollama; probe skipped (--engine-bench off)";
+        }
+        serve_ext_activate(S, om, false);
+        S.sel = sel;
+        S.own_compatible = false;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        NYALA_LOG("[auto] engine ollama (forced): %s", sel.reason.c_str());
+        return true;
+    }
 
     // Forced llama.cpp keeps the explicit behavior.
     if (o.text_backend == "llama") {
@@ -1408,8 +1576,56 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
         return true;
     }
 
-    const bool upgrade_heuristic = have_cache && S.sel.basis == "heuristic" && can_bench && !exe.empty() && !S.sel.failed_llama;
+    const bool can_probe_llama = !exe.empty() && !S.sel.failed_llama;
+    const bool can_probe_ollama = om_found && !S.sel.failed_ollama;
+    const bool can_probe_any = can_bench && (can_probe_llama || can_probe_ollama);
+    const bool upgrade_heuristic = have_cache && S.sel.basis == "heuristic" && can_probe_any;
     const bool reuse_cached = have_cache && !upgrade_heuristic;
+
+    // Cached Ollama decision for a local model: use Ollama directly when the
+    // matching model is still available; otherwise switch to a local engine.
+    if (reuse_cached && S.sel.engine == "ollama" && !S.sel.failed_ollama) {
+        if (om_found) {
+            serve_ext_activate(S, om, true);
+            S.own_compatible = false;
+            S.sel.source = "cache";
+            S.sel.workload = workload;
+            publish_state(S);
+            NYALA_LOG("[auto] engine ollama (cache, %s): %s", S.sel.basis.c_str(), S.sel.reason.c_str());
+            return true;
+        }
+        NYALA_LOG("[serve] cached Ollama engine unavailable (%s); switching to a local engine", om.error.empty() ? "no match" : om.error.c_str());
+        TextSelection sel = S.sel;
+        sel.fail_ollama++;
+        sel.ollama.ok = false;
+        sel.ollama.error = ("Ollama unavailable: " + om.error).substr(0, 180);
+        if (sel.fail_ollama >= 2) sel.failed_ollama = true;
+        const bool prefer_llama = !exe.empty() && !sel.failed_llama && cached.llama.ok &&
+                                  (!cached.nyala.ok || cached.llama.score > cached.nyala.score * (1.0 + engine_switch_margin()));
+        bool llama_ok = false;
+        std::string lerr;
+        if (prefer_llama) llama_ok = text_fallback_start(S, o, exe, ctx, "recovered from Ollama failure", false, lerr);
+        bool own_ok = false;
+        std::string own_err;
+        if (!llama_ok) own_ok = own_engine_start(S, o, own_err);
+        if (!own_ok && !llama_ok && !prefer_llama && !exe.empty()) llama_ok = text_fallback_start(S, o, exe, ctx, "recovered from Ollama failure", false, lerr);
+        if (!llama_ok && !own_ok) {
+            err = "cached Ollama engine unavailable and no local engine could start: " + om.error + "; built-in: " + own_err + "; llama: " + lerr;
+            return false;
+        }
+        sel.engine = llama_ok ? "llama" : "nyala";
+        S.own_compatible = own_ok && !llama_ok;
+        sel.source = "recovered";
+        sel.basis = "recovered";
+        sel.workload = workload;
+        sel.updated = now;
+        sel.reason = "Ollama engine unavailable; switched to " + sel.engine + " (" + om.error.substr(0, 120) + ")";
+        S.sel = sel;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        NYALA_LOG("[auto] engine %s (recovered): %s", S.sel.engine.c_str(), S.sel.reason.c_str());
+        return true;
+    }
 
     // Cached llama.cpp decision: start it directly (no need to load the built-in engine).
     if (reuse_cached && S.sel.engine == "llama" && !S.sel.failed_llama) {
@@ -1524,7 +1740,7 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
     }
 
     // Fresh decision without a benchmark: built-in engine heuristic.
-    if (!can_bench || exe.empty() || S.sel.failed_llama) {
+    if (!can_probe_any) {
         TextSelection sel;
         if (have_cache) {
             sel = S.sel;
@@ -1533,9 +1749,10 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
         sel.engine = "nyala";
         sel.basis = "heuristic";
         sel.source = "heuristic";
-        sel.reason = exe.empty() ? "built-in engine selected (llama-server.exe not found)"
-                                 : (sel.failed_llama ? "built-in engine selected (llama.cpp previously failed)"
-                                                     : "built-in engine selected (benchmark skipped: --engine-bench off or model larger than 4 GiB; run nyala tune -m MODEL to measure)");
+        sel.reason = (exe.empty() && !om_found)
+                         ? "built-in engine selected (llama-server.exe not found and no matching Ollama model)"
+                         : (sel.failed_llama ? "built-in engine selected (llama.cpp previously failed)"
+                                             : "built-in engine selected (benchmark skipped: --engine-bench off or model larger than 4 GiB; run nyala tune -m MODEL to measure)");
         sel.workload = workload;
         sel.updated = now;
         sel.failed_nyala = false;
@@ -1545,6 +1762,10 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
             sel.llama.ok = false;
             sel.llama.error = "llama-server.exe not found";
         }
+        if (!om_found) {
+            sel.ollama.ok = false;
+            sel.ollama.error = om.error.empty() ? "no matching Ollama model" : om.error;
+        }
         S.sel = sel;
         experience_text_save(S.selkey, S.sel);
         publish_state(S);
@@ -1552,16 +1773,19 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
         return true;
     }
 
-    // Benchmark both compatible engines once and remember the winner.
-    NYALA_LOG("[auto] engine probe: benchmarking built-in and llama.cpp (workload=%s)", workload.c_str());
+    // Benchmark the compatible engines once and remember the winner.
+    NYALA_LOG("[auto] engine probe: benchmarking built-in%s%s (workload=%s)", exe.empty() ? "" : " and llama.cpp",
+              om_found ? (" and Ollama (" + om.model + ")").c_str() : "", workload.c_str());
     TextSelection sel;
     if (have_cache) {
         sel.fail_nyala = cached.fail_nyala;
         sel.fail_llama = cached.fail_llama;
+        sel.fail_ollama = cached.fail_ollama;
+        sel.failed_ollama = cached.failed_ollama;
     }
     sel.workload = workload;
     sel.updated = now;
-    // Same workload-aware probe text for both engines (issue #66).
+    // Same workload-aware probe text for every engine (issue #66).
     const std::string probe_prompt = probe_prompt_text_for(workload, ctx, 12);
     TextProbeResult rn = probe_nyala_loaded(S.eng, S.tok, 12, probe_prompt);
     S.kv_valid = false;
@@ -1576,14 +1800,20 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
 
     TextProbeResult rl;
     std::string llama_start_err;
-    const bool llama_started = text_fallback_start(S, o, exe, ctx, "engine probe", false, llama_start_err);
-    if (llama_started) {
-        rl = probe_llama_server(S.fb.port, 12, probe_prompt);
-        rl.load_ok = true;
-        text_fallback_stop(S);
+    bool llama_started = false;
+    if (can_probe_llama) {
+        llama_started = text_fallback_start(S, o, exe, ctx, "engine probe", false, llama_start_err);
+        if (llama_started) {
+            rl = probe_llama_server(S.fb.port, 12, probe_prompt);
+            rl.load_ok = true;
+            text_fallback_stop(S);
+        } else {
+            rl.ok = false;
+            rl.error = llama_start_err;
+        }
     } else {
         rl.ok = false;
-        rl.error = llama_start_err;
+        rl.error = exe.empty() ? "llama-server.exe not found" : "llama.cpp previously failed";
     }
     sel.llama.ok = rl.ok;
     sel.llama.prefill_tps = rl.prefill_tps;
@@ -1591,22 +1821,85 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
     sel.llama.error = rl.error;
     sel.llama.updated = now;
     sel.llama.score = rl.ok ? selection_score(rl.prefill_tps, rl.decode_tps, workload) : 0.0;
-    sel.failed_nyala = false;
-    sel.failed_llama = !llama_started;
 
-    char rb[640];
-    if (rn.ok && rl.ok) {
-        snprintf(rb, sizeof(rb), "benchmark (%s, probe %d tokens): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp %.1f prefill, %.1f decode (score %.1f)", workload.c_str(), rn.prompt_tokens,
-                 rn.prefill_tps, rn.decode_tps, sel.nyala.score, rl.prefill_tps, rl.decode_tps, sel.llama.score);
-    } else if (rn.ok && !rl.ok) {
-        snprintf(rb, sizeof(rb), "benchmark (%s): built-in score %.1f; llama.cpp probe failed: %s", workload.c_str(), sel.nyala.score, rl.error.substr(0, 120).c_str());
-    } else if (!rn.ok && rl.ok) {
-        snprintf(rb, sizeof(rb), "benchmark (%s): llama.cpp score %.1f; built-in probe failed: %s", workload.c_str(), sel.llama.score, rn.error.substr(0, 120).c_str());
+    TextProbeResult ro;
+    if (can_probe_ollama) {
+        ro = probe_ollama_model(om.url, om.model, 12, probe_prompt);
     } else {
-        snprintf(rb, sizeof(rb), "benchmark failed for both engines; built-in: %s; llama.cpp: %s", rn.error.substr(0, 80).c_str(), rl.error.substr(0, 80).c_str());
+        ro.ok = false;
+        ro.error = om_found ? "Ollama previously failed for this model" : (om.error.empty() ? "no matching Ollama model" : om.error);
+    }
+    sel.ollama.ok = ro.ok;
+    sel.ollama.prefill_tps = ro.prefill_tps;
+    sel.ollama.decode_tps = ro.decode_tps;
+    sel.ollama.error = ro.error;
+    sel.ollama.updated = now;
+    sel.ollama.score = ro.ok ? selection_score(ro.prefill_tps, ro.decode_tps, workload) : 0.0;
+    sel.failed_nyala = false;
+    sel.failed_llama = !exe.empty() && !llama_started;
+
+    std::string rb;
+    char fb[640];
+    const int probe_tokens = rn.ok ? rn.prompt_tokens : (rl.ok ? rl.prompt_tokens : (ro.ok ? ro.prompt_tokens : 0));
+    if (rn.ok && rl.ok) {
+        snprintf(fb, sizeof(fb), "benchmark (%s, probe %d tokens): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp %.1f prefill, %.1f decode (score %.1f)", workload.c_str(), rn.prompt_tokens,
+                 rn.prefill_tps, rn.decode_tps, sel.nyala.score, rl.prefill_tps, rl.decode_tps, sel.llama.score);
+        rb = fb;
+    } else if (rn.ok) {
+        snprintf(fb, sizeof(fb), "benchmark (%s, probe %d tokens): built-in score %.1f; llama.cpp probe failed: %s", workload.c_str(), rn.prompt_tokens, sel.nyala.score, rl.error.substr(0, 120).c_str());
+        rb = fb;
+    } else if (rl.ok) {
+        snprintf(fb, sizeof(fb), "benchmark (%s, probe %d tokens): llama.cpp score %.1f; built-in probe failed: %s", workload.c_str(), rl.prompt_tokens, sel.llama.score, rn.error.substr(0, 120).c_str());
+        rb = fb;
+    } else {
+        snprintf(fb, sizeof(fb), "benchmark failed for local engines; built-in: %s; llama.cpp: %s", rn.error.substr(0, 80).c_str(), rl.error.substr(0, 80).c_str());
+        rb = fb;
+    }
+    if (om_found) {
+        if (ro.ok) {
+            snprintf(fb, sizeof(fb), "; Ollama %s (%s): %.1f prefill, %.1f decode (score %.1f)", om.model.c_str(), om.reason.c_str(), ro.prefill_tps, ro.decode_tps, sel.ollama.score);
+            rb += fb;
+        } else {
+            snprintf(fb, sizeof(fb), "; Ollama %s probe failed: %s", om.model.c_str(), ro.error.substr(0, 120).c_str());
+            rb += fb;
+        }
+        if (probe_tokens > 0 && rb.find("probe ") == std::string::npos) {
+            // keep probe token count visible when only Ollama produced a probe
+            char pb[96];
+            snprintf(pb, sizeof(pb), " [probe %d tokens]", probe_tokens);
+            rb += pb;
+        }
     }
     sel.reason = rb;
-    bool choose_llama = rl.ok && (!rn.ok || sel.llama.score > sel.nyala.score * (1.0 + engine_switch_margin()));
+    std::string choice = "nyala";
+    double best_score = rn.ok ? sel.nyala.score : 0.0;
+    bool llama_qual = rl.ok && !sel.failed_llama && sel.llama.score > sel.nyala.score * (1.0 + engine_switch_margin());
+    bool ollama_qual = ro.ok && om_found && !sel.failed_ollama && sel.ollama.score > sel.nyala.score * (1.0 + engine_switch_margin());
+    if (!rn.ok) {
+        llama_qual = rl.ok && !sel.failed_llama;
+        ollama_qual = ro.ok && om_found && !sel.failed_ollama;
+    }
+    if (llama_qual && sel.llama.score > best_score) {
+        choice = "llama";
+        best_score = sel.llama.score;
+    }
+    if (ollama_qual && sel.ollama.score > best_score) {
+        choice = "ollama";
+        best_score = sel.ollama.score;
+    }
+    if (choice == "ollama") {
+        serve_ext_activate(S, om, true);
+        S.own_compatible = false;
+        sel.engine = "ollama";
+        sel.basis = "bench";
+        sel.source = "bench";
+        S.sel = sel;
+        experience_text_save(S.selkey, S.sel);
+        publish_state(S);
+        NYALA_LOG("[auto] engine ollama (%s): %s", S.sel.basis.c_str(), S.sel.reason.c_str());
+        return true;
+    }
+    bool choose_llama = (choice == "llama");
     if (choose_llama) {
         if (text_fallback_start(S, o, exe, ctx, sel.reason, false, err)) {
             sel.engine = "llama";
@@ -1747,7 +2040,13 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
     EngineLock eng_lock(g_engine_cs);
     if (S.ext.active) {
         const std::string body2 = set_json_model(body, S.ext.model);
-        return proxy_upstream_request(fd, S.ext.port, "Ollama server", path, body2);
+        Reply r = proxy_upstream_request(fd, S.ext.port, "Ollama server", path, body2);
+        if (r.status != 502 || !allow_recover || !S.ext.local_fallback) return r;
+        std::string rerr;
+        if (!serve_recover_ollama(S, "Ollama server is not reachable", rerr)) return r;
+        if (S.ext.active) return proxy_upstream_request(fd, S.ext.port, "Ollama server", path, set_json_model(body, S.ext.model));
+        // Switched to a local engine: fall through and handle the request there.
+        allow_recover = false;
     }
     if (S.fb.active) {
         Reply r = proxy_upstream_request(fd, S.fb.port, "llama.cpp fallback server", path, body);

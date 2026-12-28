@@ -238,13 +238,24 @@ def main():
         check("forced local backend needs a file", r4.returncode != 0 and "model file not found" in (r4.stdout + r4.stderr),
               f"rc={r4.returncode} out={(r4.stdout + r4.stderr).strip()[-120:]!r}")
 
-        # 5. Forced ollama with a local GGUF path is rejected before loading weights.
+        # 5. Forced ollama with a local GGUF path pairs it with a matching
+        # installed Ollama model (same architecture, shape and quantization).
         local_gguf = ROOT / "models" / "qwen3-0.6b" / "Qwen3-0.6B-Q4_K_M.gguf"
-        if local_gguf.exists():
-            r5 = subprocess.run([str(NYALA), "--ggml-dir", str(GGML), "--models-dir", tmp, "serve", "-m", str(local_gguf), "--port", str(free_port()), "--text-backend", "ollama"],
-                                capture_output=True, text=True, timeout=20, env=env())
-            check("forced ollama rejects local file", r5.returncode != 0 and "not a local GGUF file" in (r5.stdout + r5.stderr),
-                  f"rc={r5.returncode} out={(r5.stdout + r5.stderr).strip()[-120:]!r}")
+        if local_gguf.exists() and "qwen3:0.6b" in models:
+            port5 = free_port()
+            proc5, logf5, log_path5, ready5 = start_serve(tmp, str(local_gguf), port5, ["--text-backend", "ollama"])
+            if ready5:
+                st5, sj5 = get_json(f"http://127.0.0.1:{port5}/v1/system")
+                check("forced ollama pairs local GGUF with matching model",
+                      st5 == 200 and sj5.get("text_backend") == "ollama" and sj5.get("text_model") == local_gguf.name
+                      and sj5.get("ollama", {}).get("model") == "qwen3:0.6b"
+                      and sj5.get("engine_selection", {}).get("engine") == "ollama"
+                      and sj5.get("engine_selection", {}).get("ollama", {}).get("ok") is True,
+                      f"backend={sj5.get('text_backend')} model={sj5.get('ollama', {}).get('model')} reason={sj5.get('engine_selection', {}).get('reason', '')[:100]}")
+            else:
+                log5 = log_path5.read_text(errors="replace") if log_path5.exists() else ""
+                check("forced ollama pairs local GGUF with matching model", False, f"serve not ready: {log5[-140:]!r}")
+            stop_serve(proc5, logf5)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -75,7 +75,9 @@ def start_serve(model, models_dir, extra, logname, ready_timeout=120):
     base = f"http://127.0.0.1:{port}"
     logpath = ROOT / "logs" / logname
     log = open(logpath, "w")
-    cmd = [str(NYALA), "--ggml-dir", str(GGML), "--device", "cuda", "-t", "6", "-c", "1024", "--models-dir", str(models_dir)] + extra + \
+    # Fixed batch keeps the plan/cache key stable while other GPU apps change
+    # free memory (automatic batch is covered by tests/auto_batch.py).
+    cmd = [str(NYALA), "--ggml-dir", str(GGML), "--device", "cuda", "-t", "6", "-c", "1024", "--batch", "256", "--models-dir", str(models_dir)] + extra + \
           ["serve", "-m", str(model), "--port", str(port)]
     proc = subprocess.Popen(cmd, env=env(), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     ok = False
