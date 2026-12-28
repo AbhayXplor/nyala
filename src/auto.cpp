@@ -875,6 +875,7 @@ bool experience_image_load(const std::string& models_dir, const std::string& key
         x.reason = sv_str(e, "reason");
         x.tiling_over_px = sv_num(e, "tiling_over_px", 0.0);
         x.tiling_learned = sv_bool(e, "tiling_learned", false);
+        x.low_vram = sv_bool(e, "low_vram", false);
         x.updated = updated;
         if (const SVal* fa = e.get("failed_attn"); fa && fa->type == SVal::ARR)
             for (const auto& v : fa->arr)
@@ -945,6 +946,7 @@ bool experience_image_save(const std::string& models_dir, const std::string& key
         obj_set(x, "tiling_over_px", jnum(0));
         obj_set(x, "tiling_learned", jbool(false));
     }
+    obj_set(x, "low_vram", jbool(e.low_vram));
     SVal fa;
     fa.type = SVal::ARR;
     for (const auto& n : e.failed_attn) fa.arr.push_back(jstr(n));
@@ -1015,6 +1017,7 @@ std::string image_selection_json(const ImageSelection& s) {
     char ob[96];
     snprintf(ob, sizeof(ob), ",\"opt_diff\":%.2f,\"opt_ms\":%.1f", s.opt_diff, s.opt_ms);
     out += ob;
+    out += ",\"offload\":\"" + jesc(s.offload) + "\",\"offload_reason\":\"" + jesc(s.offload_reason) + "\"";
     out += ",\"opt_failed\":[";
     for (size_t i = 0; i < s.opt_failed.size(); ++i) {
         if (i) out += ",";

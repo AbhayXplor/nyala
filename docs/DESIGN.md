@@ -321,6 +321,33 @@ A cached Ollama choice whose matching model is no longer installed switches to
 a local engine the same way. Forced `--text-backend ollama` with a local GGUF
 requires a match (auto or `--ollama-model`) and fails clearly otherwise.
 
+## Image low-VRAM CPU offload
+
+`ImageManager.low_vram` is `auto` (default), `on` or `off` from
+`--image-low-vram`. `image_generate` records the recipe's weight bytes in
+`active_weights_bytes` before starting sd-server. `image_server_ensure`
+decides whether to add `--offload-to-cpu --backend clip=cpu,vae=cpu`:
+
+* `on` always adds it;
+* `auto` adds it when recipe weights + 1 GiB overhead exceed the total VRAM
+  reported by the ggml GPU device (`total_b`, not free memory, so another
+  loaded model does not by itself force offload);
+* an earlier successful reactive retry (learned `low_vram`) adds it;
+* `off` disables it.
+
+The offload flags keep model weights in RAM and put the text encoder and VAE
+on CPU while diffusion stays on GPU. `image_server_ensure` logs `[image] low
+VRAM offload: ...` and sets `image_selection.offload = "cpu"` with a reason.
+`--image-max-vram VALUE` is forwarded to sd-server as `--max-vram`. On a
+request failure classified as memory-related, `image_generate` retries in
+this order: VAE tiling (if off), then a fresh server with CPU offload (when
+`low_vram != off` and offload is not active yet), then the raw execution
+baseline. The reactive offload decision is marked `learn_offload`; only after
+the retried request succeeds does `image_note_low_vram_learned` persist
+`low_vram: true` in the image experience entry and update the selection, so a
+failure that offload does not fix (for example an extreme explicit
+`--image-max-vram` cap) is not remembered as a working offload choice.
+
 ## Web UI
 
 `src/ui_html.h` holds one self-contained HTML page (inline CSS/JS, no external

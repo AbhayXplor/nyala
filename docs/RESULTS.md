@@ -1619,3 +1619,39 @@ deletes files, so dedupe of a file the user later edits in place would affect
 its linked copies. Runtime dedupe was applied locally to this workspace's
 gitignored runtime folders; fresh checkouts still need one
 `nyala dedupe --runtime --apply`.
+
+## 23. Image low-VRAM CPU offload and memory recovery — issue #78
+
+`--image-low-vram auto|on|off` (default `auto`) controls sd-server CPU offload
+(`--offload-to-cpu --backend clip=cpu,vae=cpu`: weights in RAM, text encoder
+and VAE on CPU, diffusion on GPU). `auto` enables it when recipe weights plus
+1 GiB overhead exceed the GPU's total VRAM, or retries with it after an image
+memory error; `--image-max-vram VALUE` forwards `--max-vram` to sd-server.
+On a memory error the retry order is VAE tiling, CPU weight offload, then the
+raw execution baseline; a successful offload retry in `auto` mode is saved in
+the image experience store (`low_vram: true`), while a failed retry is not.
+
+Measured on the RTX 4060 Laptop (8 GB), flux2-klein-4b, 256x256, 2 steps,
+seed 1, CUDA (CLI `nyala image`):
+
+| mode | wall | generate |
+|---|---:|---:|
+| default (`auto`, weights fit total VRAM) | 3.46 s | 2.70 s |
+| `--image-low-vram on` | 11.45 s | 10.63 s |
+
+CPU offload works and returns a valid image, but is about 3.3x slower on this
+card, so it is used only for smaller cards, explicit `on`, or recovery.
+`--image-max-vram 3` was accepted by sd-server and generated successfully. An
+injected 0.5 GiB cap failed the GPU memory precheck; Nyala retried VAE tiling,
+then CPU weight offload (logging both warnings and the learned reason), and
+did not persist `low_vram: true` because the offload retry also failed.
+
+`tests/image_offload.py` PASS (4 checks): invalid mode rejected; forced `on`
+generates and logs the offload decision; `auto` keeps a fitting recipe on GPU
+without offload; injected memory failure runs the tiling -> offload retry
+sequence. Limits: the proactive auto decision uses total VRAM, not free VRAM,
+so a partly used large GPU relies on reactive retry; offload costs latency;
+`--image-max-vram` is passed through and its exact behavior depends on
+sd-server. `image_api.py` is an external-server script and was not applicable
+without a manually started server; CLI and serve image fields were not
+re-validated visually.

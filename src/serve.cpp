@@ -2269,6 +2269,8 @@ int serve_run(const ServeOptions& o) {
     S.img.linear_override = o.image_linear;
     S.img.cache_mode_override = o.image_cache_mode;
     S.img.cache_option_override = o.image_cache_option;
+    S.img.low_vram = o.image_low_vram;
+    S.img.max_vram = o.image_max_vram;
     S.img.ggml_dir = o.ggml_dir;
     S.img.device = (o.plan.device == "CPU") ? "cpu" : o.device;
     S.img.threads = o.threads;

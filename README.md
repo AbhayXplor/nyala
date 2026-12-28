@@ -62,6 +62,7 @@ What Nyala chooses automatically:
 | Image attention | `auto`: tuned best kernel from the experience store, else `sage2++`; failed kernels are remembered and skipped; one-time fallback to the backend default if a kernel fails | `--image-attn TYPE`, `nyala tune --tune-image` |
 | Image execution | `auto`/`balanced`: fastest tuned option inside the quality gate (mean abs pixel diff <= 12/255) from sd-server linear i8 and step-cache modes; `quality` = raw baseline; `speed` = gate 25/255; failed options are remembered and the request retries the raw baseline | `--image-opt MODE`, `--image-linear`, `--image-cache-mode`, `--image-cache-option`, `nyala tune --tune-image [--tune-opt off\|LIST]` |
 | Image VAE memory | Tiling auto-enabled above 2.5 MP; the threshold is lowered when a tiling retry was needed; retry with tiling on allocation failure | `--vae-tiling auto\|on\|off`, `"vae_tiling"` |
+| Image low VRAM | `auto`: start sd-server with `--offload-to-cpu --backend clip=cpu,vae=cpu` when recipe weights + 1 GiB exceed total GPU VRAM; on an image memory error retry with VAE tiling, then CPU weight offload, and remember the learned offload after a successful retry; `on`/`off` force the decision | `--image-low-vram auto\|on\|off`, `--image-max-vram VALUE` |
 | Image VRAM | Weights unloaded after 300 s idle so text keeps the GPU | `--image-idle-ttl SEC` |
 
 ## Supported models
@@ -270,6 +271,8 @@ Options:
 | `--image-linear TYPE` | override sd-server `--linear-type`: `raw` or `i8` (default: auto from tune); an explicit override bypasses the quality gate |
 | `--image-cache-mode M`, `--image-cache-option S` | override sd-server step cache per request: `spectrum`, `dbcache`, `cache-dit`, `taylorseer`, `easycache`; option string e.g. `warmup=2` or `threshold=0.15,warmup=2` |
 | `--vae-tiling MODE` | image VAE decode tiling: `auto` (default; on above 2.5 MP), `on`, `off`; also `"vae_tiling"` per HTTP request |
+| `--image-low-vram MODE` | image CPU offload: `auto` (default: when recipe weights + 1 GiB exceed total GPU VRAM, or retry with offload after a memory error), `on`, `off`; `on` starts sd-server with `--offload-to-cpu --backend clip=cpu,vae=cpu` |
+| `--image-max-vram VALUE` | pass `--max-vram VALUE` to sd-server (GiB or assignments such as `6` or `cuda0=6`) |
 | `--recipe NAME` | image recipe for `image` (alias for `-m`) |
 | `-o, --output PATH`, `--width W`, `--height H`, `--steps N`, `--cfg-scale F`, `--negative TEXT` | `image` output and sampling options |
 | `--image PATH`, `--mask PATH`, `--strength F` | `image` input: reference edit, or inpaint when `--mask` is given |
