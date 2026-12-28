@@ -384,6 +384,7 @@ struct TextProbeOptions {
     int kv_rot = 1;
     bool flash_attn = true;
     int op_offload = -1;
+    std::string workload = "chat";  // probe prompt length: chat ~100, even ~240, long ~480 tokens
 };
 struct LlamaLaunch {
     std::string exe, model, model_id, log_path;
@@ -393,10 +394,13 @@ struct LlamaLaunch {
     bool flash_attn = true;
 };
 std::string llama_server_command(const LlamaLaunch& l);
-TextProbeResult probe_nyala_loaded(Engine& E, Tokenizer& tok, int gen_tokens = 12);
+// Probe prompt text whose token count follows the workload (chat < even < long)
+// and is capped by the context so both engines prefill the same text.
+std::string probe_prompt_text_for(const std::string& workload, int ctx, int gen_tokens = 12);
+TextProbeResult probe_nyala_loaded(Engine& E, Tokenizer& tok, int gen_tokens = 12, const std::string& prompt_text = "");
 TextProbeResult probe_nyala_text(const TextProbeOptions& o, int gen_tokens = 12);
-TextProbeResult probe_llama_server(int port, int gen_tokens = 12);
-TextProbeResult probe_llama_text(const LlamaLaunch& base, int gen_tokens = 12);
+TextProbeResult probe_llama_server(int port, int gen_tokens = 12, const std::string& prompt_text = "");
+TextProbeResult probe_llama_text(const LlamaLaunch& base, int gen_tokens = 12, const std::string& workload = "chat");
 bool model_validate(const Model& m, std::string& err);
 std::string model_summary(const Model& m);
 

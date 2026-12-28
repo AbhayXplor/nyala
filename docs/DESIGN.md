@@ -272,10 +272,13 @@ automatic placement, KV types, batch and threads. `serve --text-backend auto`:
    (for example `lfm2`) skips the built-in load attempt entirely.
 2. Otherwise load the built-in engine when the model is compatible. The engine
    probe (`probe_nyala_loaded`) and the llama.cpp probe (`probe_llama_server`)
-   use the same 128-token prompt and 12 generated tokens, take two timed samples
-   and keep the better balanced result. Models <= 4 GiB are benchmarked by
-   default (`--engine-bench auto`); `on` benchmarks any model and upgrades a
-   cached heuristic; `off` uses the heuristic only.
+   use the same workload-aware prompt (`probe_prompt_text_for`: about 103 tokens
+   for `chat`, 239 for `even`, 477 for `long` at context >= 1024, capped for
+   small contexts; one repeated text unit, so token counts match) and 12
+   generated tokens, take two timed samples and keep the better balanced
+   result. Models <= 4 GiB are benchmarked by default (`--engine-bench auto`);
+   `on` benchmarks any model and upgrades a cached heuristic; `off` uses the
+   heuristic only.
 3. Score each engine with `selection_score`: the harmonic mean of the weighted
    prefill and decode rates (`chat` 0.3/0.7, `long` 0.8/0.2, `even` 0.5/0.5).
    llama.cpp is chosen only when its score is at least 25% higher than the

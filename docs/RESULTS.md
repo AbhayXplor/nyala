@@ -1439,3 +1439,46 @@ system reports enabled/automatic/8/min_match 5, log shows auto + `[spec]`) and
 serve with `--spec 0` (disabled, exact baseline text, no `[spec]` lines).
 `tests/product_api.py` 11/11 PASS. The System tab row "Greedy speculation" was
 not visually checked.
+
+### 18. Workload-aware text engine probe length (issue #66)
+
+The text probes used a fixed 2-unit prompt (69 tokens), which gave the built-in
+engine a large prefill lead from low overhead. The probe prompt now repeats the
+same unit according to workload and context (12 generated tokens, ctx 1024):
+103 tokens for `chat`, 239 for `even`, 477 for `long`; both engines receive the
+same text and report identical `prompt_tokens` in `nyala tune --json` and in the
+serve log reason (`benchmark (long, probe 477 tokens): ...`).
+
+Qwen3-4B-Instruct-2507 Q4_K_M, CUDA, auto plan, one tune run per workload
+(prefill/decode tok/s; score):
+
+| workload | probe | built-in | llama.cpp | delta | choice |
+|---|---:|---|---|---|---|
+| chat | 103 | 2374 / 76.5 (107.8) | 2496 / 79.9 (112.6) | llama +4% | nyala |
+| even | 239 | 3594 / 75.9 (148.7) | 3150 / 78.4 (153.1) | llama +3% | nyala |
+| long | 477 | 3330 / 76.4 (350.0) | 3433 / 77.1 (353.6) | llama +1% | nyala |
+
+With the old 69-token probe the long run measured built-in 2069/74.6 vs
+llama.cpp 1249/76.9 (RESULTS 15a: built-in +65% prefill). The longer probe
+shows llama.cpp prefill is not slower at realistic prompt sizes; both engines
+are within a few percent, so the 25% switch margin keeps the built-in engine.
+
+Qwen3-0.6B Q4_K_M, CUDA, ctx 1024: at 103 tokens built-in 11013/280.6 vs
+llama.cpp 4286/341.8 (llama +19% score, below the 25% margin -> nyala). At 477
+tokens built-in prefill was 9.8-16.0k tok/s and llama.cpp 3.2-14.4k tok/s; the
+long-workload llama score ratio varied across runs: 1.04, 1.16, 1.38 (three
+tune runs) and 1.257 (a serve probe, scores 1206.7 vs 1516.7), so llama.cpp was
+selected when the ratio crossed 1.25 (one of the tune runs and that serve
+probe) and the built-in engine stayed otherwise. Negative/limit finding: for
+small fast models the long-workload choice sits near the switch margin because
+run-to-run prefill/decode variance is large; a stable policy would need more
+samples or a higher margin. The probe change was kept because it removes the
+strong short-prompt bias against llama.cpp.
+
+`tests/smart_text.py` 12/12 PASS: new check "workload-aware probe prompt length"
+(chat 103/103, long 477/477 tokens for both engines, long >= 3x chat, reason
+shows `probe 477 tokens`); the serve long-workload checks now compare the chosen
+backend with the reported scores and the 25% margin instead of assuming the
+built-in engine. `tests/product_api.py` 11/11 PASS after the probe change
+(default chat probe 103 tokens still selects the built-in engine for
+Qwen3-0.6B; streaming chat equals non-stream, image job completes).

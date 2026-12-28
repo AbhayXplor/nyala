@@ -54,8 +54,8 @@ What Nyala chooses automatically:
 | KV cache | f16, then q8_0 (with Hadamard rotation) when memory is tight, q4_0 only as last resort | `--kv-type`, `--kv-k`, `--kv-v` |
 | Scheduler op-offload | Load-time prefill probe; on only when >= 3% faster | `--op-offload on\|off` |
 | CPU threads | Physical core count at startup | `-t N` |
-| Text engine | `auto`: benchmark built-in vs llama.cpp once (models <= 4 GiB; `--engine-bench on` for all) and cache the winner in `models/.cache/nyala_experience.json`; llama.cpp must win by >= 25% to replace the built-in engine; unsupported models fall back to llama.cpp | `--text-backend auto\|nyala\|llama`, `--engine-bench auto\|on\|off`, `--llama-server PATH` |
-| Text workload | `auto` = `chat` (decode-heavy); `long` favors prefill, `even` balances both | `--workload auto\|chat\|long\|even` |
+| Text engine | `auto`: benchmark built-in vs llama.cpp once (models <= 4 GiB; `--engine-bench on` for all) and cache the winner in `models/.cache/nyala_experience.json`; the probe prompt follows the workload (~103/239/477 tokens for chat/even/long, same text for both engines); llama.cpp must win by >= 25% to replace the built-in engine; unsupported models fall back to llama.cpp | `--text-backend auto\|nyala\|llama`, `--engine-bench auto\|on\|off`, `--llama-server PATH` |
+| Text workload | `auto` = `chat` (decode-heavy); `long` favors prefill, `even` balances both; also sets the probe prompt length | `--workload auto\|chat\|long\|even` |
 | Text failure recovery | Restart llama.cpp, else switch to the built-in engine; retry the request; quarantine an engine after repeated failures | `nyala tune`, experience store |
 | Text speculation (serve) | `auto`: greedy requests use n-gram speculation with 8 draft tokens and suffix match 5 unless `--spec` is set; `--spec 0` disables; copy-heavy text gets 2-5x decode, fresh prose stayed neutral (+3%) | `--spec N`, `--spec-min-match M` |
 | Image attention | `auto`: tuned best kernel from the experience store, else `sage2++`; failed kernels are remembered and skipped; one-time fallback to the backend default if a kernel fails | `--image-attn TYPE`, `nyala tune --tune-image` |
@@ -233,7 +233,7 @@ Options:
 | `--auto`, `--no-auto` | automatic planning (default on) when no `-ngl`/`--n-cpu-moe`/`--kv-*` flags are given; `--no-auto` keeps the old manual defaults |
 | `--fit`, `--max-vram-mib N` | force the fit planner (same planner as automatic mode); `--max-vram-mib` caps the budget for testing or small cards |
 | `--text-backend auto\|nyala\|llama` | `serve`: `auto` (default) picks the best engine from the experience store, benchmarks once when there is no usable entry, falls back to llama.cpp if the model cannot load; `nyala` disables llama.cpp; `llama` always uses llama-server.exe |
-| `--workload auto\|chat\|long\|even` | workload profile for engine scoring: `auto` = `chat` (prefill weight 0.3, decode 0.7); `long` = 0.8/0.2; `even` = 0.5/0.5 |
+| `--workload auto\|chat\|long\|even` | workload profile for engine scoring and probe prompt length: `auto` = `chat` (prefill weight 0.3, decode 0.7; probe ~103 tokens); `long` = 0.8/0.2 (~477 tokens); `even` = 0.5/0.5 (~239 tokens) |
 | `--engine-bench auto\|on\|off` | `serve`: `auto` (default) benchmarks engines once for models <= 4 GiB; `on` always benchmarks (upgrades cached heuristic results); `off` uses the heuristic only (no benchmark) |
 | `--llama-server PATH` | `serve`: llama-server.exe for the fallback engine (default `runtime/llama/llama-server.exe`, or env `NYALA_LLAMA_SERVER`) |
 | `--op-offload auto\|on\|off` | scheduler copies host (CPU expert) weights to the GPU for large-batch ops; `auto` (default) probes a prefill of up to 256 tokens at load time and picks on only when it is at least 3% faster; `NYALA_OP_OFFLOAD=1\|0` overrides the probe |

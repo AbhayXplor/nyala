@@ -534,14 +534,11 @@ static std::string read_tail(const std::string& path, size_t max_bytes = 400) {
 }
 #endif
 
-static std::string probe_prompt_text() {
-    static const char* kUnit =
-        "Local inference keeps private data on the machine where it was created. A model that fits in memory can answer questions, write code, and summarize "
-        "documents without a network connection. ";
-    std::string t;
-    for (int i = 0; i < 2; ++i) t += kUnit;
-    return t;
-}
+// One probe unit is about 35 tokens with common BPE vocabularies; the public
+// probe_prompt_text_for() repeats it according to the workload and context.
+static const char* const kProbeUnit =
+    "Local inference keeps private data on the machine where it was created. A model that fits in memory can answer questions, write code, and summarize "
+    "documents without a network connection. ";
 
 static std::string quote_arg(const std::string& s) {
     std::string out = "\"";
@@ -565,6 +562,33 @@ std::string selection_workload(const std::string& requested) {
 
 bool selection_workload_valid(const std::string& requested) {
     return requested.empty() || requested == "auto" || requested == "chat" || requested == "long" || requested == "even";
+}
+
+// Workload-aware probe length (issue #66). Short probes favor the built-in
+// engine's low prefill overhead; a long prompt gives a fairer prefill ranking
+// for long-prompt workloads. Both engines receive the same text. Target sizes
+// are about 104 tokens (chat), 242 (even) and 483 (long). The context guard
+// (65 tokens per unit worst case) can shorten the prompt for small contexts.
+std::string probe_prompt_text_for(const std::string& workload, int ctx, int gen_tokens) {
+    const std::string w = selection_workload(workload);
+    int target = 128;
+    if (w == "long") target = 512;
+    else if (w == "even") target = 256;
+    int repeats = std::max(1, target / 36);
+    if (ctx > 0) {
+        const int g = std::max(1, gen_tokens);
+        const int cap = ctx - g - 8;
+        if (cap < 32) {
+            repeats = 1;
+        } else {
+            const int max_by_ctx = std::max(1, (ctx - g - 16) / 65);
+            repeats = std::min(repeats, max_by_ctx);
+        }
+    }
+    std::string t;
+    t.reserve((size_t) repeats * strlen(kProbeUnit));
+    for (int i = 0; i < repeats; ++i) t += kProbeUnit;
+    return t;
 }
 
 double selection_score(double prefill_tps, double decode_tps, const std::string& workload) {
@@ -1133,14 +1157,15 @@ int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const 
     return 0;
 }
 
-TextProbeResult probe_nyala_loaded(Engine& E, Tokenizer& tok, int gen_tokens) {
+TextProbeResult probe_nyala_loaded(Engine& E, Tokenizer& tok, int gen_tokens, const std::string& prompt_text) {
     TextProbeResult r;
-    std::vector<int> ids = tok.encode(probe_prompt_text(), true, true);
+    const std::string prompt = prompt_text.empty() ? probe_prompt_text_for("chat", E.n_ctx, gen_tokens) : prompt_text;
+    std::vector<int> ids = tok.encode(prompt, true, true);
     if (ids.empty()) {
         r.error = "probe prompt produced no tokens";
         return r;
     }
-    int max_prompt = std::min(128, E.n_ctx - gen_tokens - 8);
+    int max_prompt = E.n_ctx - gen_tokens - 8;
     if (max_prompt < 8) {
         max_prompt = std::min((int) ids.size(), std::max(4, E.n_ctx / 2));
         gen_tokens = std::max(1, std::min(gen_tokens, E.n_ctx - max_prompt - 3));
@@ -1295,7 +1320,8 @@ TextProbeResult probe_nyala_text(const TextProbeOptions& o, int gen_tokens) {
         env_free(env);
         return r;
     }
-    TextProbeResult p = probe_nyala_loaded(eng, tok, gen_tokens);
+    const std::string prompt = probe_prompt_text_for(o.workload, eng.n_ctx, gen_tokens);
+    TextProbeResult p = probe_nyala_loaded(eng, tok, gen_tokens, prompt);
     p.load_ok = true;
     eng.free();
     tok.free();
@@ -1304,14 +1330,15 @@ TextProbeResult probe_nyala_text(const TextProbeOptions& o, int gen_tokens) {
     return p;
 }
 
-TextProbeResult probe_llama_server(int port, int gen_tokens) {
+TextProbeResult probe_llama_server(int port, int gen_tokens, const std::string& prompt_text) {
     TextProbeResult r;
     HttpResult w = http_client(port, "POST", "/v1/completions", "{\"prompt\":\"Hello\",\"max_tokens\":1,\"temperature\":0}", 30);
     if (w.status != 200) {
         r.error = "warm-up request failed (HTTP " + std::to_string(w.status) + ")" + (w.err.empty() ? "" : ": " + w.err);
         return r;
     }
-    std::string body = "{\"prompt\":\"" + jesc(probe_prompt_text()) + "\",\"max_tokens\":" + std::to_string(gen_tokens) +
+    const std::string prompt = prompt_text.empty() ? probe_prompt_text_for("chat", 0, gen_tokens) : prompt_text;
+    std::string body = "{\"prompt\":\"" + jesc(prompt) + "\",\"max_tokens\":" + std::to_string(gen_tokens) +
                        ",\"temperature\":0,\"cache_prompt\":false}";
     // Two timed runs on the same server; keep the better balanced result.
     double best_score = -1.0, best_pp = 0.0, best_tg = 0.0, best_wall = 0.0;
@@ -1367,9 +1394,10 @@ TextProbeResult probe_llama_server(int port, int gen_tokens) {
     return r;
 }
 
-TextProbeResult probe_llama_text(const LlamaLaunch& base, int gen_tokens) {
+TextProbeResult probe_llama_text(const LlamaLaunch& base, int gen_tokens, const std::string& workload) {
     TextProbeResult r;
 #ifdef _WIN32
+    const std::string prompt = probe_prompt_text_for(workload, base.ctx, gen_tokens);
     LlamaLaunch l = base;
     if (l.port <= 0) l.port = pick_free_port();
     if (l.port <= 0) {
@@ -1436,7 +1464,7 @@ TextProbeResult probe_llama_text(const LlamaLaunch& base, int gen_tokens) {
         if (!log.empty()) r.error += ": " + log;
         return r;
     }
-    TextProbeResult p = probe_llama_server(l.port, gen_tokens);
+    TextProbeResult p = probe_llama_server(l.port, gen_tokens, prompt);
     p.load_ok = true;
     stop();
     return p;

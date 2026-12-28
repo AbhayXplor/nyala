@@ -1377,7 +1377,9 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
     }
     sel.workload = workload;
     sel.updated = now;
-    TextProbeResult rn = probe_nyala_loaded(S.eng, S.tok, 12);
+    // Same workload-aware probe text for both engines (issue #66).
+    const std::string probe_prompt = probe_prompt_text_for(workload, ctx, 12);
+    TextProbeResult rn = probe_nyala_loaded(S.eng, S.tok, 12, probe_prompt);
     S.kv_valid = false;
     S.kv_tokens.clear();
     sel.nyala.ok = rn.ok;
@@ -1392,7 +1394,7 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
     std::string llama_start_err;
     const bool llama_started = text_fallback_start(S, o, exe, ctx, "engine probe", false, llama_start_err);
     if (llama_started) {
-        rl = probe_llama_server(S.fb.port, 12);
+        rl = probe_llama_server(S.fb.port, 12, probe_prompt);
         rl.load_ok = true;
         text_fallback_stop(S);
     } else {
@@ -1410,8 +1412,8 @@ static bool serve_engine_select(ServeState& S, std::string& err) {
 
     char rb[640];
     if (rn.ok && rl.ok) {
-        snprintf(rb, sizeof(rb), "benchmark (%s): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp %.1f prefill, %.1f decode (score %.1f)", workload.c_str(), rn.prefill_tps,
-                 rn.decode_tps, sel.nyala.score, rl.prefill_tps, rl.decode_tps, sel.llama.score);
+        snprintf(rb, sizeof(rb), "benchmark (%s, probe %d tokens): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp %.1f prefill, %.1f decode (score %.1f)", workload.c_str(), rn.prompt_tokens,
+                 rn.prefill_tps, rn.decode_tps, sel.nyala.score, rl.prefill_tps, rl.decode_tps, sel.llama.score);
     } else if (rn.ok && !rl.ok) {
         snprintf(rb, sizeof(rb), "benchmark (%s): built-in score %.1f; llama.cpp probe failed: %s", workload.c_str(), sel.nyala.score, rl.error.substr(0, 120).c_str());
     } else if (!rn.ok && rl.ok) {
