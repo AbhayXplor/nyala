@@ -1859,7 +1859,7 @@ static bool download_verified(const std::string& url, const std::string& dest, u
 }
 
 // Direct URL or hf://user/repo[:QUANT][/file.gguf] download.
-static int pull_generic(const std::string& target, const std::string& models_dir) {
+static int pull_generic(const std::string& target, const std::string& models_dir, bool dry_run = false) {
     if (target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0) {
         std::string name = basename_of(target);
         const size_t q = name.find('?');
@@ -1869,6 +1869,10 @@ static int pull_generic(const std::string& target, const std::string& models_dir
             return 1;
         }
         const std::string dest = slashify(models_dir) + "/" + name;
+        if (dry_run) {
+            NYALA_LOG("[pull] dry run: would download %s -> %s", target.c_str(), dest.c_str());
+            return 0;
+        }
         if (!download_verified(target, dest, 0)) return 1;
         NYALA_LOG("[pull] done: %s", dest.c_str());
         return 0;
@@ -1897,6 +1901,10 @@ static int pull_generic(const std::string& target, const std::string& models_dir
     const std::string dir = slashify(models_dir) + "/" + basename_of(repo);
     if (!extra.empty()) {
         const std::string dest = dir + "/" + basename_of(extra);
+        if (dry_run) {
+            NYALA_LOG("[pull] dry run: would download %s -> %s", (base + extra).c_str(), dest.c_str());
+            return 0;
+        }
         if (!download_verified(base + extra, dest, 0)) return 1;
         NYALA_LOG("[pull] done: %s", dest.c_str());
         return 0;
@@ -1923,24 +1931,56 @@ static int pull_generic(const std::string& target, const std::string& models_dir
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) body.append(buf, n);
     fclose(f);
     std::vector<std::string> paths;
+    std::vector<std::string> all_ggufs;
     size_t pos = 0;
     std::string v;
     size_t e = 0;
+    const std::string ql = lower(quant);
+    auto is_sep = [](char c) { return c == '-' || c == '_' || c == '.' || c == '/' || c == '\\'; };
+    auto quant_token_match = [&](const std::string& path) {
+        const std::string lp = lower(path);
+        if (ql.empty()) return false;
+        size_t at = 0;
+        while (true) {
+            const size_t p = lp.find(ql, at);
+            if (p == std::string::npos) return false;
+            const bool before = p == 0 || is_sep(lp[p - 1]);
+            const size_t after_i = p + ql.size();
+            const bool after = after_i >= lp.size() || is_sep(lp[after_i]);
+            if (before && after) return true;
+            at = p + 1;
+        }
+    };
     while (true) {
         const size_t np = body.find("\"path\"", pos);
         if (np == std::string::npos) break;
         if (jget_str(body, np, "path", v, e)) {
-            if (v.size() > 5 && lower(v.substr(v.size() - 5)) == ".gguf" && lower(v).find(lower(quant)) != std::string::npos) paths.push_back(v);
+            if (v.size() > 5 && lower(v.substr(v.size() - 5)) == ".gguf") {
+                all_ggufs.push_back(v);
+                if (quant_token_match(v)) paths.push_back(v);
+            }
             pos = e;
         } else {
             pos = np + 6;
         }
     }
     if (paths.empty()) {
-        NYALA_LOG("error: no .gguf file matching '%s' in %s (try hf://%s:<QUANT> or hf://%s:<file>)", quant.c_str(), repo.c_str(), repo.c_str(), repo.c_str());
+        NYALA_LOG("error: no .gguf file matching quant '%s' in %s (use hf://%s:QUANT or hf://%s/path/file.gguf)", quant.c_str(), repo.c_str(), repo.c_str(), repo.c_str());
+        if (!all_ggufs.empty()) {
+            std::sort(all_ggufs.begin(), all_ggufs.end());
+            std::string avail;
+            for (size_t i = 0; i < all_ggufs.size() && i < 10; ++i) avail += (i ? ", " : "") + basename_of(all_ggufs[i]);
+            if (all_ggufs.size() > 10) avail += ", ...";
+            NYALA_LOG("[pull] .gguf files in %s: %s", repo.c_str(), avail.c_str());
+        }
         return 1;
     }
     std::sort(paths.begin(), paths.end());
+    if (dry_run) {
+        for (const auto& p : paths) NYALA_LOG("[pull] dry run: would download %s -> %s", (base + p).c_str(), (dir + "/" + p).c_str());
+        NYALA_LOG("[pull] dry run: %d file(s) match quant '%s' in %s", (int) paths.size(), quant.c_str(), repo.c_str());
+        return 0;
+    }
     for (const auto& p : paths) {
         if (!download_verified(base + p, dir + "/" + p, 0)) return 1;
     }
@@ -1968,7 +2008,7 @@ static const std::vector<TextCatalogEntry>& text_catalog() {
     return c;
 }
 
-int cmd_pull(const std::string& target, const std::string& models_dir) {
+int cmd_pull(const std::string& target, const std::string& models_dir, bool dry_run) {
     if (target.empty()) {
         NYALA_LOG("error: pull needs a target: a text model name, image recipe, hf://user/repo:QUANT, or a URL");
         NYALA_LOG("text models:");
@@ -1979,7 +2019,15 @@ int cmd_pull(const std::string& target, const std::string& models_dir) {
     if (const Recipe* r = find_recipe(target)) {
         for (const auto& f : r->files) {
             const std::string dest = sd_root(models_dir) + "/" + f.rel;
+            if (dry_run) {
+                NYALA_LOG("[pull] dry run: would download %s -> %s", f.url, dest.c_str());
+                continue;
+            }
             if (!download_verified(f.url, dest, f.bytes)) return 1;
+        }
+        if (dry_run) {
+            NYALA_LOG("[pull] dry run: %d image file(s) for recipe '%s'", (int) r->files.size(), r->id);
+            return 0;
         }
         NYALA_LOG("[pull] done: image model '%s' ready; start: nyala serve -m <text-model> then open the web UI", r->id);
         return 0;
@@ -1987,10 +2035,10 @@ int cmd_pull(const std::string& target, const std::string& models_dir) {
     for (const auto& c : text_catalog()) {
         if (target == c.id) {
             NYALA_LOG("[pull] %s (%s): %s", c.id, c.size, c.note);
-            return pull_generic(c.target, models_dir);
+            return pull_generic(c.target, models_dir, dry_run);
         }
     }
-    return pull_generic(target, models_dir);
+    return pull_generic(target, models_dir, dry_run);
 }
 
 static void list_gguf(const std::string& dir, int depth, std::vector<std::pair<std::string, unsigned long long>>& out) {

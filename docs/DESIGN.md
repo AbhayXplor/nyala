@@ -241,6 +241,22 @@ the upstream status/headers, relays chunked SSE incrementally as
 (honoring `Content-Length`). Image routes, UI, model listing and system info
 are unchanged; the built-in engine state is freed before the fallback starts.
 
+## Hugging Face download matching
+
+`pull_generic` lists a repository with the HF tree API and selects `.gguf`
+files whose path contains the requested quantization as a whole token: the
+characters before and after the quant string must be `-`, `_`, `.`, `/`, `\\`
+(or the start/end of the path). This prevents `Q4_XS` from matching `IQ4_XS`
+or `Q4_K_M` from matching a longer name. When nothing matches, the error
+lists up to ten available `.gguf` files so users can pick the right quant
+(for example a different quant of an uncensored/abliterated repository).
+`hf://user/repo/path/file.gguf` and `hf://user/repo:QUANT/file.gguf` download
+a specific file directly. `--dry-run` lists the exact URLs and destinations
+(and recipe files) without downloading, which makes quant selection testable
+without pulling large weights. `tests/pull_hf.py` checks token-exact matching,
+uncensored repo dry-run, recipe dry-run and URL dry-run against the public HF
+API (skips cleanly when offline).
+
 ## Shared storage: import and dedupe
 
 `nyala import PATH.gguf [--name NAME]` adds a local GGUF to the model store

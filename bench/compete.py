@@ -28,7 +28,20 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NYALA = ROOT / "build" / "nyala.exe"
-LLAMA_DIR = ROOT.parent / "work" / "runtime" / "unsloth_b13656"
+def find_llama_dir():
+    """Prefer the project-local llama.cpp runtime, then NYALA_LLAMA_DIR, then
+    the historical research folder outside the project."""
+    cands = []
+    if os.environ.get("NYALA_LLAMA_DIR"):
+        cands.append(pathlib.Path(os.environ["NYALA_LLAMA_DIR"]))
+    cands += [ROOT / "runtime" / "llama", ROOT.parent / "work" / "runtime" / "unsloth_b13656"]
+    for c in cands:
+        if (c / "llama-bench.exe").exists():
+            return c
+    return cands[0]
+
+
+LLAMA_DIR = find_llama_dir()
 LLAMA_BENCH = LLAMA_DIR / "llama-bench.exe"
 GGML_DIR = ROOT / "runtime" / "ggml"
 OLLAMA = "http://127.0.0.1:11434"
@@ -144,9 +157,13 @@ def main():
     ap.add_argument("--models", default="qwen3,gemma3")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--devices", default="cuda,cpu")
+    ap.add_argument("--batch", type=int, default=0, help="nyala prefill batch; 0 = automatic plan (default: batch 512 when spare >= 4 GiB)")
     args = ap.parse_args()
     want = set(args.models.split(","))
     devices = args.devices.split(",")
+    if not NYALA.exists():
+        print(f"error: {NYALA} not found (build first: bash scripts/build.sh)")
+        return 2
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     outdir = ROOT / "bench" / "results" / (stamp + "_compete")
     outdir.mkdir(parents=True, exist_ok=True)
@@ -156,14 +173,23 @@ def main():
         if key not in want:
             continue
         model = str(ROOT / model_rel)
+        if not pathlib.Path(model).exists():
+            print(f"SKIP {name}: model file not found: {model}")
+            continue
         for dev in devices:
             cpu = dev == "cpu"
+            # Free any Ollama model before measuring nyala, so all engines see
+            # the same free GPU memory and automatic planning is not affected
+            # by a left-over Ollama child process.
+            ollama_unload()
             # ---------------- nyala ----------------
             runs = []
             for _ in range(args.reps):
                 cmd = [str(NYALA), "--ggml-dir", str(GGML_DIR), "--device", dev, "-t", str(THREADS),
-                       "-c", str(CTX), "-b", str(BATCH), "bench", "-m", model,
-                       "--bench-tokens", str(PP), "-n", str(TG), "--temp", "0", "--json"]
+                       "-c", str(CTX)]
+                if args.batch > 0:
+                    cmd += ["-b", str(args.batch)]
+                cmd += ["bench", "-m", model, "--bench-tokens", str(PP), "-n", str(TG), "--temp", "0", "--json"]
                 rc, out, err = run(cmd)
                 (outdir / f"nyala_{name}_{dev}_{len(runs)}.txt").write_text(out + "\n--- stderr ---\n" + err, encoding="utf-8")
                 js = None
@@ -190,30 +216,34 @@ def main():
             # with -d 256 so decode starts at the same depth as nyala's bench
             # (which prefills 256 tokens first). Separate runs because -d also
             # changes the prefill test.
-            def llama_run(extra, suffix):
-                cmd = [str(LLAMA_BENCH), "-m", model, "-t", str(THREADS), "-fa", "1", "-r", str(args.reps)] + extra
-                if cpu:
-                    cmd[1:1] = ["-dev", "none", "-ngl", "0"]
-                else:
-                    cmd[1:1] = ["-ngl", "99"]
-                rc2, out2, err2 = run(cmd)
-                (outdir / f"llama_{name}_{dev}_{suffix}.txt").write_text(out2 + "\n--- stderr ---\n" + err2, encoding="utf-8")
-                return rc2, out2
-            rc, out_pp = llama_run(["-p", str(PP), "-n", "0"], "pp")
-            rc2, out_tg = llama_run(["-p", "1", "-n", str(TG), "-d", str(PP)], "tg")
-            pp_parsed = parse_llama_bench(out_pp)
-            tg_parsed = parse_llama_bench(out_tg)
-            tg_key = "tg64d"
-            tg_val = None
-            for line in out_tg.splitlines():
-                if "tg64" in line:
-                    mm = re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*(?:±|\+/-)", line)
-                    if mm:
-                        tg_val = float(mm[0])
-            row = {"engine": "llama.cpp", "model": name, "device": dev, "rc": rc,
-                   "prefill_tps": pp_parsed.get("pp256"), "decode_tps": tg_val}
-            rows.append(row)
-            print(f"llama    {name:22s} {dev:4s} pp={row.get('prefill_tps') or float('nan'):8.1f} tg={row.get('decode_tps') or float('nan'):7.1f}", flush=True)
+            if not LLAMA_BENCH.exists():
+                print(f"SKIP llama.cpp {name} {dev}: llama-bench.exe not found at {LLAMA_BENCH}", flush=True)
+                rows.append({"engine": "llama.cpp", "model": name, "device": dev, "error": "llama-bench.exe not found"})
+            else:
+                def llama_run(extra, suffix):
+                    cmd = [str(LLAMA_BENCH), "-m", model, "-t", str(THREADS), "-fa", "1", "-r", str(args.reps)] + extra
+                    if cpu:
+                        cmd[1:1] = ["-dev", "none", "-ngl", "0"]
+                    else:
+                        cmd[1:1] = ["-ngl", "99"]
+                    rc2, out2, err2 = run(cmd)
+                    (outdir / f"llama_{name}_{dev}_{suffix}.txt").write_text(out2 + "\n--- stderr ---\n" + err2, encoding="utf-8")
+                    return rc2, out2
+                rc, out_pp = llama_run(["-p", str(PP), "-n", "0"], "pp")
+                rc2, out_tg = llama_run(["-p", "1", "-n", str(TG), "-d", str(PP)], "tg")
+                pp_parsed = parse_llama_bench(out_pp)
+                tg_parsed = parse_llama_bench(out_tg)
+                tg_key = "tg64d"
+                tg_val = None
+                for line in out_tg.splitlines():
+                    if "tg64" in line:
+                        mm = re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*(?:±|\+/-)", line)
+                        if mm:
+                            tg_val = float(mm[0])
+                row = {"engine": "llama.cpp", "model": name, "device": dev, "rc": rc,
+                       "prefill_tps": pp_parsed.get("pp256"), "decode_tps": tg_val}
+                rows.append(row)
+                print(f"llama    {name:22s} {dev:4s} pp={row.get('prefill_tps') or float('nan'):8.1f} tg={row.get('decode_tps') or float('nan'):7.1f}", flush=True)
 
             # ---------------- ollama ----------------
             try:
@@ -234,10 +264,11 @@ def main():
             ollama_unload()
 
     # summary
+    batch_note = f"-b {args.batch}" if args.batch > 0 else "automatic plan/batch (512 when >= 4 GiB spare), flash attention on"
     lines = ["# Competitive benchmark " + stamp, "",
              f"Hardware: RTX 4060 Laptop 8GB, i7-13620H, 64 GB RAM. Threads={THREADS}, ctx={CTX}, pp~{PP}, tg={TG}, median of {args.reps}.",
-             "nyala: -b 256, flash attention on. llama.cpp: llama-bench -fa 1 (its own defaults). Ollama 0.40: HTTP /api/generate, num_ctx 4096, greedy.",
-             "Same GGUF weights for all three engines per model.", "",
+             f"nyala: {batch_note}. llama.cpp: llama-bench -fa 1 (its own defaults). Ollama 0.40: HTTP /api/generate, num_ctx 4096, greedy.",
+             "Same GGUF weights for all three engines per model; any Ollama model is unloaded before each nyala run.", "",
              "| model | device | engine | prefill tok/s | decode tok/s | nyala/llama pp | nyala/llama tg | nyala/ollama pp | nyala/ollama tg |",
              "|---|---|---|---:|---:|---:|---:|---:|---:|"]
     def find(engine, name, dev):

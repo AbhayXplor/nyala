@@ -3,6 +3,18 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Hugging Face pull improvements and competitive benchmark refresh (issue #80):
+  `nyala pull hf://repo:QUANT` now matches the quant as a whole filename token
+  (`Q4_XS` no longer matches `IQ4_XS`), lists up to ten available `.gguf`
+  files when no quant matches, and supports `--dry-run` to print planned URLs
+  and destinations without downloading. `tests/pull_hf.py` PASS (7 checks,
+  network with clean offline skip). `bench/compete.py` prefers the
+  project-local `runtime/llama/llama-bench.exe`, supports automatic nyala
+  batch (`--batch 0` default), unloads Ollama before nyala runs and skips
+  missing engines cleanly. Refreshed measurement (`20261228_171821_compete`,
+  median of 2, qwen3-0.6b and gemma3-1b Q4_K_M): nyala CUDA decode matches
+  llama.cpp (1.00-1.02x) and is 1.21-1.42x Ollama; CUDA prefill is 0.89-0.96x
+  llama.cpp and 1.38-2.28x Ollama; CPU is 0.94-0.98x llama.cpp decode.
 - Image low-VRAM CPU offload and recovery (issue #78): `--image-low-vram
 auto|on|off` (default `auto`) and `--image-max-vram VALUE` (forwarded as
   sd-server `--max-vram`). `on`, a learned entry, or `auto` when recipe weights
