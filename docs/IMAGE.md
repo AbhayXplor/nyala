@@ -68,7 +68,9 @@ Options: `--width`, `--height`, `--steps`, `--cfg-scale`, `--negative`,
 (default `auto`: tuned/learned kernel or `sage2++`; also `flash`, `sage`,
 `sage1`, `sage2`, `sage2++`, `sage3`, `int8`, `sol`, `spark`, `off`),
 `--vae-tiling auto|on|off` (default `auto`: on above 2.5 megapixels or the
-learned threshold).
+learned threshold), `--image-opt auto|balanced|quality|speed` (default `auto`:
+tuned quality-gated execution option, see below), and explicit overrides
+`--image-linear raw|i8`, `--image-cache-mode MODE`, `--image-cache-option STR`.
 
 Attention kernels: Nyala passes `--attn-type <TYPE>` to sd-server. SageAttention
 modes only change the diffusion transformer; unsupported layers use flash
@@ -90,6 +92,48 @@ choice. If the active kernel fails to load or run, Nyala logs a warning,
 records the failure, restarts sd-server with the backend default attention and
 retries the request once. The same fallback applies when a VAE decode or
 allocation fails: the request is retried with VAE tiling enabled.
+
+Execution options: sd-server can speed up sampling with `--linear-type i8`
+(linear layers in int8, startup flag) and with step caches selected per request
+(`cache_mode`: `spectrum`, `dbcache`, `cache-dit`, `taylorseer`, `easycache`,
+`ucache`; `cache_option` e.g. `warmup=2` or `threshold=0.15,warmup=2`). These
+change pixels, so Nyala measures both time and quality: `nyala tune --tune-image`
+runs the raw baseline and each requested option at 512x512, 4 steps, seed 7,
+decodes the PNG with Windows WIC and computes the mean absolute RGB difference
+against the baseline (0..255). `--tune-opt off` skips this step;
+`--tune-opt linear_i8,spectrum` limits it; default candidates are `baseline`,
+`linear_i8`, `spectrum` (warmup=2), `dbcache` (threshold=0.15,warmup=2),
+`dbcache_fast` (threshold=0.5,warmup=1), `linear_i8+spectrum`,
+`linear_i8+dbcache`, `linear_i8+dbcache_fast`. Results go in the image
+experience entry (`opt_tuned`, `opts`, `opt_failed`).
+
+At runtime `--image-opt auto` (same as `balanced`) picks the fastest successful
+tuned option whose mean pixel diff is <= 12/255, otherwise the raw baseline.
+`--image-opt quality` always uses the raw baseline, and `speed` widens the gate
+to 25/255. An optimized option that fails at runtime (for example an unsupported
+cache mode or a startup failure) is added to `opt_failed`, the request is
+retried once with the raw baseline, and the same option is skipped on later
+runs. Switching `--linear-type` restarts a running local sd-server; step-cache
+settings travel in each request. Explicit `--image-linear`,
+`--image-cache-mode` and `--image-cache-option` flags bypass the gate and are
+reported with source `user`. With an external `NYALA_SD_URL` server, cache
+settings are still sent per request, but the linear type cannot be changed
+because Nyala did not start that server.
+
+Measured on flux2-klein-4b, 1024x1024, 4 steps, seed 3, sage2++ (RTX 4060
+Laptop 8 GB): raw baseline 7.25 s; `--linear-type i8` 6.07 s (-16%, mean diff
+vs raw ~10-11/255); `spectrum` warmup=2 5.74 s (-21%, diff 10.3/255);
+`linear_i8+spectrum` 4.57 s (-37%, diff 14.2/255, inside the speed gate but not
+the balanced gate); `dbcache` threshold=0.5,warmup=1 4.63 s (-36%, diff
+25.2/255, only inside the speed gate). At 512x512 4 steps during tune,
+`spectrum` warmup=2 took 1.68-1.71 s vs baseline 1.94-2.10 s (diff 9.1-9.2) and
+`linear_i8` 1.70-1.81 s (diff 8.4-8.6). Negative findings: step caches with
+default options skipped 0/4 steps at 4 steps, including EasyCache even at
+threshold 1.0; cache-dit and taylorseer defaults reused nothing; `ucache` is
+unsupported for DiT; a cache needs `warmup=2` (or warmup=1 with a higher
+threshold) to reuse a step in a 4-step generation. Quality change is real
+(PSNR roughly 20-24 dB vs raw for the individual options), so use
+`--image-opt quality` when the exact raw pixels are needed.
 
 VAE tiling: automatic for images above 2.5 megapixels (e.g. 1600x1600 and
 larger). When a request below that threshold needed a tiling retry, Nyala

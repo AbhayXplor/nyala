@@ -302,6 +302,17 @@ struct ImageAttnScore {
     double ms = 0.0;
     std::string error;
 };
+// Execution option result: sd-server --linear-type and/or step-cache mode.
+struct ImageOptScore {
+    std::string name;          // baseline, linear_i8, spectrum, dbcache, linear_i8+spectrum, ...
+    std::string linear;        // "" (default/raw) or "i8"
+    std::string cache_mode;    // "" or easycache/dbcache/taylorseer/cache-dit/spectrum
+    std::string cache_option;  // e.g. warmup=2 or threshold=0.15,warmup=2
+    bool ok = false;
+    double ms = 0.0;           // best timed run (server-side job ms or wall ms)
+    double diff = 0.0;         // mean absolute RGB pixel difference vs baseline, 0..255
+    std::string error;
+};
 struct ImageExperience {
     bool found = false;
     std::string key, recipe, hw;
@@ -312,6 +323,10 @@ struct ImageExperience {
     bool tiling_learned = false;
     std::vector<std::string> failed_attn;
     std::vector<ImageAttnScore> scores;
+    // Quality-gated execution options (measured against the raw baseline).
+    bool opt_tuned = false;
+    std::vector<ImageOptScore> opts;
+    std::vector<std::string> opt_failed;
     double updated = 0.0;
 };
 struct ImageSelection {
@@ -323,6 +338,16 @@ struct ImageSelection {
     bool tiling_learned = false;
     std::vector<std::string> failed_attn;
     std::string reason;
+    // Chosen execution option.
+    std::string opt_level = "auto";  // auto | quality | balanced | speed
+    std::string opt_name = "baseline";
+    std::string opt_source = "baseline";  // baseline | tuned | user | fallback
+    std::string linear = "raw";      // raw | i8
+    std::string cache_mode;          // "" = off
+    std::string cache_option;
+    double opt_diff = 0.0;           // measured mean pixel difference vs baseline
+    double opt_ms = 0.0;             // measured time of the chosen option (0 = unknown)
+    std::vector<std::string> opt_failed;
 };
 std::string sd_server_fingerprint(const std::string& sd_dir);
 std::string find_sd_server_path(const std::string& sd_dir);
@@ -588,6 +613,10 @@ struct ServeOptions {
     std::string sd_dir = "runtime/sd";  // directory that holds sd-server.exe
     int image_idle_ttl = 300;           // idle seconds before image weights leave VRAM (<=0: never)
     std::string image_attn = "auto";     // auto = use the learned/default kernel; or an explicit kernel name
+    std::string image_opt = "auto";      // auto/balanced (quality gate 12/255), quality (raw), speed (gate 25/255)
+    std::string image_linear;            // explicit --image-linear (raw|i8); empty = auto
+    std::string image_cache_mode;        // explicit --image-cache-mode; empty = auto
+    std::string image_cache_option;      // explicit --image-cache-option; empty = auto
     AutoPlan plan;                       // automatic plan chosen before startup
     std::string text_backend = "auto";   // auto | nyala | llama (auto = smart engine selection)
     std::string llama_server;            // optional llama-server.exe path for the fallback engine
@@ -662,6 +691,21 @@ struct ImageManager {
     std::string attn_reason;
     ImageSelection selection;
     bool tune_mode = false;              // tuning: run exactly `attn`, no fallbacks/recording
+    // Quality-gated execution option selection (--image-opt).
+    std::string image_opt = "auto";      // auto | quality | balanced | speed
+    std::string linear_override;         // explicit --image-linear (empty = not set)
+    std::string cache_mode_override;     // explicit --image-cache-mode
+    std::string cache_option_override;   // explicit --image-cache-option
+    std::string opt_name = "baseline";
+    std::string opt_source = "baseline";
+    std::string opt_linear;              // "" = raw/default, "i8"
+    std::string opt_cache_mode;
+    std::string opt_cache_option;
+    double opt_diff = 0.0;
+    double opt_ms = 0.0;
+    std::string linear_active;           // linear flag the running sd-server started with
+    bool opt_fallback = false;           // session: optimized option failed, use baseline
+    std::string opt_logged;              // last logged signature
 };
 ImageSelection image_selection_get(ImageManager& m);
 
@@ -696,6 +740,8 @@ struct ImageCliOptions {
     std::string ggml_dir = "runtime/ggml";
     std::string device = "auto";
     int threads = 0;
+    std::string image_opt = "auto";
+    std::string linear, cache_mode, cache_option;
 };
 int cmd_image(const ImageCliOptions& o);
 // `nyala tune --tune-image [--recipe RECIPE] [--tune-attn a,b,...] [--json]`
@@ -705,8 +751,11 @@ struct ImageTuneOptions {
     std::string device = "auto";
     int threads = 0;
     std::vector<std::string> candidates;  // empty = default kernel set
+    bool tune_opts = true;                 // also benchmark quality-gated execution options
+    std::vector<std::string> opt_specs;    // empty = all default execution option candidates
     bool json = false;
 };
+std::string image_opt_specs_help();  // comma list of known execution option names for --tune-opt
 std::vector<std::string> default_image_attn_candidates();  // kernels probed by tune
 std::vector<std::string> runtime_image_attn_order();       // fallback order for auto resolution
 int cmd_tune_image(const ImageTuneOptions& o);

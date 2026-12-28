@@ -842,6 +842,25 @@ bool experience_image_load(const std::string& models_dir, const std::string& key
                 if (!r.attn.empty()) x.scores.push_back(r);
             }
         }
+        x.opt_tuned = sv_bool(e, "opt_tuned", false);
+        if (const SVal* of = e.get("opt_failed"); of && of->type == SVal::ARR)
+            for (const auto& v : of->arr)
+                if (v.type == SVal::STR && !v.s.empty()) x.opt_failed.push_back(v.s);
+        if (const SVal* op = e.get("opts"); op && op->type == SVal::ARR) {
+            for (const auto& v : op->arr) {
+                if (v.type != SVal::OBJ) continue;
+                ImageOptScore r;
+                r.name = sv_str(v, "name");
+                r.linear = sv_str(v, "linear");
+                r.cache_mode = sv_str(v, "cache_mode");
+                r.cache_option = sv_str(v, "cache_option");
+                r.ok = sv_bool(v, "ok", false);
+                r.ms = sv_num(v, "ms", 0.0);
+                r.diff = sv_num(v, "diff", 0.0);
+                r.error = sv_str(v, "error");
+                if (!r.name.empty()) x.opts.push_back(r);
+            }
+        }
         out = x;
         return true;
     }
@@ -894,6 +913,27 @@ bool experience_image_save(const std::string& models_dir, const std::string& key
         sc.arr.push_back(so);
     }
     obj_set(x, "scores", sc);
+    obj_set(x, "opt_tuned", jbool(e.opt_tuned));
+    SVal of;
+    of.type = SVal::ARR;
+    for (const auto& n : e.opt_failed) of.arr.push_back(jstr(n));
+    obj_set(x, "opt_failed", of);
+    SVal ops;
+    ops.type = SVal::ARR;
+    for (const auto& r : e.opts) {
+        SVal oo;
+        oo.type = SVal::OBJ;
+        obj_set(oo, "name", jstr(r.name));
+        obj_set(oo, "linear", jstr(r.linear));
+        obj_set(oo, "cache_mode", jstr(r.cache_mode));
+        obj_set(oo, "cache_option", jstr(r.cache_option));
+        obj_set(oo, "ok", jbool(r.ok));
+        obj_set(oo, "ms", jnum(r.ms));
+        obj_set(oo, "diff", jnum(r.diff));
+        obj_set(oo, "error", jstr(r.error));
+        ops.arr.push_back(oo);
+    }
+    obj_set(x, "opts", ops);
     bool replaced = false;
     for (auto& v : arr->arr) {
         if (v.type == SVal::OBJ && sv_str(v, "key") == key) {
@@ -921,7 +961,18 @@ std::string image_selection_json(const ImageSelection& s) {
         if (i) out += ",";
         out += "\"" + jesc(s.failed_attn[i]) + "\"";
     }
-    out += "],\"reason\":\"" + jesc(s.reason) + "\"}";
+    out += "],\"reason\":\"" + jesc(s.reason) + "\"";
+    out += ",\"opt_level\":\"" + jesc(s.opt_level) + "\",\"opt_name\":\"" + jesc(s.opt_name) + "\",\"opt_source\":\"" + jesc(s.opt_source) +
+           "\",\"linear\":\"" + jesc(s.linear) + "\",\"cache_mode\":\"" + jesc(s.cache_mode) + "\",\"cache_option\":\"" + jesc(s.cache_option) + "\"";
+    char ob[96];
+    snprintf(ob, sizeof(ob), ",\"opt_diff\":%.2f,\"opt_ms\":%.1f", s.opt_diff, s.opt_ms);
+    out += ob;
+    out += ",\"opt_failed\":[";
+    for (size_t i = 0; i < s.opt_failed.size(); ++i) {
+        if (i) out += ",";
+        out += "\"" + jesc(s.opt_failed[i]) + "\"";
+    }
+    out += "]}";
     return out;
 }
 
@@ -939,7 +990,7 @@ std::string experience_summary_json(const std::string& models_dir) {
         return o;
     };
     static const char* const kTextKeys[] = {"model", "hw", "workload", "engine", "basis", "reason", "nyala", "llama", "failed_nyala", "failed_llama", "fail_nyala", "fail_llama", "updated"};
-    static const char* const kImageKeys[] = {"recipe", "hw", "attn", "tuned", "tiling_over_px", "tiling_learned", "failed_attn", "scores", "reason", "updated"};
+    static const char* const kImageKeys[] = {"recipe", "hw", "attn", "tuned", "tiling_over_px", "tiling_learned", "failed_attn", "scores", "opt_tuned", "opts", "opt_failed", "reason", "updated"};
     SVal tarr, iarr;
     tarr.type = SVal::ARR;
     iarr.type = SVal::ARR;

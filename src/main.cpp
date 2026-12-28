@@ -30,7 +30,8 @@ static void print_usage() {
         "  plan    -m MODEL.gguf [--json]  show the automatic plan without loading weights\n"
         "  tune    -m MODEL.gguf [--workload auto|chat|long|even] [--json]  benchmark compatible text engines\n"
         "          and remember the best one for this hardware + model + plan + workload\n"
-        "  tune    --tune-image [--recipe RECIPE] [--tune-attn a,b,...] [--json]  benchmark image attention\n"
+        "  tune    --tune-image [--recipe RECIPE] [--tune-attn a,b,...] [--tune-opt off|a,b,...] [--json]\n"
+        "                    benchmark image attention kernels and execution options (linear i8, step caches)\n"
         "          kernels and remember the fastest working one + failed kernels\n"
         "  engines [--json]  show available text/image engines, optimization methods and learned state\n"
         "  image   --recipe RECIPE -p PROMPT [-o out.png] [--width W --height H] [--steps N] [--seed N]\n"
@@ -84,6 +85,11 @@ static void print_usage() {
         "  --image-attn TYPE     image attention kernel: auto (default: learned/tuned kernel or sage2++), flash, sage,\n"
         "                        sage1, sage2, sage2++, sage3, int8, sol, spark, off; failed kernels are remembered\n"
         "  --vae-tiling MODE     image VAE decode tiling: auto (default; on above 2.5 MP), on, off\n"
+        "  --image-opt MODE      image execution option: auto (default: tuned fastest within quality gate\n"
+        "                        12/255), balanced (same gate), quality (raw baseline), speed (gate 25/255)\n"
+        "  --image-linear TYPE   override sd-server --linear-type: raw | i8 (default: auto from tune)\n"
+        "  --image-cache-mode M  override sd-server step cache: spectrum, dbcache, cache-dit, taylorseer, easycache\n"
+        "  --image-cache-option S  sd-server cache_option string, e.g. warmup=2 or threshold=0.15,warmup=2\n"
         "  --text-backend MODE   serve: auto (default: select the best compatible engine from measurements/cache),\n"
         "                        nyala (built-in only), llama (always use llama-server.exe)\n"
         "  --llama-server PATH   llama-server.exe for the llama.cpp engine (default: runtime/llama/llama-server.exe,\n"
@@ -140,8 +146,11 @@ struct Options {
     std::string sd_dir = "runtime/sd";
     int image_idle_ttl = 300;
     std::string image_attn = "auto";  // auto = learned/tuned kernel or sage2++; or explicit kernel name
+    std::string image_opt = "auto";   // auto/balanced | quality | speed
+    std::string image_linear, image_cache_mode, image_cache_option;  // explicit execution overrides
     bool tune_image = false;          // tune --tune-image: benchmark image attention kernels
     std::string tune_attn;            // optional comma-separated candidate list for --tune-image
+    std::string tune_opt;             // --tune-opt off|a,b,... (default: all execution options)
     int vae_tiling = -1;                  // image VAE tiling: -1 auto, 0 off, 1 on
     std::string text_backend = "auto";   // serve: auto | nyala | llama
     std::string llama_server;            // serve: path to llama-server.exe for fallback
@@ -395,6 +404,34 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--tune-attn");
             if (!v) return false;
             o.tune_attn = v;
+        } else if (a == "--tune-opt") {
+            const char* v = need("--tune-opt");
+            if (!v) return false;
+            o.tune_opt = v;
+        } else if (a == "--image-opt") {
+            const char* v = need("--image-opt");
+            if (!v) return false;
+            if (strcmp(v, "auto") != 0 && strcmp(v, "balanced") != 0 && strcmp(v, "quality") != 0 && strcmp(v, "speed") != 0) {
+                NYALA_LOG("error: --image-opt takes auto, balanced, quality or speed");
+                return false;
+            }
+            o.image_opt = v;
+        } else if (a == "--image-linear") {
+            const char* v = need("--image-linear");
+            if (!v) return false;
+            if (strcmp(v, "raw") != 0 && strcmp(v, "i8") != 0 && strcmp(v, "auto") != 0) {
+                NYALA_LOG("error: --image-linear takes raw, i8 or auto");
+                return false;
+            }
+            o.image_linear = strcmp(v, "auto") == 0 ? "" : v;
+        } else if (a == "--image-cache-mode") {
+            const char* v = need("--image-cache-mode");
+            if (!v) return false;
+            o.image_cache_mode = (strcmp(v, "off") == 0 || strcmp(v, "none") == 0 || strcmp(v, "auto") == 0) ? "" : v;
+        } else if (a == "--image-cache-option") {
+            const char* v = need("--image-cache-option");
+            if (!v) return false;
+            o.image_cache_option = v;
         } else if (a == "--recipe") {
             const char* v = need("--recipe");
             if (!v) return false;
@@ -1132,6 +1169,21 @@ static int cmd_tune(Options& o) {
                 pos = comma + 1;
             }
         }
+        if (!o.tune_opt.empty()) {
+            if (o.tune_opt == "off" || o.tune_opt == "none") {
+                io.tune_opts = false;
+            } else if (o.tune_opt != "all") {
+                std::string list = o.tune_opt;
+                size_t pos = 0;
+                while (pos <= list.size()) {
+                    const size_t comma = list.find(',', pos);
+                    const std::string item = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    if (!item.empty()) io.opt_specs.push_back(item);
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            }
+        }
         return cmd_tune_image(io);
     }
     if (o.model.empty()) {
@@ -1313,6 +1365,10 @@ int main(int argc, char** argv) {
         io.ggml_dir = o.ggml_dir;
         io.device = o.device;
         io.threads = o.threads;
+        io.image_opt = o.image_opt;
+        io.linear = o.image_linear;
+        io.cache_mode = o.image_cache_mode;
+        io.cache_option = o.image_cache_option;
         return cmd_image(io);
     }
 
@@ -1346,6 +1402,10 @@ int main(int argc, char** argv) {
         so.sd_dir = o.sd_dir;
         so.image_idle_ttl = o.image_idle_ttl;
         so.image_attn = o.image_attn;
+        so.image_opt = o.image_opt;
+        so.image_linear = o.image_linear;
+        so.image_cache_mode = o.image_cache_mode;
+        so.image_cache_option = o.image_cache_option;
         so.plan = o.plan;
         so.text_backend = o.text_backend;
         so.llama_server = o.llama_server;

@@ -1336,3 +1336,79 @@ Re-run after the probe/margin change: `tests/smart_text.py` 11/11,
 `tests/product_api.py` 11/11, `tests/auto_plan.py` 9/9, `tests/auto_fit.py`
 15/15, `tests/fallback.py` 13/13 PASS. `tests/image_api.py` needs an external
 serve on port 8091 and was not re-run this round.
+
+### 16. Image execution options: linear i8 and step caches (issue #64)
+
+#### 16a. Exploration (sd-server flags and request cache fields)
+
+flux2-klein-4b, RTX 4060 Laptop 8 GB, prompt "a red fox walking through fresh
+snow at sunrise", euler, cfg 1.0. 1024x1024, 4 steps, seed 3, sage2++ (wall
+seconds, mean absolute RGB diff vs the raw baseline of the same server):
+
+| option | wall (s) | vs raw | mean diff /255 | PSNR (dB) |
+|---|---:|---:|---:|---:|
+| raw baseline | 7.25 | - | 0 | - |
+| `--linear-type i8` | 6.07 | -16% | 11.4 | 20.6 |
+| `spectrum` warmup=2 | 5.74 | -21% | 10.3 | 23.6 |
+| `linear_i8 + spectrum` warmup=2 | 4.57 | -37% | 14.2 | 20.2 |
+
+At 512x512, 4 steps, seed 3: raw 2.02 s; `spectrum` warmup=2 1.65 s (diff
+10.7/255); `dbcache` threshold=0.15,warmup=2 1.64 s (diff 10.3); `dbcache`
+threshold=0.5,warmup=1 1.31 s (diff 24.5); `linear_i8` 1.87 s vs its own raw
+baseline; `linear_i8+spectrum` 1.51 s (diff 14.7 vs raw). Earlier run with seed
+2: raw 6.67 s, linear i8 5.48 s (-18%, diff 7.16/255), spectrum warmup=2 5.64 s
+(diff 8.44), dbcache threshold=0.15,warmup=2 5.65 s (diff 7.62), dbcache
+threshold=0.5,warmup=1 4.63 s (diff 25.2). Pixel differences depend on the
+seed, but the ranking and the quality ordering were stable.
+
+Negative findings: step caches with their default options skipped 0 of 4 steps,
+including EasyCache even with threshold=1.0 (its default warmup is too high
+for a 4-step model here); cache-dit and taylorseer defaults reused nothing;
+`ucache` is unsupported for DiT; a cache needs `warmup=2` (or warmup=1 with a
+higher threshold) to reuse a step in a 4-step generation. `--conv-direct on`,
+`--segmented-compute off` and `--batched-cfg off` measured within noise (diff
+0; no speedup). The quality difference of the useful options is real (PSNR
+about 20-24 dB), so the gate matters and `--image-opt quality` keeps exact raw
+pixels.
+
+#### 16b. Tune, selection and fallback
+
+`nyala tune --tune-image --recipe flux2-klein-4b --tune-attn flash --tune-opt
+linear_i8,spectrum` ran the attention probe, then measured baseline,
+`spectrum` and `linear_i8` at 512x512 4 steps with two timed runs per option
+and WIC-decoded pixel diffs. Runs: baseline 1.94-2.10 s (diff 0), `spectrum`
+1.68-1.71 s (diff 9.1-9.2), `linear_i8` 1.70-1.81 s (diff 8.4-8.6), except one
+run disturbed by external load (baseline 5.5 s, spectrum 10.2 s) where the
+auto choice still followed the measured times. Both `spectrum` and
+`linear_i8` passed the 12/255 gate; `auto_opt` matched the faster one. In 
+separate runs `--image-opt auto` selected `spectrum` (raw server, cache fields
+in payload) and `linear_i8` (sd-server restarted with `--linear-type i8`),
+both returning HTTP 200 images; `/v1/system.image_selection` and the log
+`[image] execution: <name> (source=tuned)` matched the stored measurements.
+`--image-opt quality` forced baseline/raw, explicit `--image-linear i8
+--image-cache-mode spectrum --image-cache-option warmup=2` produced an image
+with source `user` and the option in the sd-server command/payload. Injecting
+a bogus cache mode as the fastest tuned option: the first request returned an
+image after one retry (`bogus_cache` added to `opt_failed`, selection source
+`fallback`), the warning was logged, and the failed option was saved in the
+store.
+
+#### 16c. Negative finding: llama-server MoE expert cache
+
+llama-server on Qwen3-30B-A3B Q4_K_M (`-c 1024 -t 6 -ngl 99 -ncmoe 34 -fa on
+-b 256`): best samples ~57.6/33.2 tok/s prefill/decode plain. `--moe-cache-mib
+auto` logs a warning that the tensor placement is unsupported ("not using a MoE
+cache") and measured 59.1/35.4; `--moe-cache-mib 1024` fails context init
+("MoE cache is too small") and the server still served without cache;
+`--fit on --moe-cache-mib auto` also did not use the cache. So MoE expert
+caching is not usable with `-ncmoe` in this llama-server bundle and was not
+integrated.
+
+#### 16d. Tests
+
+`tests/image_opt.py` 9/9 PASS (about 2 min; temp models root with junction to
+`models/sd`): unknown --tune-opt rejection, tune measurement and pixel diff,
+quality-gate choice, store entry, serve auto selection (both linear i8 and
+spectrum observed across runs), quality level, explicit overrides, runtime
+fallback and persistence of `opt_failed`. `tests/smart_image.py` 7/7 PASS
+after passing `--tune-opt off` for its attention-only run (about 1 min 50 s).

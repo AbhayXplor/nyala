@@ -58,6 +58,7 @@ What Nyala chooses automatically:
 | Text workload | `auto` = `chat` (decode-heavy); `long` favors prefill, `even` balances both | `--workload auto\|chat\|long\|even` |
 | Text failure recovery | Restart llama.cpp, else switch to the built-in engine; retry the request; quarantine an engine after repeated failures | `nyala tune`, experience store |
 | Image attention | `auto`: tuned best kernel from the experience store, else `sage2++`; failed kernels are remembered and skipped; one-time fallback to the backend default if a kernel fails | `--image-attn TYPE`, `nyala tune --tune-image` |
+| Image execution | `auto`/`balanced`: fastest tuned option inside the quality gate (mean abs pixel diff <= 12/255) from sd-server linear i8 and step-cache modes; `quality` = raw baseline; `speed` = gate 25/255; failed options are remembered and the request retries the raw baseline | `--image-opt MODE`, `--image-linear`, `--image-cache-mode`, `--image-cache-option`, `nyala tune --tune-image [--tune-opt off\|LIST]` |
 | Image VAE memory | Tiling auto-enabled above 2.5 MP; the threshold is lowered when a tiling retry was needed; retry with tiling on allocation failure | `--vae-tiling auto\|on\|off`, `"vae_tiling"` |
 | Image VRAM | Weights unloaded after 300 s idle so text keeps the GPU | `--image-idle-ttl SEC` |
 
@@ -246,7 +247,10 @@ Options:
 | `--sd-dir DIR` | directory with `sd-server.exe` for image generation (default `runtime/sd`) |
 | `--image-idle-ttl SEC` | `serve`: unload image weights from VRAM/RAM after `SEC` idle seconds (default 300; `<=0` never); the next image request reloads (~2 s) |
 | `--image-attn TYPE` | image attention kernel: `auto` (default: tuned/learned kernel or `sage2++`), `flash`, `sage`, `sage1`, `sage2`, `sage2++`, `sage3`, `int8`, `sol`, `spark`, `off`; failed kernels are remembered; falls back to `auto` once if the kernel fails |
-| `--tune-image`, `--tune-attn LIST` | `tune --tune-image [--recipe RECIPE] [--tune-attn a,b,...]`: benchmark image attention kernels (256x256, 1 step), save the fastest working kernel and the failed kernels |
+| `--tune-image`, `--tune-attn LIST`, `--tune-opt LIST` | `tune --tune-image [--recipe RECIPE] [--tune-attn a,b,...] [--tune-opt off\|all\|a,b,...]`: benchmark image attention kernels (256x256, 1 step), then execution options at 512x512 4 steps against the raw baseline with mean pixel diff (WIC decode); saves kernel scores, option timings/diffs, failed kernels/options and the auto choice |
+| `--image-opt MODE` | image execution option: `auto`/`balanced` (default: tuned fastest option with mean abs pixel diff <= 12/255), `quality` (raw baseline), `speed` (gate 25/255) |
+| `--image-linear TYPE` | override sd-server `--linear-type`: `raw` or `i8` (default: auto from tune); an explicit override bypasses the quality gate |
+| `--image-cache-mode M`, `--image-cache-option S` | override sd-server step cache per request: `spectrum`, `dbcache`, `cache-dit`, `taylorseer`, `easycache`; option string e.g. `warmup=2` or `threshold=0.15,warmup=2` |
 | `--vae-tiling MODE` | image VAE decode tiling: `auto` (default; on above 2.5 MP), `on`, `off`; also `"vae_tiling"` per HTTP request |
 | `--recipe NAME` | image recipe for `image` (alias for `-m`) |
 | `-o, --output PATH`, `--width W`, `--height H`, `--steps N`, `--cfg-scale F`, `--negative TEXT` | `image` output and sampling options |

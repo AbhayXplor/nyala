@@ -16,6 +16,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <objbase.h>
+#include <wincodec.h>
+#include <shlwapi.h>
 #endif
 
 namespace nyala {
@@ -211,11 +214,134 @@ bool base64_decode(const std::string& text, std::string& out) {
     } else if (n == 3) {
         out += (char) ((vals[0] << 2) | (vals[1] >> 4));
         out += (char) (((vals[1] & 15) << 4) | (vals[2] >> 2));
-    } else if (n == 1) {
+        } else if (n == 1) {
         return false;
     }
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Execution options: sd-server --linear-type and step-cache modes.
+// ---------------------------------------------------------------------------
+struct OptSpec {
+    const char* name;
+    const char* linear;        // "" or "i8"
+    const char* cache_mode;    // "" or sd-server cache mode
+    const char* cache_option;  // sd-server cache option string
+};
+
+static std::vector<OptSpec> all_image_opt_specs() {
+    return {
+        {"linear_i8", "i8", "", ""},
+        {"spectrum", "", "spectrum", "warmup=2"},
+        {"dbcache", "", "dbcache", "threshold=0.15,warmup=2"},
+        {"dbcache_fast", "", "dbcache", "threshold=0.5,warmup=1"},
+        {"linear_i8+spectrum", "i8", "spectrum", "warmup=2"},
+        {"linear_i8+dbcache", "i8", "dbcache", "threshold=0.15,warmup=2"},
+        {"linear_i8+dbcache_fast", "i8", "dbcache", "threshold=0.5,warmup=1"},
+    };
+}
+
+std::string image_opt_specs_help() {
+    std::string out;
+    for (const auto& sp : all_image_opt_specs()) {
+        if (!out.empty()) out += ", ";
+        out += sp.name;
+    }
+    return out;
+}
+
+static bool opt_is_baseline(const ImageOptScore& s) { return s.linear.empty() && s.cache_mode.empty(); }
+
+static const ImageOptScore* pick_image_opt(const std::vector<ImageOptScore>& opts, const std::vector<std::string>& failed, double gate) {
+    const ImageOptScore* best = nullptr;
+    for (const auto& sc : opts) {
+        if (!sc.ok) continue;
+        if (std::find(failed.begin(), failed.end(), sc.name) != failed.end()) continue;
+        if (!opt_is_baseline(sc) && sc.diff > gate) continue;
+        if (!best || sc.ms < best->ms) best = &sc;
+    }
+    return best;
+}
+
+#ifdef _WIN32
+// Built-in PNG decode through Windows WIC (no vendored decoder). Used only by
+// tune to measure the pixel difference of an execution option vs the baseline.
+struct RgbImage {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+};
+
+static bool decode_image_rgba(const std::string& bytes, RgbImage& out, std::string& err) {
+    static const bool com_init = []() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        return true;
+    }();
+    (void) com_init;
+    if (bytes.empty()) {
+        err = "empty image data";
+        return false;
+    }
+    IWICImagingFactory* fac = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+    if (FAILED(hr) || !fac) {
+        err = "WIC factory unavailable";
+        return false;
+    }
+    IWICBitmapDecoder* dec = nullptr;
+    IStream* stm = SHCreateMemStream((const BYTE*) bytes.data(), (UINT) bytes.size());
+    hr = stm ? fac->CreateDecoderFromStream(stm, nullptr, WICDecodeMetadataCacheOnDemand, &dec) : E_FAIL;
+    if (FAILED(hr) || !dec) {
+        err = "cannot decode PNG";
+        if (stm) stm->Release();
+        fac->Release();
+        return false;
+    }
+    IWICBitmapFrameDecode* fr = nullptr;
+    hr = dec->GetFrame(0, &fr);
+    UINT w = 0, h = 0;
+    if (SUCCEEDED(hr) && fr) hr = fr->GetSize(&w, &h);
+    IWICFormatConverter* conv = nullptr;
+    if (SUCCEEDED(hr)) hr = fac->CreateFormatConverter(&conv);
+    if (SUCCEEDED(hr) && conv)
+        hr = conv->Initialize(fr, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    RgbImage img;
+    if (SUCCEEDED(hr) && w > 0 && h > 0) {
+        img.w = (int) w;
+        img.h = (int) h;
+        img.rgba.resize((size_t) w * h * 4);
+        hr = conv->CopyPixels(nullptr, w * 4, (UINT) img.rgba.size(), img.rgba.data());
+    } else {
+        hr = E_FAIL;
+    }
+    if (conv) conv->Release();
+    if (fr) fr->Release();
+    dec->Release();
+    stm->Release();
+    fac->Release();
+    if (FAILED(hr)) {
+        err = "PNG decode failed";
+        return false;
+    }
+    out = std::move(img);
+    return true;
+}
+
+// Mean absolute RGB difference (0..255). Returns -1 when sizes differ.
+static double mean_abs_diff_rgb(const RgbImage& a, const RgbImage& b) {
+    if (a.w <= 0 || a.h <= 0 || a.w != b.w || a.h != b.h) return -1.0;
+    const size_t n = (size_t) a.w * (size_t) a.h;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* pa = &a.rgba[i * 4];
+        const uint8_t* pb = &b.rgba[i * 4];
+        sum += std::abs((int) pa[0] - (int) pb[0]) + std::abs((int) pa[1] - (int) pb[1]) + std::abs((int) pa[2] - (int) pb[2]);
+    }
+    return sum / (double) (n * 3);
+}
+#endif
+
+
 
 // ---------------------------------------------------------------------------
 // Small HTTP/1.1 client (localhost only; one request per connection)
@@ -464,6 +590,8 @@ static bool attn_failed(const std::vector<std::string>& failed, const std::strin
     return false;
 }
 
+static void resolve_image_opt(ImageManager& m, const std::string& recipe, ImageSelection& s);
+
 static void image_note_failed_attn(ImageManager& m, const std::string& recipe, const std::string& kernel, const std::string& why) {
     if (is_auto_attn(kernel) || kernel.empty()) return;
     if (!attn_failed(m.exp.failed_attn, kernel)) m.exp.failed_attn.push_back(kernel);
@@ -586,6 +714,7 @@ static void resolve_image_selection(ImageManager& m, const std::string& recipe) 
     s.active = active;
     s.source = source;
     s.reason = why;
+    resolve_image_opt(m, recipe, s);
     set_image_selection(m, s);
     m.selection = s;
     m.attn_resolved = active;
@@ -593,6 +722,91 @@ static void resolve_image_selection(ImageManager& m, const std::string& recipe) 
         m.attn_source = source;
         m.attn_reason = why;
         NYALA_LOG("[image] attention: %s (source=%s): %s", active.c_str(), source.c_str(), why.c_str());
+    }
+}
+
+// Choose a quality-gated execution option (linear type and/or step cache) from
+// the tuned measurements, or apply explicit user overrides. Also restarts a
+// running local sd-server when the startup --linear-type flag changes.
+static void resolve_image_opt(ImageManager& m, const std::string& recipe, ImageSelection& s) {
+    (void) recipe;
+    s.opt_level = m.image_opt.empty() ? "auto" : m.image_opt;
+    std::string name = "baseline", source = "baseline", linear, cmode, copt, why;
+    double diff = 0.0, ms = 0.0;
+    const bool has_user = !m.linear_override.empty() || !m.cache_mode_override.empty() || !m.cache_option_override.empty();
+    const char* ext = getenv("NYALA_SD_URL");
+    const bool external = ext && *ext;
+    const std::string level = s.opt_level;
+    if (m.opt_fallback) {
+        source = "fallback";
+        why = "optimized execution option failed earlier; using raw baseline";
+    } else if (has_user) {
+        linear = m.linear_override == "raw" ? "" : m.linear_override;
+        cmode = m.cache_mode_override;
+        copt = m.cache_option_override;
+        name = "user";
+        source = "user";
+        why = "explicit --image-linear/--image-cache-mode";
+    } else {
+        const double gate = level == "speed" ? 25.0 : 12.0;
+        const bool allow = m.exp.opt_tuned && !m.exp.opts.empty() && level != "quality" && level != "raw" && level != "off";
+        if (allow) {
+            const ImageOptScore* best = pick_image_opt(m.exp.opts, m.exp.opt_failed, gate);
+            if (best && !opt_is_baseline(*best)) {
+                name = best->name;
+                linear = best->linear;
+                cmode = best->cache_mode;
+                copt = best->cache_option;
+                diff = best->diff;
+                ms = best->ms;
+                source = "tuned";
+                char wb[160];
+                snprintf(wb, sizeof(wb), "tuned fastest option within quality gate %.0f/255 (mean pixel diff %.1f)", gate, diff);
+                why = wb;
+            } else if (level == "quality") {
+                why = "quality level uses the raw baseline";
+            } else if (!m.exp.opt_tuned) {
+                why = "no tuned execution options; raw baseline";
+            } else {
+                why = "raw baseline is fastest option inside the quality gate";
+            }
+        } else if (level == "quality" || level == "raw" || level == "off") {
+            why = "quality level uses the raw baseline";
+        } else {
+            why = "no tuned execution options; raw baseline";
+        }
+    }
+    m.opt_name = name;
+    m.opt_source = source;
+    m.opt_linear = linear;
+    m.opt_cache_mode = cmode;
+    m.opt_cache_option = copt;
+    m.opt_diff = diff;
+    m.opt_ms = ms;
+    s.opt_name = name;
+    s.opt_source = source;
+    s.linear = linear.empty() ? "raw" : linear;
+    s.cache_mode = cmode;
+    s.cache_option = copt;
+    s.opt_diff = diff;
+    s.opt_ms = ms;
+    s.opt_failed = m.exp.opt_failed;
+    const std::string sig = name + "|" + linear + "|" + cmode + "|" + copt + "|" + source;
+    if (m.opt_logged != sig) {
+        m.opt_logged = sig;
+        std::string line = "[image] execution: " + name + " (source=" + source + "): linear=" + (linear.empty() ? "raw" : linear) + " cache=" +
+                           (cmode.empty() ? "off" : cmode + (copt.empty() ? "" : "(" + copt + ")")) + ", quality diff=";
+        char nb[160];
+        snprintf(nb, sizeof(nb), "%.1f/255, %s, %s", diff, ms > 0 ? (std::to_string((long long) (ms + 0.5)) + " ms").c_str() : "not timed", why.c_str());
+        line += nb;
+        NYALA_LOG("%s", line.c_str());
+    }
+    if (!external && linear != m.linear_active) {
+        if (m.port > 0 || m.proc) {
+            NYALA_LOG("[image] restarting sd-server to apply --linear-type %s", linear.empty() ? "raw" : linear.c_str());
+            image_server_stop(m);
+        }
+        m.linear_active = linear;
     }
 }
 
@@ -716,6 +930,7 @@ bool image_server_ensure(ImageManager& m, std::string& err) {
                       quote_arg(outdir) + " --max-pending-jobs 8";
     if (m.idle_ttl > 0) cmd += " --weight-residency-ttl " + std::to_string(m.idle_ttl);
     if (!is_auto_attn(m.attn_resolved)) cmd += " --attn-type " + quote_arg(m.attn_resolved);
+    if (!m.linear_active.empty() && m.linear_active != "raw" && m.linear_active != "auto") cmd += " --linear-type " + quote_arg(m.linear_active);
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -798,7 +1013,7 @@ static std::string recipe_for_request(const std::string& id, const std::string& 
     return "";
 }
 
-static std::string build_payload(const Recipe& r, const ImageRequest& req, bool vae_tiling) {
+static std::string build_payload(const Recipe& r, const ImageRequest& req, bool vae_tiling, const std::string& cache_mode, const std::string& cache_option) {
     const int width = req.width > 0 ? req.width : r.width;
     const int height = req.height > 0 ? req.height : r.height;
     const int steps = req.steps > 0 ? req.steps : r.steps;
@@ -851,8 +1066,57 @@ static std::string build_payload(const Recipe& r, const ImageRequest& req, bool 
         j += "]";
     }
     if (vae_tiling) j += ",\"vae_tiling_params\":{\"enabled\":true}";
+    if (!cache_mode.empty()) j += ",\"cache_mode\":\"" + jq_escape(cache_mode) + "\"";
+    if (!cache_option.empty()) j += ",\"cache_option\":\"" + jq_escape(cache_option) + "\"";
     j += ",\"output_format\":\"" + jq_escape(req.output_format.empty() ? "png" : req.output_format) + "\",\"preview\":\"none\"}";
     return j;
+}
+
+static bool opt_is_active(const ImageManager& m) {
+    if (m.opt_fallback) return false;
+    if (m.opt_name.empty() || m.opt_name == "baseline") return false;
+    return !m.opt_linear.empty() || !m.opt_cache_mode.empty();
+}
+
+static void image_note_opt_failed(ImageManager& m, const std::string& recipe, const std::string& why) {
+    const std::string failed_name = m.opt_name;
+    if (m.opt_source == "tuned" && !failed_name.empty() && failed_name != "baseline") {
+        if (std::find(m.exp.opt_failed.begin(), m.exp.opt_failed.end(), failed_name) == m.exp.opt_failed.end()) m.exp.opt_failed.push_back(failed_name);
+        if (!m.exp_key.empty()) {
+            m.exp.found = true;
+            m.exp.recipe = recipe;
+            m.exp.hw = m.hw;
+            experience_image_save(m.models_dir, m.exp_key, recipe, m.hw, m.exp);
+        }
+    }
+    m.opt_fallback = true;
+    m.opt_name = "baseline";
+    m.opt_source = "fallback";
+    m.opt_linear.clear();
+    m.opt_cache_mode.clear();
+    m.opt_cache_option.clear();
+    m.opt_diff = 0.0;
+    m.opt_ms = 0.0;
+    const char* ext = getenv("NYALA_SD_URL");
+    const bool external = ext && *ext;
+    if (!external) {
+        if (!m.linear_active.empty()) image_server_stop(m);
+        m.linear_active.clear();
+    }
+    ImageSelection s = image_selection_get(m);
+    s.opt_source = "fallback";
+    s.opt_name = "baseline";
+    s.linear = "raw";
+    s.cache_mode.clear();
+    s.cache_option.clear();
+    s.opt_diff = 0.0;
+    s.opt_ms = 0.0;
+    s.opt_failed = m.exp.opt_failed;
+    s.reason += (s.reason.empty() ? "" : "; ") + std::string("execution option '") + failed_name + "' failed; using raw baseline (" + why.substr(0, 120) + ")";
+    set_image_selection(m, s);
+    m.selection = s;
+    m.opt_logged = "baseline|||fallback";
+    NYALA_LOG("[image] execution: baseline (source=fallback): linear=raw cache=off, quality diff=0.0/255, option '%s' disabled for this hardware", failed_name.c_str());
 }
 
 static void classify_image_error(const std::string& msg, bool& attn, bool& mem) {
@@ -881,13 +1145,23 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
     bool tile = req.vae_tiling > 0 || (req.vae_tiling < 0 && (double) px > over_px);
     long long learn_px = 0;
     bool tile_logged = false;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        if (!image_server_ensure(m, err)) return false;
+    bool opt_retry_done = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!image_server_ensure(m, err)) {
+            if (!m.tune_mode && opt_is_active(m) && !opt_retry_done) {
+                opt_retry_done = true;
+                NYALA_LOG("warn: image execution option '%s' could not start, retrying with raw baseline: %s", m.opt_name.c_str(), err.c_str());
+                image_note_opt_failed(m, r->id, err);
+                err.clear();
+                continue;
+            }
+            return false;
+        }
         if (tile && !tile_logged) {
             tile_logged = true;
             NYALA_LOG("[image] VAE tiling on for %dx%d (%s)", rw, rh, req.vae_tiling > 0 ? "requested" : "auto");
         }
-        const std::string payload = build_payload(*r, req, tile);
+        const std::string payload = build_payload(*r, req, tile, m.opt_cache_mode, m.opt_cache_option);
         const double t0 = now_ms();
         bool attn_err = false, mem_err = false, lost = false;
         HttpResp resp = http_call(http_base(m), "POST", "/sdcpp/v1/img_gen", payload, "application/json", 120);
@@ -962,6 +1236,13 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
             err.clear();
             continue;
         }
+        if (opt_is_active(m) && !opt_retry_done) {
+            opt_retry_done = true;
+            NYALA_LOG("warn: image execution option '%s' failed, retrying with raw baseline: %s", m.opt_name.c_str(), err.c_str());
+            image_note_opt_failed(m, r->id, err);
+            err.clear();
+            continue;
+        }
         return false;
     }
     return false;
@@ -1005,6 +1286,10 @@ int cmd_image(const ImageCliOptions& o) {
     m.ggml_dir = o.ggml_dir;
     m.device = o.device;
     m.threads = o.threads;
+    m.image_opt = o.image_opt;
+    m.linear_override = o.linear;
+    m.cache_mode_override = o.cache_mode;
+    m.cache_option_override = o.cache_option;
     ImageRequest req;
     req.recipe = o.recipe;
     req.prompt = o.prompt;
@@ -1100,6 +1385,20 @@ int cmd_tune_image(const ImageTuneOptions& o) {
     if (find_sd_server_path(o.sd_dir).empty()) {
         NYALA_LOG("error: sd-server.exe not found at %s (see docs/IMAGE.md)", o.sd_dir.c_str());
         return 1;
+    }
+    if (o.tune_opts) {
+        for (const auto& want : o.opt_specs) {
+            bool known = false;
+            for (const auto& sp : all_image_opt_specs())
+                if (want == sp.name) {
+                    known = true;
+                    break;
+                }
+            if (!known) {
+                NYALA_LOG("error: unknown --tune-opt option '%s' (known: %s)", want.c_str(), image_opt_specs_help().c_str());
+                return 2;
+            }
+        }
     }
     std::vector<std::string> cands = o.candidates.empty() ? default_image_attn_candidates() : o.candidates;
     const int th = o.threads > 0 ? o.threads : 6;
@@ -1201,6 +1500,159 @@ int cmd_tune_image(const ImageTuneOptions& o) {
         exp.attn.clear();
         exp.reason = "tune: no attention kernel succeeded";
     }
+    // Execution-option tuning: compare sd-server --linear-type and step-cache
+    // settings with the raw baseline at 512x512 4 steps. Both timed runs keep
+    // the faster one; run 0 is decoded with WIC and compared to the baseline
+    // image (mean absolute RGB difference, 0..255).
+    if (o.tune_opts && !best.empty()) {
+        std::vector<OptSpec> specs;
+        if (o.opt_specs.empty()) {
+            specs = all_image_opt_specs();
+        } else {
+            for (const auto& want : o.opt_specs)
+                for (const auto& sp : all_image_opt_specs())
+                    if (want == sp.name) {
+                        specs.push_back(sp);
+                        break;
+                    }
+        }
+        const int OW = 512, OH = 512, OSTEPS = 4, OSEED = 7;
+        const char* OP = "a red fox walking through fresh snow at sunrise";
+        std::vector<ImageOptScore> oscores;
+#ifdef _WIN32
+        RgbImage base_img;
+        bool have_base = false;
+        auto run_group = [&](const std::string& linear, const std::vector<const OptSpec*>& group, bool add_base) {
+            ImageManager m;
+            m.models_dir = o.models_dir;
+            m.sd_dir = o.sd_dir;
+            m.ggml_dir = o.ggml_dir;
+            m.device = o.device;
+            m.threads = th;
+            m.attn = best;
+            m.attn_resolved = is_auto_attn(best) ? "auto" : best;
+            m.tune_mode = true;
+            m.linear_active = linear;
+            m.opt_linear = linear;
+            ImageRequest warm;
+            warm.recipe = r->id;
+            warm.prompt = "a red fox";
+            warm.width = 128;
+            warm.height = 128;
+            warm.steps = 1;
+            warm.seed = 1;
+            warm.vae_tiling = 0;
+            ImageJob wj;
+            std::string werr;
+            const bool warm_ok = image_generate(m, warm, wj, werr);
+            std::vector<ImageOptScore> local;
+            if (add_base) {
+                ImageOptScore b;
+                b.name = "baseline";
+                local.push_back(b);
+            }
+            for (const OptSpec* sp : group) {
+                ImageOptScore sc;
+                sc.name = sp->name;
+                sc.linear = sp->linear;
+                sc.cache_mode = sp->cache_mode;
+                sc.cache_option = sp->cache_option;
+                local.push_back(sc);
+            }
+            for (auto& sc : local) {
+                if (!warm_ok) {
+                    sc.ok = false;
+                    sc.error = ("warmup failed: " + werr).substr(0, 200);
+                    continue;
+                }
+                m.opt_name = sc.name;
+                m.opt_linear = linear;
+                m.linear_active = linear;
+                m.opt_cache_mode = sc.cache_mode;
+                m.opt_cache_option = sc.cache_option;
+                double best_run = 0.0;
+                bool all_ok = true, got = false;
+                std::string terr;
+                RgbImage img;
+                for (int run = 0; run < 2; ++run) {
+                    ImageRequest t;
+                    t.recipe = r->id;
+                    t.prompt = OP;
+                    t.width = OW;
+                    t.height = OH;
+                    t.steps = OSTEPS;
+                    t.seed = OSEED + run;
+                    t.vae_tiling = 0;
+                    ImageJob tj;
+                    const double t0 = now_ms();
+                    if (!image_generate(m, t, tj, terr)) {
+                        all_ok = false;
+                        break;
+                    }
+                    if (tj.images_b64.empty()) {
+                        all_ok = false;
+                        terr = "no image returned";
+                        break;
+                    }
+                    const double ms = tj.elapsed_ms > 0.0 ? tj.elapsed_ms : (now_ms() - t0);
+                    if (run == 0 || ms < best_run) best_run = ms;
+                    if (run == 0) {
+                        const std::string& b64 = tj.images_b64[0];
+                        const size_t comma = b64.find("base64,");
+                        std::string raw, derr;
+                        if (!base64_decode(comma == std::string::npos ? b64 : b64.substr(comma + 7), raw) || !decode_image_rgba(raw, img, derr)) {
+                            all_ok = false;
+                            terr = derr.empty() ? "cannot decode output PNG" : derr;
+                            break;
+                        }
+                        got = true;
+                    }
+                }
+                if (!all_ok || !got) {
+                    sc.ok = false;
+                    sc.error = (terr.empty() ? std::string("option failed") : terr).substr(0, 200);
+                } else if (sc.name == "baseline" && !have_base) {
+                    base_img = img;
+                    have_base = true;
+                    sc.ms = best_run;
+                    sc.diff = 0.0;
+                    sc.ok = true;
+                } else if (!have_base) {
+                    sc.ok = false;
+                    sc.error = "baseline image unavailable";
+                } else {
+                    const double d = mean_abs_diff_rgb(img, base_img);
+                    if (d < 0.0) {
+                        sc.ok = false;
+                        sc.error = "image size mismatch";
+                    } else {
+                        sc.ms = best_run;
+                        sc.diff = d;
+                        sc.ok = true;
+                    }
+                }
+                if (sc.ok) NYALA_LOG("[tune] image opt %-22s %lld ms, diff %.2f/255", sc.name.c_str(), (long long) (sc.ms + 0.5), sc.diff);
+                else NYALA_LOG("[tune] image opt %-22s failed: %s", sc.name.c_str(), sc.error.c_str());
+            }
+            image_server_stop(m);
+            for (auto& sc : local) oscores.push_back(sc);
+        };
+        std::vector<const OptSpec*> raw_group, i8_group;
+        for (const auto& sp : specs) {
+            if (std::string(sp.linear) == "i8") i8_group.push_back(&sp);
+            else raw_group.push_back(&sp);
+        }
+        run_group("", raw_group, true);
+        if (!i8_group.empty()) run_group("i8", i8_group, false);
+        if (!oscores.empty()) {
+            exp.opt_tuned = true;
+            exp.opts = oscores;
+            exp.opt_failed.clear();
+            for (const auto& sc : oscores)
+                if (!sc.ok && sc.name != "baseline") exp.opt_failed.push_back(sc.name);
+        }
+#endif
+    }
     bool saved = false;
     if (!best.empty()) saved = experience_image_save(o.models_dir, key, r->id, hw, exp);
     if (o.json) {
@@ -1221,7 +1673,24 @@ int cmd_tune_image(const ImageTuneOptions& o) {
             snprintf(msb, sizeof(msb), "%.2f", scores[i].ms);
             j += "{\"attn\":\"" + jq_escape(scores[i].attn) + "\",\"ok\":" + (scores[i].ok ? "true" : "false") + ",\"ms\":" + msb + ",\"error\":\"" + jq_escape(scores[i].error) + "\"}";
         }
-        j += "]}";
+        j += "],\"opt_tuned\":" + std::string(exp.opt_tuned ? "true" : "false") + ",\"options\":[";
+        for (size_t i = 0; i < exp.opts.size(); ++i) {
+            if (i) j += ",";
+            char msb[64], db[64];
+            snprintf(msb, sizeof(msb), "%.2f", exp.opts[i].ms);
+            snprintf(db, sizeof(db), "%.2f", exp.opts[i].diff);
+            j += "{\"name\":\"" + jq_escape(exp.opts[i].name) + "\",\"linear\":\"" + jq_escape(exp.opts[i].linear) + "\",\"cache_mode\":\"" + jq_escape(exp.opts[i].cache_mode) +
+                 "\",\"cache_option\":\"" + jq_escape(exp.opts[i].cache_option) + "\",\"ok\":" + (exp.opts[i].ok ? "true" : "false") + ",\"ms\":" + msb + ",\"diff\":" + db + ",\"error\":\"" +
+                 jq_escape(exp.opts[i].error) + "\"}";
+        }
+        j += "],\"opt_failed\":[";
+        for (size_t i = 0; i < exp.opt_failed.size(); ++i) {
+            if (i) j += ",";
+            j += "\"" + jq_escape(exp.opt_failed[i]) + "\"";
+        }
+        const ImageOptScore* ab = pick_image_opt(exp.opts, exp.opt_failed, 12.0);
+        const std::string auto_opt = (ab && !opt_is_baseline(*ab)) ? ab->name : "baseline";
+        j += "],\"auto_opt\":\"" + jq_escape(auto_opt) + "\"}";
         printf("%s\n", j.c_str());
     } else {
         printf("Nyala tune image (recipe=%s, 256x256 1 step)\n", r->id);
@@ -1235,6 +1704,16 @@ int cmd_tune_image(const ImageTuneOptions& o) {
             printf("  failed  ");
             for (size_t i = 0; i < exp.failed_attn.size(); ++i) printf("%s%s", i ? ", " : "", exp.failed_attn[i].c_str());
             printf("\n");
+        }
+        if (exp.opt_tuned) {
+            printf("  options (512x512 4 steps vs raw baseline)\n");
+            for (const auto& sc : exp.opts) {
+                if (sc.ok) printf("    %-22s %5lld ms  diff %5.2f/255  linear=%s cache=%s%s\n", sc.name.c_str(), (long long) (sc.ms + 0.5), sc.diff, sc.linear.empty() ? "raw" : sc.linear.c_str(),
+                                 sc.cache_mode.empty() ? "off" : sc.cache_mode.c_str(), sc.cache_option.empty() ? "" : ("(" + sc.cache_option + ")").c_str());
+                else printf("    %-22s failed: %s\n", sc.name.c_str(), sc.error.c_str());
+            }
+            const ImageOptScore* ab = pick_image_opt(exp.opts, exp.opt_failed, 12.0);
+            printf("  auto opt %s\n", (ab && !opt_is_baseline(*ab)) ? ab->name.c_str() : "baseline");
         }
         if (saved) printf("  saved    %s\n", experience_path_of(o.models_dir).c_str());
     }
