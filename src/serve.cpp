@@ -640,27 +640,6 @@ static Reply handle_image(ServeState& S, const std::string& path, const std::str
 // architecture or load failure). Nyala keeps the API, UI, image routes and
 // model store; text requests are proxied to the local llama-server.
 // ---------------------------------------------------------------------------
-static bool local_file_exists(const std::string& p) {
-    FILE* f = fopen(p.c_str(), "rb");
-    if (f) {
-        fclose(f);
-        return true;
-    }
-    return false;
-}
-
-static std::string qarg(const std::string& s) {
-    std::string out = "\"";
-    for (char c : s) {
-        if (c == '"') out += "\\\"";
-        else out += c;
-    }
-    out += "\"";
-    return out;
-}
-
-static std::string find_llama_server(const ServeOptions& o) { return find_llama_server_path(o.ggml_dir, o.llama_server); }
-
 static int fallback_free_port() {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return 0;

@@ -9,7 +9,7 @@ static const char kNyalaUiHtml[] = R"NYALA_UI(<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nyala</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231f6f5c'/%3E%3Cpath d='M8 23V9h4l8 10V9h4v14h-4L12 13v10z' fill='white'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E%3Crect%20width='64'%20height='64'%20rx='14'%20fill='%23143A2E'/%3E%3Cpath%20d='M25%2029C20%2024%2017%2017%2018%2011%2018%208%2020%206%2023%204c-1%203-1%206%200%2010%201%205%203%209%206%2013z'%20fill='%23F3BC57'/%3E%3Cpath%20d='M39%2029c5-5%208-12%207-18%200-3-2-5-5-7%201%203%201%206%200%2010-1%205-3%209-6%2013z'%20fill='%23F3BC57'/%3E%3Cpath%20d='M26%2031c-5-2-10-2-15%203%204%203%2010%204%2014%202zM38%2031c5-2%2010-2%2015%203-4%203-10%204-14%202z'%20fill='%23E8A93A'/%3E%3Cpath%20d='M32%2027c-4%200-7%202-8%205-1%203%200%207%202%209%201%202%203%203%203%206l1%204c1%202%203%202%204%200l1-4c0-3%202-4%203-6%202-2%203-6%202-9-1-3-4-5-8-5z'%20fill='%23E8A93A'/%3E%3Cpath%20d='M32%2028l1.5%2011-.5%209-1%202-1-2-.5-9z'%20fill='%23F5F1E6'/%3E%3Ccircle%20cx='28'%20cy='36'%20r='1.4'%20fill='%23143A2E'/%3E%3Ccircle%20cx='36'%20cy='36'%20r='1.4'%20fill='%23143A2E'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f7f5;--card:#fff;--ink:#1c2320;--muted:#62706a;--line:#dfe4e1;--accent:#1f6f5c;--accent-ink:#fff;--soft:#edf4f1;--err:#b42318;--radius:12px}
 @media (prefers-color-scheme:dark){:root{--bg:#121715;--card:#1a211e;--ink:#e8eeeb;--muted:#95a49e;--line:#2c3733;--accent:#3aa88b;--accent-ink:#08120f;--soft:#1f2c27;--err:#f97066}}
@@ -18,7 +18,7 @@ html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;display:flex;flex-direction:column}
 header{display:flex;align-items:center;gap:16px;padding:10px 20px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
 .brand{font-weight:700;font-size:18px;letter-spacing:-.2px;display:flex;align-items:center;gap:8px}
-.brand .dot{width:10px;height:10px;border-radius:50%;background:var(--accent)}
+.brand .logo{width:28px;height:28px;border-radius:7px;flex:0 0 auto}
 .brand small{font-weight:500;color:var(--muted);font-size:12px}
 nav{display:flex;gap:4px}
 nav button{border:0;background:transparent;color:var(--muted);padding:7px 14px;border-radius:8px;font:inherit;font-weight:600;cursor:pointer}
@@ -86,7 +86,7 @@ pre{background:var(--soft);border-radius:8px;padding:10px;overflow:auto;font-siz
 </head>
 <body>
 <header>
-  <div class="brand"><span class="dot"></span>Nyala <small id="ver"></small></div>
+  <div class="brand"><svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#143A2E"/><path d="M25 29C20 24 17 17 18 11 18 8 20 6 23 4c-1 3-1 6 0 10 1 5 3 9 6 13z" fill="#F3BC57"/><path d="M39 29c5-5 8-12 7-18 0-3-2-5-5-7 1 3 1 6 0 10-1 5-3 9-6 13z" fill="#F3BC57"/><path d="M26 31c-5-2-10-2-15 3 4 3 10 4 14 2zM38 31c5-2 10-2 15 3-4 3-10 4-14 2z" fill="#E8A93A"/><path d="M32 27c-4 0-7 2-8 5-1 3 0 7 2 9 1 2 3 3 3 6l1 4c1 2 3 2 4 0l1-4c0-3 2-4 3-6 2-2 3-6 2-9-1-3-4-5-8-5z" fill="#E8A93A"/><path d="M32 28l1.5 11-.5 9-1 2-1-2-.5-9z" fill="#F5F1E6"/><circle cx="28" cy="36" r="1.4" fill="#143A2E"/><circle cx="36" cy="36" r="1.4" fill="#143A2E"/></svg>Nyala <small id="ver"></small></div>
   <nav>
     <button class="tab active" data-tab="chat">Chat</button>
     <button class="tab" data-tab="image">Image</button>

@@ -12,8 +12,16 @@ mkdir -p "$ENG/build" "$OBJ"
 
 if [ ! -x "$CXX" ]; then
     echo "error: compiler not found at $CXX" >&2
+    echo "       Put w64devkit in toolchain/w64devkit/ (see README Installation)." >&2
     exit 1
 fi
+for lib in libllama.dll.a libggml.dll.a libggml-base.dll.a; do
+    if [ ! -f "$ENG/runtime/ggml/$lib" ]; then
+        echo "error: pinned runtime import library not found: runtime/ggml/$lib" >&2
+        echo "       Put the b13656-mix-68a3149 layout (DLLs and lib*.dll.a) in runtime/ggml/ (see README Installation)." >&2
+        exit 1
+    fi
+done
 
 CXXFLAGS=(-O2 -std=c++17 -finput-charset=UTF-8 -fno-strict-aliasing
           -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
