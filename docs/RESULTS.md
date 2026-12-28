@@ -1582,3 +1582,40 @@ example when Ollama has a model loaded), changing the plan key. Limits:
 matching is metadata-exact and conservative (no fuzzy cross-quantization or
 different-shape matching); Ollama is loopback-only; Ollama settings such as
 context and sampling remain Ollama's.
+
+## 22. Shared storage: local import and hard-link dedupe — issue #76
+
+`nyala import PATH.gguf [--name NAME]` adds a local GGUF to the model store
+with a hard link when the source is on the same NTFS volume (no extra disk
+space) and copies it across volumes. `nyala dedupe [--apply] [--models]
+[--runtime]` finds identical files by size, full-file 64-bit FNV-1a hash and
+byte comparison; the default is a dry-run report, `--apply` replaces extra
+copies with hard links through a temporary rename.
+
+Measured in this workspace with the real runtime folders:
+
+* `nyala dedupe --runtime` scanned 55 files (3,753,317,888 bytes) and found 15
+  duplicate groups, 1,256,662,272 bytes (1.17 GiB) reclaimable:
+  `cublasLt64_12.dll` 451.6 MiB x3, `cublas64_12.dll` 95.4 MiB x3,
+  `ggml-cuda.dll` 634.1 MiB x2, and 12 smaller ggml CPU/tool DLLs shared
+  between `runtime/ggml` and `runtime/llama`.
+* `nyala dedupe --runtime --apply` linked all 15 copies with 0 skipped and 0
+  errors; re-running the dry run reported 0 reclaimable bytes and 18 already
+  linked entries. `runtime/llama` apparent size fell from 1.2 GiB to 26 MiB
+  while its files still work through the links.
+* `nyala dedupe --models` scanned 19 files (51.9 GB) and found 3 groups, all
+  already hard linked (0 bytes reclaimable): `models/sd` shares its VAE,
+  FLUX.2 Klein diffusion model and Qwen3-4B text encoder with the text/image
+  folders.
+* `tests/storage.py` 9/9 PASS on temporary directories: import hard link
+  (nlink 2, saved bytes reported), repeat import `already`, inside-store no-op,
+  rejection of bad names/missing/non-GGUF/different-content conflicts, dedupe
+  dry-run/apply/idempotent re-run, and runtime DLL dedupe across three folders.
+
+Limits: NTFS hard links only (copy fallback across volumes); identical bytes
+only (no cross-quantization or partial-shard dedupe); import is for `.gguf`
+text files, image models still come from `nyala pull`; the command never
+deletes files, so dedupe of a file the user later edits in place would affect
+its linked copies. Runtime dedupe was applied locally to this workspace's
+gitignored runtime folders; fresh checkouts still need one
+`nyala dedupe --runtime --apply`.

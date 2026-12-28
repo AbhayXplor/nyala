@@ -215,6 +215,15 @@ bash scripts/nyala.sh image --recipe flux2-klein-4b -p "make it night" --image f
 
 # list local text models and image recipes
 bash scripts/nyala.sh models
+
+# add an existing local GGUF to the model store (hard link when on the same
+# volume: no extra disk space; copies across volumes)
+bash scripts/nyala.sh import D:/models/MyModel-Q4_K_M.gguf --name my-model
+
+# report identical files in the model store and runtime folders (dry run),
+# then replace extra copies with hard links to save disk space
+bash scripts/nyala.sh dedupe
+bash scripts/nyala.sh dedupe --apply
 ```
 
 Options:
@@ -239,6 +248,8 @@ Options:
 | `--text-backend auto\|nyala\|llama\|ollama` | `serve`: `auto` (default) picks the best engine from the experience store, benchmarks once when there is no usable entry, falls back to llama.cpp if the model cannot load; `nyala` disables llama.cpp; `llama` always uses llama-server.exe; `ollama` forces the Ollama engine (for `-m MODEL_NAME`, or for a local GGUF paired with a matching Ollama model) |
 | `--ollama-url URL` | `serve`/`tune`: local Ollama server for `-m MODEL_NAME`, or as a same-model candidate for a local GGUF (default `http://127.0.0.1:11434`, or env `OLLAMA_HOST`; loopback `http://` only) |
 | `--ollama-model NAME` | `serve`/`tune`: pair a local GGUF with this installed Ollama model instead of the automatic `/api/show` metadata match |
+| `--name NAME` | `import`: destination folder in the model store (default: file name without `.gguf`) |
+| `--apply`, `--models`, `--runtime` | `dedupe`: `--apply` replaces duplicate files with hard links (default dry run); `--models` / `--runtime` limit the scan to one area (default both) |
 | `--workload auto\|chat\|long\|even` | workload profile for engine scoring and probe prompt length: `auto` = `chat` (prefill weight 0.3, decode 0.7; probe ~103 tokens); `long` = 0.8/0.2 (~477 tokens); `even` = 0.5/0.5 (~239 tokens) |
 | `--engine-bench auto\|on\|off` | `serve`: `auto` (default) benchmarks engines once for models <= 4 GiB; `on` always benchmarks (upgrades cached heuristic results); `off` uses the heuristic only (no benchmark) |
 | `--llama-server PATH` | `serve`: llama-server.exe for the fallback engine (default `runtime/llama/llama-server.exe`, or env `NYALA_LLAMA_SERVER`) |
