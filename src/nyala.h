@@ -174,6 +174,21 @@ struct Model {
 
 std::vector<std::string> gguf_discover_shards(const std::string& path);
 bool gguf_total_tensor_bytes(const std::vector<std::string>& shards, size_t& total, std::string& err);
+// Structural GGUF metadata used to match a local model with an Ollama model
+// (architecture, tensor shape and quantization file type; no weight hashing).
+struct GgufSignature {
+    std::string arch;
+    uint32_t block_count = 0;
+    uint32_t embedding_length = 0;
+    uint32_t feed_forward_length = 0;
+    uint32_t head_count = 0;
+    uint32_t head_count_kv = 0;
+    uint32_t key_length = 0;
+    uint32_t value_length = 0;
+    uint32_t context_length = 0;
+    int file_type = -1;  // GGUF general.file_type (15 = Q4_K_M)
+};
+bool gguf_signature(const std::string& path, GgufSignature& out, std::string& err);
 bool model_load(Model& m, GgmlEnv& env, const std::string& path, std::string& err);
 void model_free(Model& m);
 // Largest KV context (multiple of 256, max 32768) that fits in free device memory.
@@ -263,8 +278,10 @@ struct TextSelection {
     EngineScore nyala, llama, ollama;
     bool failed_nyala = false;  // known incompatible or quarantined
     bool failed_llama = false;
+    bool failed_ollama = false;
     int fail_nyala = 0;
     int fail_llama = 0;
+    int fail_ollama = 0;
     double updated = 0.0;
 };
 struct TextSelectKey {
@@ -288,7 +305,8 @@ std::string find_llama_server_path(const std::string& ggml_dir, const std::strin
 std::string llama_server_fingerprint(const std::string& exe);
 std::string path_basename(const std::string& path);
 TextSelectKey make_text_select_key(const std::string& models_dir, const std::string& model_path, const std::string& hw, const AutoPlan& plan, int batch,
-                                   int threads, const std::string& workload, const std::string& ggml_dir, const std::string& llama_explicit);
+                                   int threads, const std::string& workload, const std::string& ggml_dir, const std::string& llama_explicit,
+                                   const std::string& ollama_tag = "");
 TextSelectKey make_ollama_select_key(const std::string& models_dir, const std::string& url, const std::string& model, const std::string& ollama_version,
                                      const std::string& hw, const std::string& workload);
 bool experience_text_load(const TextSelectKey& k, TextSelection& out);
@@ -371,8 +389,20 @@ struct OllamaInfo {
     std::vector<std::string> models;  // /api/tags names
     int port = 11434;
 };
+struct OllamaMatch {
+    bool found = false;
+    std::string url;
+    int port = 0;
+    std::string version;
+    std::string model;
+    std::string reason;  // why this Ollama model matches
+    std::string error;
+};
 std::string ollama_default_url(const std::string& explicit_url);
 OllamaInfo ollama_discover(const std::string& url);
+// Find an installed Ollama model whose /api/show metadata matches the local
+// GGUF (same architecture, layer/embedding/head shape and quantization type).
+OllamaMatch ollama_match_model(const std::string& url, const GgufSignature& sig);
 // `nyala engines [--json]`: available text/image engines, optimization methods and learned state.
 int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const std::string& ggml_dir, const std::string& llama_explicit,
                 const std::string& ollama_url, bool json);
@@ -646,6 +676,7 @@ struct ServeOptions {
     std::string text_backend = "auto";   // auto | nyala | llama | ollama (auto = smart engine selection)
     std::string llama_server;            // optional llama-server.exe path for the fallback engine
     std::string ollama_url;              // external Ollama base URL (default http://127.0.0.1:11434 or OLLAMA_HOST)
+    std::string ollama_model;            // explicit Ollama model name paired with a local GGUF (optional)
     std::string workload = "auto";       // engine scoring workload: auto/chat | long | even
     std::string engine_bench = "auto";   // auto (bench once for models <= 4 GiB) | on | off
 };

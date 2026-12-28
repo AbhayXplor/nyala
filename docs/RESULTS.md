@@ -1548,3 +1548,37 @@ spare) and keeps 256 for Qwen3-4B (3059 MiB spare). `tests/auto_batch.py` 7/7
 PASS (plan JSON batch, explicit -b, CPU, tight budget, Qwen3-4B);
 `tests/auto_plan.py`, `tests/auto_fit.py`, `tests/product_api.py` and
 `tests/smart_text.py` still PASS after the change.
+
+## 21. Same-model Ollama candidate (local GGUF) — issue #74
+
+`serve` and `tune` can now pair a local GGUF with an installed Ollama model
+whose `/api/show` `model_info` matches the GGUF signature (architecture,
+block count, embedding/feed-forward length, attention head counts, key/value
+length and `general.file_type` quantization), or with an explicit
+`--ollama-model NAME`. The matched model joins built-in and llama.cpp as a
+third probe candidate with the same workload-aware prompt; challengers must
+beat the built-in engine by 25% and the highest score wins.
+
+Live measurement with Ollama 0.40.21 and Qwen3-0.6B Q4_K_M (CUDA, ctx 1024,
+chat workload, 103-token probe): built-in 11950.8 tok/s prefill, 331.6 tok/s
+decode (score 468.2); llama.cpp 9671.4 / 398.9 (score 560.0); Ollama
+`qwen3:0.6b` 23694.5 / 328.4 (score 466.4). The built-in engine stayed
+selected because neither challenger beat `468.2 * 1.25 = 585.2` (llama.cpp
+was 560.0, Ollama 466.4). The Ollama match reported `GGUF file_type 15,
+28 layers, 1024 embd`. `Qwen3-0.6B-Q8_0.gguf` correctly did not match the
+Q4_K_M Ollama model.
+
+Mock-Ollama test (`tests/ollama_local_select.py`, 12/12 PASS): metadata
+auto-match, three-engine `tune` selecting a much faster fake Ollama
+(score 3810 vs built-in 448), `serve` reusing the cached decision and
+rewriting the `model` field, cached restart with no new native probe, runtime
+fallback to the built-in engine after the mock stopped (`source: recovered`,
+`fail_ollama: 1`), and clear rejection of an unmatched quantization under
+forced `--text-backend ollama`. Existing `tests/ollama_engine.py` 16/16,
+`tests/smart_text.py`, `product_api`, `auto_plan`, `auto_fit` and
+`auto_batch` remain PASS. `smart_text.py` now fixes `--batch 256` for its
+cache tests because automatic batch can change with free GPU memory (for
+example when Ollama has a model loaded), changing the plan key. Limits:
+matching is metadata-exact and conservative (no fuzzy cross-quantization or
+different-shape matching); Ollama is loopback-only; Ollama settings such as
+context and sampling remain Ollama's.

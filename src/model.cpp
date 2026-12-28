@@ -128,6 +128,36 @@ bool gguf_total_tensor_bytes(const std::vector<std::string>& shards, size_t& tot
     return true;
 }
 
+bool gguf_signature(const std::string& path, GgufSignature& out, std::string& err) {
+    out = GgufSignature();
+    ggml_context* mctx = nullptr;
+    gguf_context* g = gguf_init_from_file(path.c_str(), {true, &mctx});
+    if (!g) {
+        err = "cannot open GGUF metadata: " + path;
+        return false;
+    }
+    KeyReader kr{g};
+    out.arch = kr.str("general.architecture");
+    auto key = [&](const char* suffix) { return out.arch + "." + suffix; };
+    out.block_count = kr.u32(key("block_count").c_str(), 0);
+    out.embedding_length = kr.u32(key("embedding_length").c_str(), 0);
+    out.feed_forward_length = kr.u32(key("feed_forward_length").c_str(), 0);
+    out.head_count = kr.u32(key("attention.head_count").c_str(), 0);
+    out.head_count_kv = kr.u32(key("attention.head_count_kv").c_str(), 0);
+    out.key_length = kr.u32(key("attention.key_length").c_str(), 0);
+    out.value_length = kr.u32(key("attention.value_length").c_str(), 0);
+    out.context_length = kr.u32(key("context_length").c_str(), 0);
+    const int64_t ft = kr.find("general.file_type");
+    if (ft >= 0) out.file_type = (int) kr.integer(ft);
+    gguf_free(g);
+    if (mctx) ggml_free(mctx);
+    if (out.arch.empty() || out.block_count == 0) {
+        err = "GGUF has no architecture metadata: " + path;
+        return false;
+    }
+    return true;
+}
+
 ggml_tensor* Model::get(const std::string& name) const {
     auto it = w.find(name);
     return it == w.end() ? nullptr : it->second;

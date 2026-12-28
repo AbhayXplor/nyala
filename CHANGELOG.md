@@ -3,6 +3,25 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Same-model Ollama candidate for local GGUF files: `serve` and `tune` now
+  match a local GGUF against installed Ollama models via `/api/show`
+  `model_info` (architecture, block count, embedding/feed-forward length,
+  attention head counts, key/value length, `general.file_type`
+  quantization), or accept an explicit `--ollama-model NAME`. A match joins
+  the built-in engine and llama.cpp as a third benchmark candidate with the
+  same workload-aware probe prompt; challengers must beat the built-in engine
+  by 25% and the highest score wins. Ollama requests are proxied with the
+  model rewritten; if Ollama fails at runtime, `serve` switches to the best
+  local engine, retries the request and records `source: recovered` and
+  `fail_ollama` in the experience store. Cache keys include the matched
+  Ollama model/URL/version. `tests/ollama_local_select.py` 12/12 with a mock
+  Ollama server (auto-match, three-engine tune, model rewrite, cached restart,
+  runtime fallback, unmatched quantization rejection); `tests/ollama_engine.py`
+  16/16, `tests/smart_text.py`, `product_api`, `auto_plan`, `auto_fit`,
+  `auto_batch` PASS. Live check on Qwen3-0.6B Q4_K_M matched `qwen3:0.6b`:
+  built-in 11951 prefill / 331.6 decode (score 468.2), llama.cpp 9671 / 398.9
+  (560.0), Ollama 23695 / 328.4 (466.4); built-in stayed selected because
+  neither challenger beat 1.25x and llama.cpp was below the margin.
 - Product direction: intelligent automatic optimization, one local API/UI for
   text and images, and multi-engine fallback where it helps.
 - Automatic prefill batch selection (issue #72): automatic and `--fit` planning

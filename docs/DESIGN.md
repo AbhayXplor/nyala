@@ -258,8 +258,38 @@ changes. Requests are proxied with raw body forwarding and the top-level
 `model` field set to the resolved Ollama name; JSON and SSE streaming follow
 the llama.cpp proxy path. Nyala's n-gram speculation is off for this engine,
 and context, sampling defaults and the model store stay under Ollama's control.
-Forced local backends with a model name, forced Ollama with a local GGUF path,
-missing models and an unreachable Ollama return clear errors before serving.
+Forced local backends with a model name, missing models and an unreachable
+Ollama return clear errors before serving.
+
+## Same-model Ollama candidate for local GGUF files
+
+`gguf_signature` reads a local GGUF header (architecture, block count,
+embedding and feed-forward length, attention head counts, key/value head
+length, `general.file_type`). `ollama_match_model` asks the local Ollama server
+for `/api/tags` and `/api/show` and accepts a model whose `model_info` has the
+same architecture, block count, embedding length, feed-forward length, head
+counts and key/value head length. Quantization must match exactly when the
+local `general.file_type` is known; an explicit `--ollama-model NAME` skips the
+metadata check and selects a named installed model instead. `nyala tune` and
+`serve` resolve this candidate for local GGUF files and include the matched
+model, URL and Ollama version in the experience cache key, so installing a new
+Ollama model triggers one fresh three-engine benchmark.
+
+The probe uses `probe_ollama_model` with the same workload-aware prompt text as
+the built-in and llama.cpp probes. Selection keeps the built-in engine unless
+a challenger's score is higher than `nyala_score * (1 + 0.25)`; among qualified
+challengers the highest score wins. `tune` probes all available engines and
+writes the winner. When Ollama wins a fresh `serve` benchmark, the external
+engine is activated with `ext.local_fallback = true`, so HTTP requests are
+proxied to Ollama with the model rewritten while the local GGUF remains
+available. On a proxy connection failure (502) with recovery allowed,
+`serve_recover_ollama` increments `fail_ollama`, quarantines the Ollama choice
+after repeated failures, stops the external state and starts the best local
+engine (llama.cpp if its cached score qualifies, otherwise built-in). The
+request is then handled locally and `/v1/system` reports `source: recovered`.
+A cached Ollama choice whose matching model is no longer installed switches to
+a local engine the same way. Forced `--text-backend ollama` with a local GGUF
+requires a match (auto or `--ollama-model`) and fails clearly otherwise.
 
 ## Web UI
 

@@ -691,7 +691,8 @@ std::string hw_fingerprint(const std::string& ggml_dir, const std::string& devic
 }
 
 TextSelectKey make_text_select_key(const std::string& models_dir, const std::string& model_path, const std::string& hw, const AutoPlan& plan, int batch,
-                                   int threads, const std::string& workload, const std::string& ggml_dir, const std::string& llama_explicit) {
+                                   int threads, const std::string& workload, const std::string& ggml_dir, const std::string& llama_explicit,
+                                   const std::string& ollama_tag) {
     TextSelectKey k;
     k.models_dir = models_dir;
     k.model_path = model_path;
@@ -700,6 +701,7 @@ TextSelectKey make_text_select_key(const std::string& models_dir, const std::str
     k.workload = selection_workload(workload);
     const std::string exe = find_llama_server_path(ggml_dir, llama_explicit);
     k.version = nyala_fingerprint() + "|" + llama_server_fingerprint(exe);
+    if (!ollama_tag.empty()) k.version += "|" + ollama_tag;
     k.key = "text|v" + std::to_string(kExpVersion) + "|" + k.hw + "|" + model_fingerprint(model_path) + "|" + k.plan + "|" + k.workload + "|" + k.version;
     return k;
 }
@@ -756,8 +758,10 @@ bool experience_text_load(const TextSelectKey& k, TextSelection& out) {
         score_from_json(e.get("ollama"), s.ollama);
         s.failed_nyala = sv_bool(e, "failed_nyala", false);
         s.failed_llama = sv_bool(e, "failed_llama", false);
+        s.failed_ollama = sv_bool(e, "failed_ollama", false);
         s.fail_nyala = (int) sv_num(e, "fail_nyala", 0.0);
         s.fail_llama = (int) sv_num(e, "fail_llama", 0.0);
+        s.fail_ollama = (int) sv_num(e, "fail_ollama", 0.0);
         s.updated = updated;
         out = s;
         return true;
@@ -802,8 +806,10 @@ bool experience_text_save(const TextSelectKey& k, const TextSelection& sel) {
     obj_set(e, "ollama", score_json(ol));
     obj_set(e, "failed_nyala", jbool(sel.failed_nyala));
     obj_set(e, "failed_llama", jbool(sel.failed_llama));
+    obj_set(e, "failed_ollama", jbool(sel.failed_ollama));
     obj_set(e, "fail_nyala", jnum(sel.fail_nyala));
     obj_set(e, "fail_llama", jnum(sel.fail_llama));
+    obj_set(e, "fail_ollama", jnum(sel.fail_ollama));
     bool replaced = false;
     for (auto& x : arr->arr) {
         if (x.type == SVal::OBJ && sv_str(x, "key") == k.key) {
@@ -1058,8 +1064,9 @@ std::string text_selection_json(const TextSelection& s) {
     snprintf(b, sizeof(b), ",\"updated\":%lld", (long long) s.updated);
     out += b;
     out += ",\"nyala\":" + score_json_str(s.nyala) + ",\"llama\":" + score_json_str(s.llama) + ",\"ollama\":" + score_json_str(s.ollama);
-    out += std::string(",\"failed_nyala\":") + (s.failed_nyala ? "true" : "false") + ",\"failed_llama\":" + (s.failed_llama ? "true" : "false");
-    out += ",\"fail_nyala\":" + std::to_string(s.fail_nyala) + ",\"fail_llama\":" + std::to_string(s.fail_llama) + "}";
+    out += std::string(",\"failed_nyala\":") + (s.failed_nyala ? "true" : "false") + ",\"failed_llama\":" + (s.failed_llama ? "true" : "false") +
+           ",\"failed_ollama\":" + (s.failed_ollama ? "true" : "false");
+    out += ",\"fail_nyala\":" + std::to_string(s.fail_nyala) + ",\"fail_llama\":" + std::to_string(s.fail_llama) + ",\"fail_ollama\":" + std::to_string(s.fail_ollama) + "}";
     return out;
 }
 
@@ -1598,6 +1605,60 @@ OllamaInfo ollama_discover(const std::string& url) {
     }
     info.reachable = true;
     return info;
+}
+
+OllamaMatch ollama_match_model(const std::string& url, const GgufSignature& sig) {
+    OllamaMatch m;
+    OllamaInfo info = ollama_discover(url);
+    if (!info.reachable) {
+        m.error = info.error.empty() ? "Ollama not reachable" : info.error;
+        return m;
+    }
+    m.url = info.url;
+    m.port = info.port;
+    m.version = info.version;
+    const std::string arch_key = sig.arch + ".block_count";
+    const std::string emb_key = sig.arch + ".embedding_length";
+    const std::string ff_key = sig.arch + ".feed_forward_length";
+    const std::string h_key = sig.arch + ".attention.head_count";
+    const std::string hkv_key = sig.arch + ".attention.head_count_kv";
+    const std::string kl_key = sig.arch + ".attention.key_length";
+    const std::string vl_key = sig.arch + ".attention.value_length";
+    for (const auto& name : info.models) {
+        HttpResult h = http_client(info.port, "POST", "/api/show", "{\"model\":\"" + jesc(name) + "\"}", 4);
+        if (h.status != 200) continue;
+        SVal j;
+        SParser jp(h.body);
+        if (!jp.parse(j) || j.type != SVal::OBJ) continue;
+        const SVal* mi = j.get("model_info");
+        if (!mi || mi->type != SVal::OBJ) continue;
+        auto sget = [&](const std::string& k) {
+            const SVal* v = mi->get(k.c_str());
+            return v && v->type == SVal::STR ? v->s : std::string();
+        };
+        auto nget = [&](const std::string& k) {
+            const SVal* v = mi->get(k.c_str());
+            return v && v->type == SVal::NUM ? (int) (v->n + 0.5) : 0;
+        };
+        if (sget("general.architecture") != sig.arch) continue;
+        if (nget(arch_key) != (int) sig.block_count) continue;
+        if (nget(emb_key) != (int) sig.embedding_length) continue;
+        if (sig.feed_forward_length && nget(ff_key) != (int) sig.feed_forward_length) continue;
+        if (sig.head_count && nget(h_key) != (int) sig.head_count) continue;
+        if (sig.head_count_kv && nget(hkv_key) != (int) sig.head_count_kv) continue;
+        if (sig.key_length && nget(kl_key) != (int) sig.key_length) continue;
+        if (sig.value_length && nget(vl_key) != (int) sig.value_length) continue;
+        const int oft = nget("general.file_type");
+        if (sig.file_type >= 0 && oft != sig.file_type) continue;
+        m.found = true;
+        m.model = name;
+        char why[192];
+        snprintf(why, sizeof(why), "same architecture, shape and quantization (GGUF file_type %d, %u layers, %u embd)", sig.file_type, sig.block_count, sig.embedding_length);
+        m.reason = why;
+        return m;
+    }
+    m.error = "no installed Ollama model matches this GGUF architecture, shape and quantization";
+    return m;
 }
 
 TextProbeResult probe_ollama_model(const std::string& url, const std::string& model, int gen_tokens, const std::string& prompt_text) {
