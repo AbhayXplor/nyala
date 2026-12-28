@@ -1502,7 +1502,8 @@ static Reply handle_request(ServeState& S, SOCKET fd, const std::string& method,
         r.body = "{\"version\":\"" + json_escape(version()) + "\",\"text_model\":\"" + json_escape(S.model_id) + "\",\"text_backend\":\"" + backend + "\"" +
                  (fb ? ",\"fallback_reason\":\"" + json_escape(active_reason) + "\"" : "") + ",\"device\":\"" + json_escape(dev) +
                  "\",\"context\":" + std::to_string(ctx) + ",\"threads\":" + std::to_string(S.threads) + ",\"batch\":" + std::to_string(batch) +
-                 ",\"plan\":" + plan_json(plan_snap) + ",\"engine_selection\":" + text_selection_json(sel_snap) + ",\"experience\":\"" + json_escape(experience_path_of(S.img.models_dir)) +
+                 ",\"plan\":" + plan_json(plan_snap) + ",\"engine_selection\":" + text_selection_json(sel_snap) + ",\"image_selection\":" + image_selection_json(image_selection_get(S.img)) +
+                 ",\"experience\":\"" + json_escape(experience_path_of(S.img.models_dir)) +
                  "\",\"models_dir\":\"" + json_escape(S.img.models_dir) + "\",\"image\":{\"running\":" + (running ? "true" : "false") +
                  ",\"url\":\"" + json_escape(img_url) + "\",\"idle_ttl_s\":" + std::to_string(S.img.idle_ttl) + ",\"recipes\":" + image_recipes_json(S.img.models_dir) + "}}";
         return r;
@@ -1750,6 +1751,10 @@ int serve_run(const ServeOptions& o) {
     S.img.sd_dir = o.sd_dir;
     S.img.idle_ttl = o.image_idle_ttl;
     S.img.attn = o.image_attn;
+    S.img.ggml_dir = o.ggml_dir;
+    S.img.device = (o.plan.device == "CPU") ? "cpu" : o.device;
+    S.img.threads = o.threads;
+    S.img.selection.requested = o.image_attn;
     {
         std::string id = o.model;
         for (char& c : id)

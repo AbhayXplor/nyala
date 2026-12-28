@@ -53,9 +53,11 @@ What nyala reuses from these binaries:
   `runtime/ggml/THIRD_PARTY_LICENSES.txt` and `BUILD_INFO.txt`).
 * Not committed. Nyala looks for it at `runtime/llama/llama-server.exe` (or
   `--llama-server PATH`, or env `NYALA_LLAMA_SERVER`). When present, `serve`
-  starts it as a separate managed subprocess if the built-in engine cannot load
-  a model (or with `--text-backend llama`) and proxies the OpenAI text endpoints
-  to it. No llama.cpp server code is linked into Nyala.
+  starts it as a separate managed subprocess when the built-in engine cannot
+  load a model, when `--text-backend llama` is given, or when it wins a local
+  benchmark against the built-in engine by at least 25%; the selection uses
+  only measurements on the user's machine. The OpenAI text endpoints are
+  proxied to it. No llama.cpp server code is linked into Nyala.
 
 ## Toolchain
 

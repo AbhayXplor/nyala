@@ -582,10 +582,11 @@ double selection_score(double prefill_tps, double decode_tps, const std::string&
     return denom > 0.0 ? 1.0 / denom : 0.0;
 }
 
-// Switching away from the in-process built-in engine costs a subprocess start
-// and extra memory, so llama.cpp must win by a clear margin (measurement noise
-// on the short probe is a few percent).
-double engine_switch_margin() { return 0.10; }
+// Switching away from the in-process built-in engine costs a subprocess start,
+// extra memory and small behavior differences (llama-server applies its own
+// chat template, e.g. Qwen3 thinking mode), so llama.cpp must win by a clear
+// margin. Probe noise plus transient GPU/CPU disturbances stay below this.
+double engine_switch_margin() { return 0.25; }
 
 std::string model_fingerprint(const std::string& model_path) {
     unsigned long long sz = 0, mt = 0;
@@ -777,6 +778,186 @@ bool experience_text_save(const TextSelectKey& k, const TextSelection& sel) {
     return write_store(k.models_dir, root);
 }
 
+// ---------------------------------------------------------------------------
+// Image experience store
+// ---------------------------------------------------------------------------
+std::string find_sd_server_path(const std::string& sd_dir) {
+    const char* ext = getenv("NYALA_SD_URL");
+    if (ext && *ext) return std::string("external:") + ext;
+    std::string p = slashes(sd_dir);
+    while (!p.empty() && p.back() == '/') p.pop_back();
+    if (p.size() < 4 || lowered(p.substr(p.size() - 4)) != ".exe") p += "/sd-server.exe";
+    return local_file_exists(p) ? p : "";
+}
+
+std::string sd_server_fingerprint(const std::string& sd_dir) {
+    const std::string p = find_sd_server_path(sd_dir);
+    if (p.empty()) return "sd-absent";
+    if (p.rfind("external:", 0) == 0) return "sd-external|" + lowered(p);
+    unsigned long long sz = 0, mt = 0;
+    if (!file_stat(p, sz, mt)) return "sd-absent";
+    char b[256];
+    snprintf(b, sizeof(b), "sd-%llu-%llu", sz, mt);
+    return lowered(p) + "|" + b;
+}
+
+std::string make_image_select_key(const std::string& models_dir, const std::string& recipe, const std::string& hw, const std::string& sd_dir) {
+    (void) models_dir;
+    return "image|v" + std::to_string(kExpVersion) + "|" + hw + "|" + lowered(recipe) + "|" + sd_server_fingerprint(sd_dir);
+}
+
+bool experience_image_load(const std::string& models_dir, const std::string& key, ImageExperience& out) {
+    out = ImageExperience();
+    SVal root;
+    if (!read_store(models_dir, root)) return false;
+    const SVal* arr = root.get("image");
+    if (!arr || arr->type != SVal::ARR) return false;
+    for (const auto& e : arr->arr) {
+        if (e.type != SVal::OBJ) continue;
+        if (sv_str(e, "key") != key) continue;
+        const double updated = sv_num(e, "updated", 0.0);
+        if (updated > 0.0 && (double) time(nullptr) - updated > kExpMaxAgeSec) return false;
+        ImageExperience x;
+        x.found = true;
+        x.key = key;
+        x.recipe = sv_str(e, "recipe");
+        x.hw = sv_str(e, "hw");
+        x.attn = sv_str(e, "attn");
+        x.tuned = sv_bool(e, "tuned", false);
+        x.reason = sv_str(e, "reason");
+        x.tiling_over_px = sv_num(e, "tiling_over_px", 0.0);
+        x.tiling_learned = sv_bool(e, "tiling_learned", false);
+        x.updated = updated;
+        if (const SVal* fa = e.get("failed_attn"); fa && fa->type == SVal::ARR)
+            for (const auto& v : fa->arr)
+                if (v.type == SVal::STR && !v.s.empty()) x.failed_attn.push_back(v.s);
+        if (const SVal* sc = e.get("scores"); sc && sc->type == SVal::ARR) {
+            for (const auto& v : sc->arr) {
+                if (v.type != SVal::OBJ) continue;
+                ImageAttnScore r;
+                r.attn = sv_str(v, "attn");
+                r.ok = sv_bool(v, "ok", false);
+                r.ms = sv_num(v, "ms", 0.0);
+                r.error = sv_str(v, "error");
+                if (!r.attn.empty()) x.scores.push_back(r);
+            }
+        }
+        out = x;
+        return true;
+    }
+    return false;
+}
+
+bool experience_image_save(const std::string& models_dir, const std::string& key, const std::string& recipe, const std::string& hw, const ImageExperience& e) {
+    SVal root;
+    if (!read_store(models_dir, root) || root.type != SVal::OBJ) {
+        root = SVal();
+        root.type = SVal::OBJ;
+    }
+    obj_set(root, "version", jnum(kExpVersion));
+    SVal* arr = root.get_mut("image");
+    if (!arr || arr->type != SVal::ARR) {
+        obj_set(root, "image", SVal());
+        arr = root.get_mut("image");
+        arr->type = SVal::ARR;
+    }
+    const double now = (double) time(nullptr);
+    SVal x;
+    x.type = SVal::OBJ;
+    obj_set(x, "key", jstr(key));
+    obj_set(x, "recipe", jstr(recipe));
+    obj_set(x, "hw", jstr(hw));
+    obj_set(x, "attn", jstr(e.attn));
+    obj_set(x, "tuned", jbool(e.tuned));
+    obj_set(x, "reason", jstr(e.reason));
+    obj_set(x, "updated", jnum(now));
+    if (e.tiling_over_px > 0.0 && e.tiling_learned) {
+        obj_set(x, "tiling_over_px", jnum(e.tiling_over_px));
+        obj_set(x, "tiling_learned", jbool(true));
+    } else {
+        obj_set(x, "tiling_over_px", jnum(0));
+        obj_set(x, "tiling_learned", jbool(false));
+    }
+    SVal fa;
+    fa.type = SVal::ARR;
+    for (const auto& n : e.failed_attn) fa.arr.push_back(jstr(n));
+    obj_set(x, "failed_attn", fa);
+    SVal sc;
+    sc.type = SVal::ARR;
+    for (const auto& r : e.scores) {
+        SVal so;
+        so.type = SVal::OBJ;
+        obj_set(so, "attn", jstr(r.attn));
+        obj_set(so, "ok", jbool(r.ok));
+        obj_set(so, "ms", jnum(r.ms));
+        obj_set(so, "error", jstr(r.error));
+        sc.arr.push_back(so);
+    }
+    obj_set(x, "scores", sc);
+    bool replaced = false;
+    for (auto& v : arr->arr) {
+        if (v.type == SVal::OBJ && sv_str(v, "key") == key) {
+            v = x;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) arr->arr.push_back(x);
+    if (arr->arr.size() > 32) {
+        std::stable_sort(arr->arr.begin(), arr->arr.end(), [](const SVal& a, const SVal& b) { return sv_num(a, "updated", 0.0) < sv_num(b, "updated", 0.0); });
+        arr->arr.erase(arr->arr.begin(), arr->arr.begin() + (long) (arr->arr.size() - 32));
+    }
+    return write_store(models_dir, root);
+}
+
+std::string image_selection_json(const ImageSelection& s) {
+    std::string out = "{\"requested\":\"" + jesc(s.requested) + "\",\"active\":\"" + jesc(s.active) + "\",\"source\":\"" + jesc(s.source) + "\",\"tuned\":" +
+                      (s.tuned ? "true" : "false") + ",\"tiling_over_px\":";
+    char b[64];
+    snprintf(b, sizeof(b), "%.0f", s.tiling_over_px);
+    out += b;
+    out += std::string(",\"tiling_learned\":") + (s.tiling_learned ? "true" : "false") + ",\"failed_attn\":[";
+    for (size_t i = 0; i < s.failed_attn.size(); ++i) {
+        if (i) out += ",";
+        out += "\"" + jesc(s.failed_attn[i]) + "\"";
+    }
+    out += "],\"reason\":\"" + jesc(s.reason) + "\"}";
+    return out;
+}
+
+std::string experience_summary_json(const std::string& models_dir) {
+    SVal root;
+    read_store(models_dir, root);
+    SVal out;
+    out.type = SVal::OBJ;
+    obj_set(out, "path", jstr(experience_path_of(models_dir)));
+    auto pick = [](const SVal& src, const char* const* keys, size_t n) {
+        SVal o;
+        o.type = SVal::OBJ;
+        for (size_t i = 0; i < n; ++i)
+            if (const SVal* v = src.get(keys[i])) obj_set(o, keys[i], *v);
+        return o;
+    };
+    static const char* const kTextKeys[] = {"model", "hw", "workload", "engine", "basis", "reason", "nyala", "llama", "failed_nyala", "failed_llama", "fail_nyala", "fail_llama", "updated"};
+    static const char* const kImageKeys[] = {"recipe", "hw", "attn", "tuned", "tiling_over_px", "tiling_learned", "failed_attn", "scores", "reason", "updated"};
+    SVal tarr, iarr;
+    tarr.type = SVal::ARR;
+    iarr.type = SVal::ARR;
+    if (const SVal* t = root.get("text"); t && t->type == SVal::ARR)
+        for (const auto& e : t->arr)
+            if (e.type == SVal::OBJ) tarr.arr.push_back(pick(e, kTextKeys, sizeof(kTextKeys) / sizeof(kTextKeys[0])));
+    if (const SVal* im = root.get("image"); im && im->type == SVal::ARR)
+        for (const auto& e : im->arr)
+            if (e.type == SVal::OBJ) iarr.arr.push_back(pick(e, kImageKeys, sizeof(kImageKeys) / sizeof(kImageKeys[0])));
+    obj_set(out, "text_count", jnum((double) tarr.arr.size()));
+    obj_set(out, "image_count", jnum((double) iarr.arr.size()));
+    obj_set(out, "text", tarr);
+    obj_set(out, "image", iarr);
+    std::string txt;
+    jdump(out, txt);
+    return txt;
+}
+
 std::string text_selection_json(const TextSelection& s) {
     std::string out = "{\"engine\":\"" + jesc(s.engine) + "\",\"source\":\"" + jesc(s.source) + "\",\"basis\":\"" + jesc(s.basis) + "\",\"workload\":\"" +
                       jesc(s.workload) + "\",\"reason\":\"" + jesc(s.reason) + "\"";
@@ -801,6 +982,104 @@ std::string llama_server_command(const LlamaLaunch& l) {
     cmd += std::string(" -fa ") + (l.flash_attn ? "on" : "off");
     cmd += " -b " + std::to_string(l.batch) + " -np 1 --no-webui -a " + quote_arg(l.model_id);
     return cmd;
+}
+
+int cmd_engines(const std::string& models_dir, const std::string& sd_dir, const std::string& ggml_dir, const std::string& llama_explicit, bool json) {
+    const std::string llama = find_llama_server_path(ggml_dir, llama_explicit);
+    const std::string sd = find_sd_server_path(sd_dir);
+    const char* env_sd = getenv("NYALA_SD_URL");
+    const std::string sd_url = (env_sd && *env_sd) ? env_sd : "";
+    const bool sd_external = sd.rfind("external:", 0) == 0;
+    SVal root;
+    root.type = SVal::OBJ;
+    obj_set(root, "version", jstr(version()));
+    SVal text;
+    text.type = SVal::OBJ;
+    obj_set(text, "builtin", jstr(std::string("nyala ") + version()));
+    SVal ll;
+    ll.type = SVal::OBJ;
+    obj_set(ll, "found", jbool(!llama.empty()));
+    obj_set(ll, "path", jstr(llama));
+    obj_set(ll, "role", jstr("accelerator/fallback; managed llama-server subprocess"));
+    SVal flags;
+    flags.type = SVal::ARR;
+    for (const char* f : {"-ngl", "-ncmoe", "-ctk/-ctv", "-fa", "-b", "-c", "-t", "-np 1", "--no-webui"}) flags.arr.push_back(jstr(f));
+    obj_set(ll, "plan_mapped_flags", flags);
+    obj_set(text, "llama_cpp", ll);
+    obj_set(text, "switch_margin", jnum(engine_switch_margin()));
+    obj_set(text, "workloads", jstr("auto/chat (0.3 prefill, 0.7 decode), long (0.8/0.2), even (0.5/0.5)"));
+    obj_set(root, "text", text);
+    SVal image;
+    image.type = SVal::OBJ;
+    SVal sdv;
+    sdv.type = SVal::OBJ;
+    obj_set(sdv, "found", jbool(!sd.empty()));
+    obj_set(sdv, "path", jstr(sd_external ? sd_url : sd));
+    obj_set(sdv, "external", jbool(sd_external));
+    obj_set(sdv, "role", jstr("image engine; managed stable-diffusion.cpp server subprocess"));
+    obj_set(image, "sd_server", sdv);
+    obj_set(image, "attn_default", jstr("auto"));
+    SVal kernels;
+    kernels.type = SVal::ARR;
+    for (const char* k : {"auto", "flash", "sage", "sage1", "sage2", "sage2++", "int8", "sol", "spark", "sage3", "off"}) kernels.arr.push_back(jstr(k));
+    obj_set(image, "attn_kernels", kernels);
+    SVal tc;
+    tc.type = SVal::ARR;
+    for (const auto& k : default_image_attn_candidates()) tc.arr.push_back(jstr(k));
+    obj_set(image, "tune_candidates", tc);
+    obj_set(image, "tiling_default_px", jnum(2500000));
+    SVal ro;
+    ro.type = SVal::ARR;
+    for (const auto& k : runtime_image_attn_order()) ro.arr.push_back(jstr(k));
+    obj_set(image, "runtime_attn_order", ro);
+    obj_set(root, "image", image);
+    SVal exp;
+    const std::string esum = experience_summary_json(models_dir);
+    SParser ep(esum);
+    if (!ep.parse(exp) || exp.type != SVal::OBJ) {
+        exp = SVal();
+        exp.type = SVal::OBJ;
+    }
+    obj_set(root, "experience", exp);
+    if (json) {
+        std::string txt;
+        jdump(root, txt);
+        printf("%s\n", txt.c_str());
+        return 0;
+    }
+    printf("Nyala engines\n");
+    printf("  text\n");
+    printf("    built-in   nyala %s (in-process, default selection)\n", version());
+    if (!llama.empty()) printf("    llama.cpp  %s (benchmarked when models <= 4 GiB or --engine-bench on; needs +%.0f%% over built-in)\n", llama.c_str(), engine_switch_margin() * 100.0);
+    else printf("    llama.cpp  not found (place llama-server.exe in runtime/llama/ or pass --llama-server PATH)\n");
+    printf("  image\n");
+    if (!sd.empty()) printf("    sd-server  %s (%s)\n", sd_external ? sd_url.c_str() : sd.c_str(), sd_external ? "external URL" : "managed subprocess");
+    else printf("    sd-server  not found (see docs/IMAGE.md)\n");
+    printf("    attention  auto (learned/default); tune candidates:");
+    for (const auto& k : default_image_attn_candidates()) printf(" %s", k.c_str());
+    printf("\n    tiling     auto above %.2f MP (lowered when a retry needed tiling)\n", 2500000.0 / 1e6);
+    printf("  experience   %s\n", experience_path_of(models_dir).c_str());
+    const SVal* te = exp.get("text");
+    const SVal* ie = exp.get("image");
+    printf("    %zu text entries, %zu image entries\n", (te && te->type == SVal::ARR) ? te->arr.size() : 0, (ie && ie->type == SVal::ARR) ? ie->arr.size() : 0);
+    if (te && te->type == SVal::ARR) {
+        for (const auto& e : te->arr) {
+            if (e.type != SVal::OBJ) continue;
+            printf("    text  %s workload=%s -> %s (%s)\n", path_basename(sv_str(e, "model")).c_str(), sv_str(e, "workload").c_str(), sv_str(e, "engine").c_str(), sv_str(e, "basis").c_str());
+        }
+    }
+    if (ie && ie->type == SVal::ARR) {
+        for (const auto& e : ie->arr) {
+            if (e.type != SVal::OBJ) continue;
+            std::string failed;
+            if (const SVal* fa = e.get("failed_attn"); fa && fa->type == SVal::ARR)
+                for (const auto& f : fa->arr)
+                    if (f.type == SVal::STR) failed += (failed.empty() ? "" : ",") + f.s;
+            printf("    image %s attn=%s tuned=%s tiling=%s failed=[%s]\n", sv_str(e, "recipe").c_str(), sv_str(e, "attn", "(default)").c_str(), sv_bool(e, "tuned") ? "yes" : "no",
+                   sv_bool(e, "tiling_learned") ? (std::to_string((long long) sv_num(e, "tiling_over_px", 0.0)) + "px").c_str() : "default", failed.c_str());
+        }
+    }
+    return 0;
 }
 
 TextProbeResult probe_nyala_loaded(Engine& E, Tokenizer& tok, int gen_tokens) {
@@ -851,49 +1130,77 @@ TextProbeResult probe_nyala_loaded(Engine& E, Tokenizer& tok, int gen_tokens) {
         }
         if (pass == 1) r.ms = now_ms() - tp;  // timed prefill (stored temporarily)
     }
-    const double pp_ms = r.ms;
-    if (logits.empty()) {
-        r.error = "prefill returned no logits";
+    // Two timed runs; keep the better balanced result so a short external GPU
+    // or CPU disturbance does not get cached as this engine's speed.
+    int best_steps = 0;
+    double best_pp_ms = 0.0, best_dec_ms = 0.0, best_score = -1.0;
+    for (int run = 0; run < 2; ++run) {
         E.reset();
         E.n_past = 0;
-        return r;
-    }
-    int next = argmax_logits(logits.data(), (int) logits.size());
-    // One untimed decode step builds/captures the decode graph (same as bench).
-    int greedy_tok = -1;
-    if (E.n_past + gen_tokens + 1 < E.n_ctx) {
-        if (!E.eval({next}, logits, err, true, &greedy_tok)) {
-            r.error = "decode warm-up: " + err;
+        const double tp0 = now_ms();
+        for (int i = 0; i < (int) ids.size(); i += E.n_batch) {
+            const int n = std::min(E.n_batch, (int) ids.size() - i);
+            std::vector<int> chunk(ids.begin() + i, ids.begin() + i + n);
+            if (!E.eval(chunk, logits, err)) {
+                r.error = "prefill: " + err;
+                E.reset();
+                E.n_past = 0;
+                return r;
+            }
+        }
+        const double pp_ms = now_ms() - tp0;
+        if (logits.empty()) {
+            r.error = "prefill returned no logits";
             E.reset();
             E.n_past = 0;
             return r;
         }
-        if (greedy_tok >= 0) next = greedy_tok;
-    }
-    int steps = 0;
-    const double td0 = now_ms();
-    for (int k = 0; k < gen_tokens; ++k) {
-        if (E.n_past + 1 >= E.n_ctx) break;
-        greedy_tok = -1;
-        if (!E.eval({next}, logits, err, true, &greedy_tok)) {
-            r.error = "decode: " + err;
-            break;
+        int next = argmax_logits(logits.data(), (int) logits.size());
+        // One untimed decode step builds/captures the decode graph (same as bench).
+        int greedy_tok = -1;
+        if (run == 0 && E.n_past + gen_tokens + 1 < E.n_ctx) {
+            if (!E.eval({next}, logits, err, true, &greedy_tok)) {
+                r.error = "decode warm-up: " + err;
+                E.reset();
+                E.n_past = 0;
+                return r;
+            }
+            if (greedy_tok >= 0) next = greedy_tok;
         }
-        next = greedy_tok >= 0 ? greedy_tok : 0;
-        steps++;
+        int steps = 0;
+        const double td0 = now_ms();
+        for (int k = 0; k < gen_tokens; ++k) {
+            if (E.n_past + 1 >= E.n_ctx) break;
+            greedy_tok = -1;
+            if (!E.eval({next}, logits, err, true, &greedy_tok)) {
+                r.error = "decode: " + err;
+                break;
+            }
+            next = greedy_tok >= 0 ? greedy_tok : 0;
+            steps++;
+        }
+        const double dec_ms = now_ms() - td0;
+        if (!r.error.empty()) break;
+        if (steps <= 0 || pp_ms <= 0.0 || dec_ms <= 0.0) continue;
+        const double score = selection_score((double) ids.size() * 1000.0 / pp_ms, (double) steps * 1000.0 / dec_ms, "even");
+        if (score > best_score) {
+            best_score = score;
+            best_pp_ms = pp_ms;
+            best_dec_ms = dec_ms;
+            best_steps = steps;
+        }
     }
-    const double dec_ms = now_ms() - td0;
     E.reset();
     E.n_past = 0;
     r.prompt_tokens = (int) ids.size();
-    r.gen_tokens = steps;
-    r.ms = pp_ms + dec_ms;
-    if (!r.error.empty() || steps <= 0 || pp_ms <= 0.0 || dec_ms <= 0.0) {
+    r.gen_tokens = best_steps;
+    r.ms = best_pp_ms + best_dec_ms;
+    if (!r.error.empty() || best_steps <= 0 || best_pp_ms <= 0.0 || best_dec_ms <= 0.0) {
         if (r.error.empty()) r.error = "probe produced no tokens";
         return r;
     }
-    r.prefill_tps = r.prompt_tokens * 1000.0 / pp_ms;
-    r.decode_tps = steps * 1000.0 / dec_ms;
+    r.prefill_tps = r.prompt_tokens * 1000.0 / best_pp_ms;
+    r.decode_tps = best_steps * 1000.0 / best_dec_ms;
     r.ok = true;
     return r;
 }
@@ -955,37 +1262,56 @@ TextProbeResult probe_llama_server(int port, int gen_tokens) {
     }
     std::string body = "{\"prompt\":\"" + jesc(probe_prompt_text()) + "\",\"max_tokens\":" + std::to_string(gen_tokens) +
                        ",\"temperature\":0,\"cache_prompt\":false}";
-    const double t0 = now_ms();
-    HttpResult h = http_client(port, "POST", "/v1/completions", body, 90);
-    const double wall = now_ms() - t0;
-    if (h.status != 200) {
-        r.error = "completion request failed (HTTP " + std::to_string(h.status) + ")" + (h.err.empty() ? "" : ": " + h.err);
+    // Two timed runs on the same server; keep the better balanced result.
+    double best_score = -1.0, best_pp = 0.0, best_tg = 0.0, best_wall = 0.0;
+    int best_pn = 0, best_gn = 0;
+    std::string last_err;
+    for (int run = 0; run < 2; ++run) {
+        const double t0 = now_ms();
+        HttpResult h = http_client(port, "POST", "/v1/completions", body, 90);
+        const double wall = now_ms() - t0;
+        if (h.status != 200) {
+            last_err = "completion request failed (HTTP " + std::to_string(h.status) + ")" + (h.err.empty() ? "" : ": " + h.err);
+            continue;
+        }
+        SVal j;
+        SParser jp(h.body);
+        if (!jp.parse(j) || j.type != SVal::OBJ) {
+            last_err = "invalid JSON from llama-server";
+            continue;
+        }
+        const SVal* t = j.get("timings");
+        double pp = 0.0, tg = 0.0;
+        int pn = 0, gn = 0;
+        if (t && t->type == SVal::OBJ) {
+            pp = sv_num(*t, "prompt_per_second", 0.0);
+            tg = sv_num(*t, "predicted_per_second", 0.0);
+            pn = (int) sv_num(*t, "prompt_n", 0.0);
+            gn = (int) sv_num(*t, "predicted_n", 0.0);
+        }
+        if (pp <= 0.0 || tg <= 0.0) {
+            last_err = "llama-server response has no timings";
+            continue;
+        }
+        const double score = selection_score(pp, tg, "even");
+        if (score > best_score) {
+            best_score = score;
+            best_pp = pp;
+            best_tg = tg;
+            best_pn = pn;
+            best_gn = gn;
+            best_wall = wall;
+        }
+    }
+    if (best_score < 0.0) {
+        r.error = last_err.empty() ? "llama-server probe failed" : last_err;
         return r;
     }
-    SVal j;
-    SParser jp(h.body);
-    if (!jp.parse(j) || j.type != SVal::OBJ) {
-        r.error = "invalid JSON from llama-server";
-        return r;
-    }
-    const SVal* t = j.get("timings");
-    double pp = 0.0, tg = 0.0;
-    int pn = 0, gn = 0;
-    if (t && t->type == SVal::OBJ) {
-        pp = sv_num(*t, "prompt_per_second", 0.0);
-        tg = sv_num(*t, "predicted_per_second", 0.0);
-        pn = (int) sv_num(*t, "prompt_n", 0.0);
-        gn = (int) sv_num(*t, "predicted_n", 0.0);
-    }
-    if (pp <= 0.0 || tg <= 0.0) {
-        r.error = "llama-server response has no timings";
-        return r;
-    }
-    r.prefill_tps = pp;
-    r.decode_tps = tg;
-    r.prompt_tokens = pn;
-    r.gen_tokens = gn;
-    r.ms = wall;
+    r.prefill_tps = best_pp;
+    r.decode_tps = best_tg;
+    r.prompt_tokens = best_pn;
+    r.gen_tokens = best_gn;
+    r.ms = best_wall;
     r.ok = true;
     return r;
 }

@@ -54,11 +54,11 @@ What Nyala chooses automatically:
 | KV cache | f16, then q8_0 (with Hadamard rotation) when memory is tight, q4_0 only as last resort | `--kv-type`, `--kv-k`, `--kv-v` |
 | Scheduler op-offload | Load-time prefill probe; on only when >= 3% faster | `--op-offload on\|off` |
 | CPU threads | Physical core count at startup | `-t N` |
-| Text engine | `auto`: benchmark built-in vs llama.cpp once (models <= 4 GiB; `--engine-bench on` for all) and cache the winner in `models/.cache/nyala_experience.json`; llama.cpp must win by >= 10% to replace the built-in engine; unsupported models fall back to llama.cpp | `--text-backend auto\|nyala\|llama`, `--engine-bench auto\|on\|off`, `--llama-server PATH` |
+| Text engine | `auto`: benchmark built-in vs llama.cpp once (models <= 4 GiB; `--engine-bench on` for all) and cache the winner in `models/.cache/nyala_experience.json`; llama.cpp must win by >= 25% to replace the built-in engine; unsupported models fall back to llama.cpp | `--text-backend auto\|nyala\|llama`, `--engine-bench auto\|on\|off`, `--llama-server PATH` |
 | Text workload | `auto` = `chat` (decode-heavy); `long` favors prefill, `even` balances both | `--workload auto\|chat\|long\|even` |
 | Text failure recovery | Restart llama.cpp, else switch to the built-in engine; retry the request; quarantine an engine after repeated failures | `nyala tune`, experience store |
-| Image attention | `sage2++` default; one-time fallback to the backend default if the kernel fails | `--image-attn TYPE` |
-| Image VAE memory | Tiling auto-enabled above 2.5 MP; retry with tiling on allocation failure | `--vae-tiling auto\|on\|off`, `"vae_tiling"` |
+| Image attention | `auto`: tuned best kernel from the experience store, else `sage2++`; failed kernels are remembered and skipped; one-time fallback to the backend default if a kernel fails | `--image-attn TYPE`, `nyala tune --tune-image` |
+| Image VAE memory | Tiling auto-enabled above 2.5 MP; the threshold is lowered when a tiling retry was needed; retry with tiling on allocation failure | `--vae-tiling auto\|on\|off`, `"vae_tiling"` |
 | Image VRAM | Weights unloaded after 300 s idle so text keeps the GPU | `--image-idle-ttl SEC` |
 
 ## Supported models
@@ -96,7 +96,7 @@ inference-engine/
     auto.cpp      experience store, hardware/model fingerprints, engine probes, llama-server launcher
   tools/          gguf_dump.py, ref_logits.cpp (llama.cpp reference logits oracle)
   tests/          verify.py, serve_prefix.py, auto_fit.py, auto_plan.py, spec_decode.py,
-                  product_api.py, fallback.py, smart_text.py, image_api.py, serve_concurrent.py; results/ (not committed)
+                  product_api.py, fallback.py, smart_text.py, smart_image.py, image_api.py, serve_concurrent.py; results/ (not committed)
   bench/          run_bench.py (nyala vs llama-bench), compete.py (nyala vs llama.cpp vs Ollama), results/ (not committed)
   scripts/        build.sh, build_tools.sh, nyala.sh
   reference/llama_b13656_mix/  pinned ABI headers + MIT licence for the runtime bundle
@@ -185,6 +185,12 @@ bash scripts/nyala.sh --device cuda plan -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.
 # to the experience store (serve reuses it without benchmarking again)
 bash scripts/nyala.sh --device cuda -c 1024 tune -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --workload chat
 
+# benchmark image attention kernels and remember the fastest working one + failed kernels
+bash scripts/nyala.sh --device cuda tune --tune-image --recipe flux2-klein-4b
+
+# show available engines, optimization methods and learned decisions
+bash scripts/nyala.sh engines
+
 # HTTP API + web UI at http://127.0.0.1:8080/ (OpenAI-style, SSE with "stream": true)
 bash scripts/nyala.sh --device cuda -c 1024 -b 256 serve \
     -m models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf --port 8080
@@ -239,7 +245,8 @@ Options:
 | `--models-dir DIR` | models root (default `models`); image models live in `DIR/sd` |
 | `--sd-dir DIR` | directory with `sd-server.exe` for image generation (default `runtime/sd`) |
 | `--image-idle-ttl SEC` | `serve`: unload image weights from VRAM/RAM after `SEC` idle seconds (default 300; `<=0` never); the next image request reloads (~2 s) |
-| `--image-attn TYPE` | image attention kernel: `sage2++` (default), `auto`, `flash`, `sage`, `sage2`, `int8`, `spark`, `off`; falls back to `auto` once if the kernel fails |
+| `--image-attn TYPE` | image attention kernel: `auto` (default: tuned/learned kernel or `sage2++`), `flash`, `sage`, `sage1`, `sage2`, `sage2++`, `sage3`, `int8`, `sol`, `spark`, `off`; failed kernels are remembered; falls back to `auto` once if the kernel fails |
+| `--tune-image`, `--tune-attn LIST` | `tune --tune-image [--recipe RECIPE] [--tune-attn a,b,...]`: benchmark image attention kernels (256x256, 1 step), save the fastest working kernel and the failed kernels |
 | `--vae-tiling MODE` | image VAE decode tiling: `auto` (default; on above 2.5 MP), `on`, `off`; also `"vae_tiling"` per HTTP request |
 | `--recipe NAME` | image recipe for `image` (alias for `-m`) |
 | `-o, --output PATH`, `--width W`, `--height H`, `--steps N`, `--cfg-scale F`, `--negative TEXT` | `image` output and sampling options |

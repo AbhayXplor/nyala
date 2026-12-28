@@ -255,3 +255,55 @@ is active, text requests are proxied to it instead (it runs one slot, so they
 serialize upstream). Completions and chat support SSE streaming
 (`stream: true`): one JSON chunk per token, then a finish chunk and `[DONE]`.
 Errors after the stream headers are sent become an error chunk.
+
+## Automatic engine and method selection
+
+`src/auto.cpp` owns a small persistent experience store at
+`models/.cache/nyala_experience.json` (under `--models-dir`, ignored by git) and
+the probes that fill it. The store has a `text` array (max 64 entries) and an
+`image` array (max 32 entries); entries older than 30 days are ignored.
+
+**Text selection.** A text key is `text|v1|hardware|model fingerprint|plan
+fingerprint|workload|nyala build + llama-server build`. Hardware is the device
+name, total memory and thread count; model is path, size and mtime; plan is the
+automatic placement, KV types, batch and threads. `serve --text-backend auto`:
+
+1. Reuse a stored decision (no benchmark). A stored built-in incompatibility
+   (for example `lfm2`) skips the built-in load attempt entirely.
+2. Otherwise load the built-in engine when the model is compatible. The engine
+   probe (`probe_nyala_loaded`) and the llama.cpp probe (`probe_llama_server`)
+   use the same 128-token prompt and 12 generated tokens, take two timed samples
+   and keep the better balanced result. Models <= 4 GiB are benchmarked by
+   default (`--engine-bench auto`); `on` benchmarks any model and upgrades a
+   cached heuristic; `off` uses the heuristic only.
+3. Score each engine with `selection_score`: the harmonic mean of the weighted
+   prefill and decode rates (`chat` 0.3/0.7, `long` 0.8/0.2, `even` 0.5/0.5).
+   llama.cpp is chosen only when its score is at least 25% higher than the
+   built-in engine (switch cost, chat-template behavior parity, probe noise).
+4. On runtime failure the request is retried after `serve_recover_text`: restart
+   llama.cpp, else switch to the built-in engine if it is compatible, else mark
+   the engine failed. Failure counters increment; after repeated failures the
+   engine is quarantined for that key. Recovery state, scores, source
+   (`bench`, `cache`, `heuristic`, `fallback`, `forced`, `recovered`) and fail
+   counters are returned by `GET /v1/system.engine_selection`.
+
+`nyala tune -m MODEL [--workload ...] [--json]` runs both probes explicitly and
+saves the winner with `basis=bench`. llama-server is started with
+`llama_server_command`, mapping the plan to `-ngl`, `-ncmoe`, `-ctk/-ctv`,
+`-fa`, `-b`, `-c`, `-t`, `-np 1 --no-webui`.
+
+**Image selection.** An image key is `image|v1|hardware|recipe|sd-server build`.
+The entry stores the chosen attention kernel (`attn`), whether it was tuned,
+the failed kernel list, the benchmark scores and a learned VAE tiling threshold
+(`tiling_over_px`, default 2.5 MP). `image_generate` resolves the kernel before
+starting sd-server: explicit `--image-attn` wins; otherwise the tuned/learned
+kernel is used when it is not marked failed, else the fastest successful tuned
+score not marked failed, else the runtime order `sage2++`, `flash`, `sage`,
+`sage2`, backend default (`auto`). A failed kernel is recorded in the store and
+the current request retries once with the backend default. A memory failure
+below the current tiling threshold retries with tiling enabled and lowers the
+learned threshold to just below that image size on success.
+`nyala tune --tune-image` benchmarks candidate kernels at 256x256, 1 step after
+a 128x128 warm-up (two timed runs per kernel) and saves the fastest working one
+and the failed list. `GET /v1/system.image_selection` exposes the resolved
+state; `nyala engines [--json]` summarizes engines, methods and store entries.

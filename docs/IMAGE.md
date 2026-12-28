@@ -65,8 +65,10 @@ bash scripts/nyala.sh image --recipe flux2-klein-4b -p "a red boat" \
 Options: `--width`, `--height`, `--steps`, `--cfg-scale`, `--negative`,
 `--seed`, `--image`, `--mask`, `--strength`, `-o/--output`, `--models-dir`
 (default `models`), `--sd-dir` (default `runtime/sd`), `--image-attn TYPE`
-(default `sage2++`; also `auto`, `flash`, `sage`, `sage2`, `int8`, `spark`,
-`off`), `--vae-tiling auto|on|off` (default `auto`: on above 2.5 megapixels).
+(default `auto`: tuned/learned kernel or `sage2++`; also `flash`, `sage`,
+`sage1`, `sage2`, `sage2++`, `sage3`, `int8`, `sol`, `spark`, `off`),
+`--vae-tiling auto|on|off` (default `auto`: on above 2.5 megapixels or the
+learned threshold).
 
 Attention kernels: Nyala passes `--attn-type <TYPE>` to sd-server. SageAttention
 modes only change the diffusion transformer; unsupported layers use flash
@@ -74,16 +76,29 @@ attention. On an 8 GB RTX 4060 Laptop (sm_89), `sage2++` samples a 1024x1024
 4-step image in 4.42 s vs 4.89 s for the backend default (`auto` = flash), with
 a mean absolute pixel difference of 2.5/255 from the flash output (same
 composition, slightly different fur/texture detail). `sage3` needs SM120a
-kernels and is not available here. If the selected kernel fails to load or run,
-Nyala logs a warning, restarts sd-server with the backend default attention and
+kernels and is not available here.
+
+Automatic choice: the default `--image-attn auto` uses the experience store
+(`models/.cache/nyala_experience.json`) keyed by hardware, recipe and sd-server
+build. `nyala tune --tune-image [--recipe RECIPE] [--tune-attn a,b,...]`
+benchmarks attention kernels on a 256x256, 1-step image after a warm-up, saves
+the fastest working kernel and the kernels that failed on this hardware. Later
+runs use the tuned kernel, skip kernels marked failed, and fall back to the
+`sage2++`, `flash`, `sage`, `sage2`, backend-default order when no tuned
+result exists. An explicit `--image-attn TYPE` always overrides the stored
+choice. If the active kernel fails to load or run, Nyala logs a warning,
+records the failure, restarts sd-server with the backend default attention and
 retries the request once. The same fallback applies when a VAE decode or
 allocation fails: the request is retried with VAE tiling enabled.
 
 VAE tiling: automatic for images above 2.5 megapixels (e.g. 1600x1600 and
-larger). It trades ~20% decode time for ~1-3 GB less peak VRAM. 2048x2048
-(which fails at VAE decode without tiling on 8 GB) completes with tiling:
-46.2 s generate, 6.1 GB peak VRAM. Override per request with `"vae_tiling":
-true|false` in the HTTP body.
+larger). When a request below that threshold needed a tiling retry, Nyala
+lowers the learned threshold to just below that image size for the same
+hardware + recipe, so later requests of that size tile directly. It trades
+~20% decode time for ~1-3 GB less peak VRAM. 2048x2048 (which fails at VAE
+decode without tiling on 8 GB) completes with tiling: 46.2 s generate (4
+steps), 6.1 GB peak VRAM; 1 step took 34.0 s wall. Override per request with
+`"vae_tiling": true|false` in the HTTP body.
 
 ## Unified HTTP API
 
