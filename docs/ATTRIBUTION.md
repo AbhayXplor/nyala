@@ -97,10 +97,10 @@ What nyala reuses from these binaries:
 
 ## Benchmark reference
 
-`bench/run_bench.py` calls `llama-bench.exe` and `tests/verify.py` calls
-`llama-completion.exe` from the prebuilt bundle in
-`../work/runtime/unsloth_b13656/` for comparison. Those binaries are not part
-of nyala.
+`bench/compete.py` and `bench/run_bench.py` call `llama-bench.exe`, and
+`tests/verify.py` / `tests/gpt_oss.py` call `llama-completion.exe`, from the
+same prebuilt llama.cpp bundle. Put those optional tools in `runtime/llama/`
+(or set `NYALA_LLAMA_DIR`). They are not committed and are not part of nyala.
 
 ## nyala
 

@@ -21,7 +21,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NYALA = ROOT / "build" / "nyala.exe"
 REFLOG = ROOT / "build" / "ref_logits.exe"
-LLAMA_DIR = ROOT.parent / "work" / "runtime" / "unsloth_b13656"
+LLAMA_DIR = pathlib.Path(os.environ.get("NYALA_LLAMA_DIR", str(ROOT / "runtime" / "llama")))
 LLAMA_COMPLETION = LLAMA_DIR / "llama-completion.exe"
 GGML_DIR = ROOT / "runtime" / "ggml"
 N_PREDICT = 24

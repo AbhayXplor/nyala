@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased (v0.2 development)
+## 1.0.0-rc1 (unreleased)
+
+### Release readiness
+- V1 release candidate preparation (issue #82): version string `1.0.0-rc1`,
+  updated CLI description and friendly build/launcher preflight errors.
+- Rewritten README for a product presentation: original Nyala logo and brand
+  assets, live UI screenshots, installation and quick start, architecture,
+  developer API examples, a fair comparison using measured results and honest
+  limits. Full CLI/API reference moved to `docs/CLI.md`.
+- Original geometric nyala emblem in `assets/nyala-logo.svg`/`.png`; built-in
+  web UI uses the same mark in the header and as its favicon.
+- Repository guardrails: `tests/repo_check.py` (required release files, doc
+  and asset links, version consistency, no tracked binaries/weights) and
+  GitHub Actions workflow `.github/workflows/ci.yml` running on
+  `windows-latest`.
+- Benchmark and test scripts now use project-local `runtime/llama/` by default
+  (with `NYALA_LLAMA_DIR` override) instead of a sibling research folder.
+- Rewritten V1 `docs/RELEASE_CHECKLIST.md` with completed readiness checks and
+  explicit owner-approved launch gates; issue/milestone triage completed
+  (issues #15 and #19 closed as done; non-blocking work moved to Post-V1
+  milestones; launch gate tracked in issue #83).
 
 ### Added
 - Hugging Face pull improvements and competitive benchmark refresh (issue #80):

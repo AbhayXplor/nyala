@@ -26,7 +26,7 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NYALA = ROOT / "build" / "nyala.exe"
 GGML = ROOT / "runtime" / "ggml"
-LL = ROOT.parent / "work" / "runtime" / "unsloth_b13656"
+LL = pathlib.Path(os.environ.get("NYALA_LLAMA_DIR", str(ROOT / "runtime" / "llama")))
 QWEN = ROOT / "models" / "qwen3-0.6b" / "Qwen3-0.6B-Q4_K_M.gguf"
 QWEN_Q8 = ROOT / "models" / "qwen3-0.6b" / "Qwen3-0.6B-Q8_0.gguf"
 QWEN4B = ROOT / "models" / "qwen3-4b" / "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"

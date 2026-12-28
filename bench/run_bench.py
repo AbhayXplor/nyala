@@ -21,7 +21,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NYALA = ROOT / "build" / "nyala.exe"
-LLAMA_DIR = ROOT.parent / "work" / "runtime" / "unsloth_b13656"
+LLAMA_DIR = pathlib.Path(os.environ.get("NYALA_LLAMA_DIR", str(ROOT / "runtime" / "llama")))
 LLAMA_BENCH = LLAMA_DIR / "llama-bench.exe"
 GGML_DIR = ROOT / "runtime" / "ggml"
 THREADS = 6

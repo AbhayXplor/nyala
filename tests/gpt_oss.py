@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 GGML_DIR = ROOT / "runtime" / "ggml"
-LLAMA_DIR = Path(os.environ.get("NYALA_LLAMA_DIR", str(ROOT.parent / "work" / "runtime" / "unsloth_b13656")))
+LLAMA_DIR = Path(os.environ.get("NYALA_LLAMA_DIR", str(ROOT / "runtime" / "llama")))
 MODEL = ROOT / "models" / "gpt-oss-20b" / "gpt-oss-20b-MXFP4.gguf"
 NYALA = ROOT / "build" / "nyala.exe"
 

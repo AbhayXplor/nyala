@@ -26,11 +26,12 @@ QWEN = ROOT / "models" / "qwen3-0.6b" / "Qwen3-0.6B-Q4_K_M.gguf"
 
 
 def find_llama_server():
-    for p in (ROOT / "runtime" / "llama" / "llama-server.exe",
-              ROOT.parent / "work" / "runtime" / "unsloth_b13656" / "llama-server.exe"):
+    if os.environ.get("NYALA_LLAMA_DIR"):
+        p = pathlib.Path(os.environ["NYALA_LLAMA_DIR"]) / "llama-server.exe"
         if p.exists():
             return p
-    return None
+    p = ROOT / "runtime" / "llama" / "llama-server.exe"
+    return p if p.exists() else None
 
 
 def env():
@@ -120,7 +121,7 @@ def sse_text(raw):
 def main():
     exe = find_llama_server()
     if exe is None:
-        print("SKIP: llama-server.exe not found (runtime/llama or ../work/runtime/unsloth_b13656)")
+        print("SKIP: llama-server.exe not found (put it in runtime/llama or set NYALA_LLAMA_DIR)")
         return 0
     print(f"llama-server: {exe}")
 

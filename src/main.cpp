@@ -17,7 +17,7 @@ static void quiet_log(ggml_log_level, const char*, void*) {}
 
 static void print_usage() {
     printf(
-        "nyala %s - experimental ggml-based inference runtime\n"
+        "nyala %s - local inference runtime for GGUF text and diffusion image models\n"
         "\n"
         "usage: nyala [global options] <command> [options]\n"
         "\n"

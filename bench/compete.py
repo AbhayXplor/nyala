@@ -29,12 +29,12 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NYALA = ROOT / "build" / "nyala.exe"
 def find_llama_dir():
-    """Prefer the project-local llama.cpp runtime, then NYALA_LLAMA_DIR, then
-    the historical research folder outside the project."""
+    """Prefer NYALA_LLAMA_DIR when set, otherwise the project-local
+    runtime/llama directory."""
     cands = []
     if os.environ.get("NYALA_LLAMA_DIR"):
         cands.append(pathlib.Path(os.environ["NYALA_LLAMA_DIR"]))
-    cands += [ROOT / "runtime" / "llama", ROOT.parent / "work" / "runtime" / "unsloth_b13656"]
+    cands.append(ROOT / "runtime" / "llama")
     for c in cands:
         if (c / "llama-bench.exe").exists():
             return c
