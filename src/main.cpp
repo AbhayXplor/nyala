@@ -1146,8 +1146,9 @@ static int cmd_plan(Options& o) {
 }
 
 static std::string tune_score_json(const TextProbeResult& r, double score) {
-    char b[160];
-    snprintf(b, sizeof(b), "{\"ok\":%s,\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"score\":%.2f,\"error\":\"", r.ok ? "true" : "false", r.prefill_tps, r.decode_tps, score);
+    char b[224];
+    snprintf(b, sizeof(b), "{\"ok\":%s,\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"score\":%.2f,\"prompt_tokens\":%d,\"gen_tokens\":%d,\"error\":\"", r.ok ? "true" : "false", r.prefill_tps,
+             r.decode_tps, score, r.prompt_tokens, r.gen_tokens);
     return std::string(b) + esc_json(r.error) + "\"}";
 }
 
@@ -1222,6 +1223,7 @@ static int cmd_tune(Options& o) {
     po.kv_rot = o.kv_rot;
     po.flash_attn = o.flash_attn != 0;
     po.op_offload = o.op_offload;
+    po.workload = workload;
     NYALA_LOG("[tune] built-in engine: loading and benchmarking %s", o.model.c_str());
     TextProbeResult rn = probe_nyala_text(po, 12);
 
@@ -1256,7 +1258,7 @@ static int cmd_tune(Options& o) {
         l.kv_v = ggml_type_name(o.kv_type_v);
         l.flash_attn = o.flash_attn != 0;
         NYALA_LOG("[tune] llama.cpp engine: starting and benchmarking %s", exe.c_str());
-        rl = probe_llama_text(l, 12);
+        rl = probe_llama_text(l, 12, workload);
         rl.load_ok = rl.load_ok || rl.ok;
     }
 
@@ -1281,8 +1283,8 @@ static int cmd_tune(Options& o) {
     if (rn.ok && rl.ok) {
         sel.engine = sel.llama.score > sel.nyala.score * (1.0 + engine_switch_margin()) ? "llama" : "nyala";
         char rb[640];
-        snprintf(rb, sizeof(rb), "benchmark (%s): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp %.1f prefill, %.1f decode (score %.1f)", workload.c_str(), rn.prefill_tps,
-                 rn.decode_tps, sel.nyala.score, rl.prefill_tps, rl.decode_tps, sel.llama.score);
+        snprintf(rb, sizeof(rb), "benchmark (%s, probe %d tokens): built-in %.1f tok/s prefill, %.1f tok/s decode (score %.1f); llama.cpp %.1f prefill, %.1f decode (score %.1f)", workload.c_str(), rn.prompt_tokens,
+                 rn.prefill_tps, rn.decode_tps, sel.nyala.score, rl.prefill_tps, rl.decode_tps, sel.llama.score);
         sel.reason = rb;
     } else if (rn.ok) {
         sel.engine = "nyala";
@@ -1301,9 +1303,9 @@ static int cmd_tune(Options& o) {
                tune_score_json(rl, sel.llama.score).c_str());
     } else {
         printf("Nyala tune (text engines, workload=%s)\n", workload.c_str());
-        if (rn.ok) printf("  built-in  prefill %.1f tok/s, decode %.1f tok/s, score %.1f\n", rn.prefill_tps, rn.decode_tps, sel.nyala.score);
+        if (rn.ok) printf("  built-in  prefill %.1f tok/s, decode %.1f tok/s, score %.1f (probe %d prompt tokens)\n", rn.prefill_tps, rn.decode_tps, sel.nyala.score, rn.prompt_tokens);
         else printf("  built-in  failed: %s\n", rn.error.c_str());
-        if (rl.ok) printf("  llama.cpp prefill %.1f tok/s, decode %.1f tok/s, score %.1f\n", rl.prefill_tps, rl.decode_tps, sel.llama.score);
+        if (rl.ok) printf("  llama.cpp prefill %.1f tok/s, decode %.1f tok/s, score %.1f (probe %d prompt tokens)\n", rl.prefill_tps, rl.decode_tps, sel.llama.score, rl.prompt_tokens);
         else printf("  llama.cpp failed: %s\n", rl.error.c_str());
         printf("  choice    %s\n", sel.engine.c_str());
         printf("  reason    %s\n", sel.reason.c_str());

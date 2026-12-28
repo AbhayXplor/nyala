@@ -5,6 +5,18 @@
 ### Added
 - Product direction: intelligent automatic optimization, one local API/UI for
   text and images, and multi-engine fallback where it helps.
+- Workload-aware text engine probe length (issue #66): the built-in and
+  llama.cpp probes now prefill the same prompt sized by workload: ~103 tokens
+  for `chat`, ~239 for `even`, ~477 for `long` at context >= 1024 (shortened
+  for small contexts). `nyala tune --json` adds `prompt_tokens` and
+  `gen_tokens` per engine, and the selection reason, log and `/v1/system`
+  show the probe token count. On Qwen3-4B the long probe changed prefill from
+  2069 vs 1249 tok/s (69-token probe, built-in +65%) to 3330 vs 3433 tok/s
+  (477 tokens, llama +3%), so the built-in engine still wins under the 25%
+  switch margin. On Qwen3-0.6B long prompts, built-in prefill ~10-16k vs
+  llama.cpp ~9-14k tok/s put the llama weighed score near the 25% margin
+  (ratios 1.04-1.38 across runs; llama was chosen when it crossed), so the
+  long-workload choice can vary near the margin. `tests/smart_text.py` 12/12.
 - Automatic greedy n-gram speculation in serve (issue #65): when `--spec` is
   not given, serve uses n-gram speculation with 8 draft tokens and suffix match
   5 for greedy requests (temperature 0); `--spec 0` disables it and `--spec N`

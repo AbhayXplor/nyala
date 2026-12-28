@@ -156,11 +156,18 @@ def main():
             workloads = sorted(set(e.get("workload") for e in (store2.get("text") or [])))
             check("workload weights applied", chat_scores_ok and long_scores_ok and workloads == ["chat", "long"],
                   f"chat_choice={tj.get('choice')} long_choice={tj2.get('choice')} entries={workloads}")
+            ct, lt = ny.get("prompt_tokens", 0), n2.get("prompt_tokens", 0)
+            probe_ok = 80 <= ct <= 140 and 360 <= lt <= 560 and abs(ct - ll.get("prompt_tokens", -1)) <= 8 and \
+                abs(lt - l2v.get("prompt_tokens", -1)) <= 8 and lt >= 3 * ct and \
+                ("probe %d tokens" % lt) in tj2.get("reason", "") and n2.get("gen_tokens", 0) >= 10 and l2v.get("gen_tokens", 0) >= 10
+            check("workload-aware probe prompt length", probe_ok,
+                  f"chat={ct}/{ll.get('prompt_tokens')} tokens long={lt}/{l2v.get('prompt_tokens')} tokens gen={n2.get('gen_tokens')}/{l2v.get('gen_tokens')}")
         else:
             check("workload weights applied", False, "tune did not measure both engines")
 
-        # 3. Serve benchmark once, then reuse the cache. The long workload is
-        # prefill-heavy, where the built-in engine wins clearly on this model.
+        # 3. Serve benchmark once, then reuse the cache. With the workload-aware
+        # long probe (~477 tokens) the choice follows the measured scores with
+        # the 25% switch margin, so accept either engine here.
         auto_dir = tmp / "auto"
         auto_dir.mkdir()
         proc, log, base, ok, logpath = start_serve(QWEN, auto_dir, ["--engine-bench", "auto", "--workload", "long"], "smart_auto1.log")
@@ -171,9 +178,13 @@ def main():
             es = sj.get("engine_selection", {})
             backend1 = sj.get("text_backend")
             logtxt1 = logpath.read_text(errors="replace")
-            oks = backend1 == "nyala" and es.get("engine") == "nyala" and es.get("source") == "bench" and es.get("basis") == "bench" \
-                and es.get("workload") == "long" and es.get("nyala", {}).get("ok") and es.get("llama", {}).get("ok") and "[auto] engine probe" in logtxt1
-            check("serve benchmarks once and caches", ok and oks, f"backend={backend1} source={es.get('source')} reason={es.get('reason', '')[:90]}")
+            ny_s, ll_s = es.get("nyala", {}).get("score", 0), es.get("llama", {}).get("score", 0)
+            expected_engine = "llama" if (ny_s > 0 and ll_s > ny_s * 1.25) else "nyala"
+            expected_backend = "llama.cpp" if expected_engine == "llama" else "nyala"
+            oks = backend1 == expected_backend and es.get("engine") == expected_engine and es.get("source") == "bench" and es.get("basis") == "bench" \
+                and es.get("workload") == "long" and es.get("nyala", {}).get("ok") and es.get("llama", {}).get("ok") and "[auto] engine probe" in logtxt1 \
+                and "probe 477 tokens" in es.get("reason", "")
+            check("serve benchmarks once and caches", ok and oks, f"backend={backend1} expected={expected_engine} scores={ny_s:.1f}/{ll_s:.1f} reason={es.get('reason', '')[:80]}")
         finally:
             stop(proc, log)
         proc, log, base, ok, logpath = start_serve(QWEN, auto_dir, ["--engine-bench", "auto", "--workload", "long"], "smart_auto2.log")
@@ -183,9 +194,9 @@ def main():
             es = sj.get("engine_selection", {})
             st2, chat = request(base, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Say hi"}], "max_tokens": 4, "temperature": 0})
             logtxt2 = logpath.read_text(errors="replace")
-            oks = ok and sj.get("text_backend") == backend1 and es.get("engine") == "nyala" and es.get("source") == "cache" \
-                and es.get("basis") == "bench" and "[auto] engine probe" not in logtxt2 and "[auto] engine nyala (cache" in logtxt2 and st2 == 200 and "choices" in chat
-            check("serve reuses cached decision without benchmarking", oks, f"source={es.get('source')} probe={'probe' in logtxt2} chat={st2}")
+            oks = ok and sj.get("text_backend") == backend1 and es.get("engine") == expected_engine and es.get("source") == "cache" \
+                and es.get("basis") == "bench" and "[auto] engine probe" not in logtxt2 and ("[auto] engine " + expected_engine + " (cache") in logtxt2 and st2 == 200 and "choices" in chat
+            check("serve reuses cached decision without benchmarking", oks, f"source={es.get('source')} probe={'probe' in logtxt2} chat={st2} engine={es.get('engine')}")
         finally:
             stop(proc, log)
 
