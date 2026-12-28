@@ -67,7 +67,8 @@ static void print_usage() {
         "  --kv-v T          V cache type (overrides --kv-type for V)\n"
         "  --kv-rot on|off   Hadamard rotation for quantized KV caches (default: on)\n"
         "  --prefix-cache on|off  serve: reuse the KV cache across requests (default: on)\n"
-        "  --spec N          greedy speculation: max draft tokens per step (default: 0 = off; n-gram\n"
+        "  --spec N          greedy speculation: max draft tokens per step (generate/bench default: 0 = off;\n"
+        "                    serve default: 8 automatic for greedy requests; --spec 0 disables; n-gram\n"
         "                    drafter unless --spec-model is given)\n"
         "  --spec-min-match M  n-gram suffix length used for draft lookup (default: 3)\n"
         "  --spec-model PATH   draft model GGUF with the same vocabulary (greedy generate/bench)\n"
@@ -137,7 +138,9 @@ struct Options {
     int max_vram_mib = 0;      // --fit / auto plan budget cap in MiB (0 = free device memory)
     AutoPlan plan;             // plan chosen by apply_plan()
     int spec = 0;              // greedy speculation: max draft tokens (0 = off)
+    bool spec_set = false;     // user passed --spec (serve: disable the automatic 8-token default)
     int spec_min_match = 3;    // n-gram suffix length for draft lookup
+    bool spec_min_match_set = false;  // user passed --spec-min-match
     std::string spec_model;    // draft model GGUF (empty = n-gram drafter)
     int port = 8080;
     std::string host = "127.0.0.1";
@@ -314,10 +317,12 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--spec");
             if (!v) return false;
             o.spec = atoi(v);
+            o.spec_set = true;
         } else if (a == "--spec-min-match") {
             const char* v = need("--spec-min-match");
             if (!v) return false;
             o.spec_min_match = atoi(v);
+            o.spec_min_match_set = true;
         } else if (a == "--spec-model") {
             const char* v = need("--spec-model");
             if (!v) return false;
@@ -1397,7 +1402,9 @@ int main(int argc, char** argv) {
         so.kv_rot = o.kv_rot;
         so.prefix_cache = o.prefix_cache;
         so.spec = o.spec;
+        so.spec_set = o.spec_set;
         so.spec_min_match = o.spec_min_match;
+        so.spec_min_match_set = o.spec_min_match_set;
         so.models_dir = o.models_dir;
         so.sd_dir = o.sd_dir;
         so.image_idle_ttl = o.image_idle_ttl;

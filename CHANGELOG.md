@@ -5,6 +5,19 @@
 ### Added
 - Product direction: intelligent automatic optimization, one local API/UI for
   text and images, and multi-engine fallback where it helps.
+- Automatic greedy n-gram speculation in serve (issue #65): when `--spec` is
+  not given, serve uses n-gram speculation with 8 draft tokens and suffix match
+  5 for greedy requests (temperature 0); `--spec 0` disables it and `--spec N`
+  sets the draft length (explicit `--spec` keeps the 3-token suffix default
+  unless `--spec-min-match` is given). Sampled requests stay on the normal
+  path. `GET /v1/system.speculation` (`enabled`, `draft_tokens`, `kind`,
+  `automatic`, `min_match`) and the System tab show the setting; the startup
+  log says automatic/explicit/off. On Qwen3-0.6B CUDA greedy, copy-heavy text
+  got 1.8-5.6x decode with speculation; a fresh story prompt was 0.75-0.77x
+  with suffix match 3 (rejected drafts) and 367 tok/s vs 353-355 baseline
+  (+3%) with the automatic suffix match 5, while a self-repeating answer was
+  729 vs 345 tok/s (2.1x). `tests/spec_decode.py` 19/19 (adds serve auto,
+  streaming equality, --spec 0 disable); `tests/product_api.py` 11/11.
 - Quality-gated image execution options (issue #64): `nyala tune --tune-image`
   now also benchmarks sd-server execution options at 512x512 4 steps against
   the raw baseline: `--linear-type i8`, step caches (`spectrum` warmup=2,

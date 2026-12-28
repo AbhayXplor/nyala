@@ -324,3 +324,13 @@ is exposed in `GET /v1/system.image_selection` (`opt_level`, `opt_name`,
 `cache_option`, `opt_diff`, `opt_ms`, `opt_failed`); `nyala engines [--json]`
 summarizes engines, methods and store entries. With an external `NYALA_SD_URL`
 server only per-request cache fields are applied, not the linear flag.
+
+**Execution strategy: automatic greedy speculation.** `serve` enables n-gram
+speculative decoding for greedy requests when the user did not pass `--spec`:
+`spec = 8`, `spec_min_match = 5` (stricter than the explicit/CLI default 3 so
+fresh prose rarely proposes rejected drafts), `spec_auto = true`. An explicit
+`--spec N` sets the draft length and keeps suffix match 3 unless
+`--spec-min-match` is given; `--spec 0` disables speculation. Sampled requests
+ignore speculation. `/v1/system.speculation` reports `enabled`, `draft_tokens`,
+`kind`, `automatic` and `min_match`; the startup log states whether speculation
+is automatic, explicit or off.
