@@ -7,7 +7,7 @@
 <p align="center"><b>Local AI inference for GGUF text models and diffusion images, with automatic optimization.</b></p>
 
 <p align="center">
-  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-143A2E">
+  <img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-143A2E">
   <img alt="Platform: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-E8A93A">
   <img alt="Status: v1.0.0-rc1" src="https://img.shields.io/badge/status-v1.0.0--rc1-1F6F5C">
 </p>
@@ -30,11 +30,11 @@ can use it and still give you one interface.
 Named after the nyala, a small spiral-horned antelope that moves through dense
 bush where larger animals cannot. See [docs/NAMING.md](docs/NAMING.md).
 
-**Status:** `1.0.0-rc1` release candidate in a private repository. Built and
+**Status:** Public repository, `1.0.0-rc1` release candidate. Built and
 measured on one reference laptop (RTX 4060 Laptop 8GB, i7-13620H, 64 GB RAM,
-Windows x64). Other hardware and operating systems are untested. Public launch
-needs owner sign-off; see [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)
-and issue #83.
+Windows x64). Other hardware and operating systems are untested. An official
+V1 release (runtime packaging, tag and release notes) needs owner sign-off; see
+[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) and issue #83.
 
 ## Screenshots
 
@@ -201,7 +201,7 @@ remaining launch task (issue #83).
 Build and sanity-check the binary:
 
 ```bash
-cd inference-engine
+cd nyala
 bash scripts/build.sh          # builds build/nyala.exe
 bash scripts/build_tools.sh    # optional: builds build/ref_logits.exe for tests
 bash scripts/nyala.sh devices
@@ -453,8 +453,11 @@ rules and the pull-request workflow.
 * [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) - V1 readiness and launch checklist
 * [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md) - third-party components and licences
 * [docs/NAMING.md](docs/NAMING.md) - project name meaning and availability notes
+* [SECURITY.md](SECURITY.md) - how to report a vulnerability privately
 * [CHANGELOG.md](CHANGELOG.md) and [CONTRIBUTING.md](CONTRIBUTING.md)
 
-Nyala's source is released under the MIT licence (see [LICENSE](LICENSE)).
-ggml, llama.cpp and stable-diffusion.cpp are MIT-licensed; model weights keep
-their own licences.
+Nyala's own source is released under the Apache License 2.0 (see
+[LICENSE](LICENSE) and [NOTICE](NOTICE)). Bundled and linked third-party
+components (ggml, llama.cpp, stable-diffusion.cpp, Ollama) keep their MIT
+licences and copyright notices; see [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md).
+Model weights keep their own licences. Security reports: [SECURITY.md](SECURITY.md).

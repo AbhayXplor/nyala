@@ -1,0 +1,17 @@
+Nyala
+Copyright 2026 nyala contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Nyala uses third-party components under their own licences. Their copyright
+notices and licence texts are preserved:
+
+- ggml and llama.cpp (MIT). Copyright (c) 2023-2026 The ggml authors.
+  Pinned headers and licence: reference/llama_b13656_mix/.
+  Runtime binaries are not included in this repository; see docs/ATTRIBUTION.md.
+- stable-diffusion.cpp (MIT). Copyright (c) 2023 leejet.
+  Used as a separate, managed local subprocess; see docs/ATTRIBUTION.md.
+- Ollama (MIT). Optional external engine, not bundled or linked.
+- w64devkit toolchain (not included in this repository); see its own licences.
+
+See docs/ATTRIBUTION.md for the full list of third-party components and models.

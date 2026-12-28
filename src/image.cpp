@@ -24,7 +24,7 @@
 namespace nyala {
 
 // ---------------------------------------------------------------------------
-// Built-in image recipes (Apache-2.0 weights; attribution in THIRD_PARTY.md)
+// Built-in image recipes (Apache-2.0 weights; attribution in docs/ATTRIBUTION.md)
 // ---------------------------------------------------------------------------
 struct RecipeFile {
     const char* rel;    // path under models/sd (also the sd.cpp file id)

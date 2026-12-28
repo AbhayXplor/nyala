@@ -104,5 +104,7 @@ same prebuilt llama.cpp bundle. Put those optional tools in `runtime/llama/`
 
 ## nyala
 
-Source code in `src/`, scripts, tools, tests and docs: MIT licence, see
-`LICENSE`.
+Source code in `src/`, scripts, tools, tests and docs: Apache License 2.0,
+see `LICENSE` and `NOTICE`. Third-party components listed above keep their
+MIT licences and copyright notices; `reference/llama_b13656_mix/LICENSE` is
+kept unchanged.

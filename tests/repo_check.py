@@ -3,7 +3,8 @@
 
 Checks that tracked files exclude binaries/weights, that Markdown and HTML
 links resolve to files in the repository, that required release assets exist,
-and that the version string is consistent across code, README and CHANGELOG.
+that the Apache-2.0 licence and NOTICE are present, and that the version
+string is consistent across code, README and CHANGELOG.
 """
 from pathlib import Path
 import re
@@ -17,6 +18,8 @@ FAILURES = []
 REQUIRED = [
     "README.md",
     "LICENSE",
+    "NOTICE",
+    "SECURITY.md",
     "CONTRIBUTING.md",
     "CHANGELOG.md",
     "docs/ATTRIBUTION.md",
@@ -118,6 +121,19 @@ def check_version():
             fail(f"{rel}: version string {version} is not mentioned")
 
 
+def check_license():
+    license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+    if "Apache License" not in license_text or "Version 2.0" not in license_text:
+        fail("LICENSE: expected Apache License 2.0 text")
+    for rel in ("README.md", "CONTRIBUTING.md", "docs/ATTRIBUTION.md", "NOTICE"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        if "Apache" not in text:
+            fail(f"{rel}: expected Apache 2.0 licence mention")
+    ref_license = (ROOT / "reference" / "llama_b13656_mix" / "LICENSE").read_text(encoding="utf-8")
+    if "MIT License" not in ref_license or "The ggml authors" not in ref_license:
+        fail("reference/llama_b13656_mix/LICENSE: third-party MIT notice was changed")
+
+
 def main():
     files = tracked_files()
     check_tracked(files)
@@ -130,6 +146,7 @@ def main():
         if path.is_file():
             check_links(path)
     check_version()
+    check_license()
 
     if FAILURES:
         print("REPO CHECK FAIL")

@@ -1,5 +1,5 @@
 // nyala.h - core declarations for the nyala inference runtime.
-// Part of the nyala project. MIT licensed (see LICENSE).
+// Part of the nyala project. Apache-2.0 licensed (see LICENSE).
 #pragma once
 
 #include <cmath>
