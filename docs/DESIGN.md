@@ -206,6 +206,11 @@ xorshift-based generator seeded by `--seed`.
 * Auto context: 4096 baseline. If `-c` was not set, the planner tries 8192 and
   accepts it only when the placement, expert split and KV types are unchanged
   and at least 768 MiB stays spare. `-c 0` keeps the grow-into-spare behavior.
+* Prefill batch: when no `-b` was given, a fully GPU-resident plan (all layer
+  units on GPU, no CPU expert layers) with ctx >= 512 and >= 4 GiB spare after
+  weights + KV raises the batch from 256 to 512. The auto plan stores and
+  prints the chosen `batch`; explicit `-b` and CPU, partially offloaded or
+  tight-budget plans keep the requested/default value.
 * Fallback: on `--device auto`, if device init fails or no plan fits, the
   device becomes CPU. On an explicit `--device cuda`, the error is returned.
 * Output: the selected flags are applied to the options; the plan (mode,

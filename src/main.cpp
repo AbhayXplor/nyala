@@ -45,7 +45,8 @@ static void print_usage() {
         "  --device DEV      auto | cpu | cuda | <name substring>  (default: auto)\n"
         "  -t, --threads N   CPU threads (default: auto = physical CPU cores; e.g. 10 on i7-13620H)\n"
         "  -c, --ctx N       KV cache context size; 0 = auto-fit to free device memory (default: 4096)\n"
-        "  -b, --batch N     prefill batch size (default: 256)\n"
+        "  -b, --batch N     prefill batch size (default: 256; automatic planning uses 512 on a fully\n"
+        "                    GPU-resident model with >= 4 GiB spare; an explicit -b always wins)\n"
         "  -ngl, --n-gpu-layers N  layer units on GPU: last N blocks plus the output head; -1 = all (default)\n"
         "  --n-cpu-moe N     keep routed expert tensors of the first N layers on CPU (partial offload)\n"
         "  --cpu-moe         keep all routed expert tensors on CPU (same as --n-cpu-moe 999)\n"
@@ -122,6 +123,7 @@ struct Options {
     int threads = 0;  // 0 = auto: physical CPU cores (detected at startup)
     int ctx = 4096;
     int batch = 256;
+    bool batch_set = false;  // user passed -b/--batch
     int n_gpu_layers = -1;   // -1 = all layer units (blocks + head) on GPU when a GPU is used
     int n_cpu_moe = 0;       // first N layers: routed expert weights stay on CPU
     int n_predict = 64;
@@ -231,6 +233,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--batch");
             if (!v) return false;
             o.batch = atoi(v);
+            o.batch_set = true;
         } else if (a == "-ngl" || a == "--n-gpu-layers" || a == "--gpu-layers") {
             const char* v = need("--n-gpu-layers");
             if (!v) return false;
@@ -986,9 +989,10 @@ static int run_generation(Loaded& L, const Options& o, bool bench_mode, Loaded* 
     return 0;
 }
 
-static void fill_auto_plan(const FitPlan& p, const std::string& dev_name, const std::string& mode, AutoPlan& ap) {
+static void fill_auto_plan(const FitPlan& p, const std::string& dev_name, const std::string& mode, int batch, AutoPlan& ap) {
     ap = AutoPlan();
     ap.mode = mode;
+    ap.batch = batch;
     ap.device = dev_name;
     ap.gpu = p.ok && p.gpu;
     ap.n_gpu_layers = ap.gpu ? p.n_gpu_layers : 0;
@@ -1029,6 +1033,7 @@ static bool apply_plan(Options& o) {
         o.plan.mode = "manual";
         o.plan.device = o.device;
         o.plan.ctx = o.ctx;
+        o.plan.batch = o.batch;
         o.plan.kv_k = ggml_type_name(o.kv_type_k);
         o.plan.kv_v = ggml_type_name(o.kv_type_v);
         o.plan.reason = "explicit placement settings: automatic planning skipped";
@@ -1040,6 +1045,7 @@ static bool apply_plan(Options& o) {
     o.plan = AutoPlan();
     o.plan.mode = mode;
     o.plan.ctx = o.ctx;
+    o.plan.batch = o.batch;
     GgmlEnv env;
     std::string err;
     if (!env_init(env, o.ggml_dir, o.device, o.threads, err)) {
@@ -1089,7 +1095,19 @@ static bool apply_plan(Options& o) {
         }
     }
     env_free(env);
-    fill_auto_plan(plan, dev_name, mode, o.plan);
+    fill_auto_plan(plan, dev_name, mode, o.batch, o.plan);
+    // More prefill batch helps small fully GPU-resident models on long prompts
+    // (Qwen3-0.6B 480 tokens: +8-35% prefill at 512 vs 256) and only needs a
+    // few hundred MiB extra; require >= 4 GiB spare after weights + KV and keep
+    // 256 for tight budgets, partially offloaded models and CPU. An explicit
+    // -b always wins.
+    if (plan.ok && plan.gpu && plan.full_gpu && plan.n_cpu_moe == 0 && !o.batch_set && o.batch == 256 && plan.ctx >= 512 &&
+        plan.spare_bytes >= (4096ull << 20)) {
+        o.batch = 512;
+        o.plan.batch = 512;
+        if (o.plan.reason.size() < 230) o.plan.reason += "; prefill batch 512 (auto, >= 4 GiB spare)";
+        NYALA_LOG("[batch] automatic prefill batch 512 (fully GPU-resident, %.0f MiB spare)", plan.spare_bytes / 1048576.0);
+    }
     if (plan.ok && plan.gpu) {
         o.n_gpu_layers = plan.n_gpu_layers;
         o.n_cpu_moe = plan.n_cpu_moe;

@@ -1120,9 +1120,9 @@ static std::string plan_json_escape(const std::string& in) {
 std::string plan_json(const AutoPlan& p) {
     char buf[768];
     snprintf(buf, sizeof(buf),
-             "{\"mode\":\"%s\",\"device\":\"%s\",\"gpu\":%s,\"fallback\":%s,\"gpu_layers\":%d,\"units\":%d,\"n_cpu_moe\":%d,\"layers\":%d,\"context\":%d,"
+             "{\"mode\":\"%s\",\"device\":\"%s\",\"gpu\":%s,\"fallback\":%s,\"gpu_layers\":%d,\"units\":%d,\"n_cpu_moe\":%d,\"layers\":%d,\"context\":%d,\"batch\":%d,"
              "\"kv_k\":\"%s\",\"kv_v\":\"%s\",\"weights_mib\":%.1f,\"est_gpu_weights_mib\":%.1f,\"est_gpu_kv_mib\":%.1f,\"spare_mib\":%.1f,\"reason\":\"%s\"}",
-             plan_json_escape(p.mode).c_str(), plan_json_escape(p.device).c_str(), p.gpu ? "true" : "false", p.fallback ? "true" : "false", p.n_gpu_layers, p.n_units, p.n_cpu_moe, p.n_layer, p.ctx,
+             plan_json_escape(p.mode).c_str(), plan_json_escape(p.device).c_str(), p.gpu ? "true" : "false", p.fallback ? "true" : "false", p.n_gpu_layers, p.n_units, p.n_cpu_moe, p.n_layer, p.ctx, p.batch,
              plan_json_escape(p.kv_k).c_str(), plan_json_escape(p.kv_v).c_str(), p.weights_bytes / 1048576.0, p.est_gpu_weights / 1048576.0, p.est_gpu_kv / 1048576.0,
              p.spare_bytes / 1048576.0, plan_json_escape(p.reason).c_str());
     return buf;
