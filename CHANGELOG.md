@@ -5,6 +5,16 @@
 ### Added
 - Product direction: intelligent automatic optimization, one local API/UI for
   text and images, and multi-engine fallback where it helps.
+- Automatic prefill batch selection (issue #72): automatic and `--fit` planning
+  now raise the prefill batch from 256 to 512 when no `-b` was given, the plan
+  is fully GPU-resident (no CPU expert layers), ctx >= 512 and at least 4 GiB
+  stay spare after weights + KV. `AutoPlan.batch`, plan JSON and `nyala plan`
+  show the chosen batch; `-b`, CPU, partially offloaded and tight-budget plans
+  keep their value. Measured 480-token prefill on Qwen3-0.6B: 10367 -> 14049
+  tok/s at ctx 1024 (+35%), 10585-14470 -> 11456-18712 tok/s at ctx 8192
+  (+8-29%, noisy); Qwen3-4B saw no gain (3059 MiB spare stays at 256) and
+  batch 1024 gave no extra over 512 with lower decode (262 vs 305 tok/s).
+  `tests/auto_batch.py` 7/7; auto_plan, auto_fit, product_api, smart_text pass.
 - External Ollama text engine (issue #70): when `-m` is not a local GGUF file
   and `--text-backend` is `auto` or `ollama`, serve discovers the local Ollama
   server (`--ollama-url`, env `OLLAMA_HOST`, default

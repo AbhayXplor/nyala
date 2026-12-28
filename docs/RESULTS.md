@@ -1515,3 +1515,36 @@ only in Ollama. `tests/ollama_engine.py` 16/16 PASS (skips cleanly when Ollama
 is not reachable); `tests/smart_text.py` 12/12 and `tests/product_api.py` 11/11
 still PASS. The System tab engine/choice rows for Ollama were updated in code
 but not visually checked.
+
+### 20. Automatic prefill batch selection (issue #72)
+
+Automatic planning now chooses the prefill batch from the plan memory budget.
+When no `-b` was given and the plan is fully GPU-resident (all layer units on
+GPU, no CPU expert layers), ctx >= 512 and at least 4 GiB stay spare after
+weights + KV, the batch rises from 256 to 512. The plan JSON and `nyala plan`
+report `batch`; explicit `-b` and CPU, partially offloaded or tight-budget
+plans keep 256.
+
+Measured prefill on Qwen3-0.6B Q4_K_M and Qwen3-4B Q4_K_M, CUDA, synthetic
+prompt 480 tokens (`nyala bench --bench-tokens 480`):
+
+| model | ctx | threads | batch 256 | batch 512 | batch 1024 |
+|---|---:|---:|---|---|---|
+| Qwen3-0.6B | 1024 | 6 | 10367 tok/s | 14049 (+35%) | 13828 |
+| Qwen3-4B | 1024 | 6 | 3165 tok/s | 3358 (+6%) | 3460 |
+| Qwen3-0.6B run 1 | 8192 | 10 | 14470 tok/s | 18712 (+29%) | - |
+| Qwen3-0.6B run 2 | 8192 | 10 | 10585 tok/s | 11456 (+8%) | - |
+| Qwen3-4B | 8192 | 10 | 3162 tok/s | 3157 (flat) | - |
+
+Decode at ctx 1024: Qwen3-0.6B 298.1 (256), 305.5 (512), 262.2 (1024) tok/s;
+Qwen3-4B 77.2, 74.9, 76.5 tok/s. At ctx 8192 Qwen3-0.6B decode was
+343.9/276.8 (256) vs 300.9/260.4 (512); Qwen3-4B 75.2 (256) vs 70.6 (512).
+A short 103-token prompt showed no reliable prefill difference (6195 vs 5000
+tok/s), as expected when both batches process one prompt chunk. Limits: run
+variance is large (two ctx 8192 runs gave +29% and +8%), batch 1024 gave no
+extra gain over 512 and lowered decode on Qwen3-0.6B, and Qwen3-4B saw no
+prefill gain, so the 4 GiB spare threshold gives 512 to Qwen3-0.6B (5318 MiB
+spare) and keeps 256 for Qwen3-4B (3059 MiB spare). `tests/auto_batch.py` 7/7
+PASS (plan JSON batch, explicit -b, CPU, tight budget, Qwen3-4B);
+`tests/auto_plan.py`, `tests/auto_fit.py`, `tests/product_api.py` and
+`tests/smart_text.py` still PASS after the change.

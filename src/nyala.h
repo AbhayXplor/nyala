@@ -225,6 +225,7 @@ struct AutoPlan {
     int n_cpu_moe = 0;
     int n_layer = 0;
     int ctx = 0;
+    int batch = 256;              // prefill batch chosen by the planner
     std::string kv_k = "f16";
     std::string kv_v = "f16";
     size_t weights_bytes = 0;
