@@ -241,6 +241,36 @@ the upstream status/headers, relays chunked SSE incrementally as
 (honoring `Content-Length`). Image routes, UI, model listing and system info
 are unchanged; the built-in engine state is freed before the fallback starts.
 
+## Shared storage: import and dedupe
+
+`nyala import PATH.gguf [--name NAME]` adds a local GGUF to the model store
+without duplicating weights when possible. The destination is
+`models_dir/<name>/<file name>`; `name` defaults to the file name without
+`.gguf`. If the source is already under `models_dir`, import reports
+`already` and changes nothing. Otherwise it creates a hard link
+(`CreateHardLinkA`) on the same NTFS volume, which shares the file's disk
+blocks with no extra space; when a hard link is unavailable (for example a
+different volume), it copies the file through a temporary file and renames it
+into place. An existing destination with identical content is upgraded to a
+hard link when possible; different content is never overwritten. `--name`
+rejects separators, colons and `..`, so import cannot write outside the model
+store. `--json` reports source, destination, bytes, method
+(`hardlink`/`copy`/`already`) and `saved_bytes`.
+
+`nyala dedupe [--apply] [--models] [--runtime] [--json]` finds identical model
+and runtime files. It scans `models_dir` for weights (`.gguf`, `.safetensors`,
+`.onnx`, `.bin`, at least 1 MiB) and the runtime root derived from
+`--ggml-dir` (plus `--sd-dir` if outside it) for `.dll`, `.exe`, `.lib` files
+(at least 256 KiB), skipping reparse points, `.cache`, `.git` and `outputs`.
+Paths are canonicalized with `GetFullPathNameA`. Files are grouped by exact
+size first and only files whose size occurs more than once are hashed (64-bit
+FNV-1a over the whole file); hash-matched duplicates are byte-compared before
+any change. The default is a dry-run report of groups and reclaimable bytes.
+With `--apply`, each extra copy is verified equal and replaced by a hard link
+to the first file in the group through a temporary rename, so a failure never
+deletes data. Files already sharing an inode are skipped. Identical content is
+required; files that differ only in name or location are not merged.
+
 ## External Ollama engine
 
 If `-m` is not a local file, `serve --text-backend auto` (or `ollama`) asks the

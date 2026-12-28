@@ -39,6 +39,8 @@ static void print_usage() {
         "  pull    TARGET  download a model: text model name (qwen3-0.6b, qwen3-4b, ...), image recipe\n"
         "                  (flux2-klein-4b, z-image-turbo), hf://user/repo:QUANT, or URL\n"
         "  models  [--json]  list local text models and image recipes\n"
+        "  import  PATH.gguf [--name NAME]  add a local GGUF to the model store (hard link when possible, else copy)\n"
+        "  dedupe  [--apply] [--models] [--runtime] [--json]  find/replace identical model and runtime files with hard links\n"
         "\n"
         "global options:\n"
         "  --ggml-dir DIR    directory with ggml runtime DLLs (default: runtime/ggml)\n"
@@ -112,7 +114,10 @@ static void print_usage() {
         "  --image PATH      input image for `image` (reference edit; with --mask: inpaint)\n"
         "  --mask PATH       mask image for `image` inpainting\n"
         "  --strength F      img2img/inpaint strength for `image` (default 0.75 with --mask)\n"
-        "  --json            machine-readable output for bench / models / tune / engines\n",
+        "  --name NAME       import: destination folder name in the model store (default: file name without .gguf)\n"
+        "  --apply           dedupe: replace duplicate files with hard links (default is a dry-run report)\n"
+        "  --models          dedupe: scan only the model store; --runtime: scan only the runtime folders\n"
+        "  --json            machine-readable output for bench / models / import / dedupe / tune / engines\n",
         version());
 }
 
@@ -167,6 +172,10 @@ struct Options {
     std::string llama_server;            // serve: path to llama-server.exe for fallback
     std::string ollama_url;              // serve: external Ollama URL (empty = default)
     std::string ollama_model;            // serve/tune: explicit Ollama model paired with a local GGUF
+    std::string import_name;             // import: destination folder name in the model store
+    bool dedupe_apply = false;           // dedupe: replace duplicates with hard links
+    bool dedupe_models = false;          // dedupe: scan the model store
+    bool dedupe_runtime = false;         // dedupe: scan runtime folders
     std::string workload = "auto";        // engine scoring: auto/chat | long | even
     std::string engine_bench = "auto";    // serve: auto | on | off
     std::string output_path;
@@ -360,6 +369,16 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--bench-tokens");
             if (!v) return false;
             o.bench_tokens = atoi(v);
+        } else if (a == "--name") {
+            const char* v = need("--name");
+            if (!v) return false;
+            o.import_name = v;
+        } else if (a == "--apply") {
+            o.dedupe_apply = true;
+        } else if (a == "--models") {
+            o.dedupe_models = true;
+        } else if (a == "--runtime") {
+            o.dedupe_runtime = true;
         } else if (a == "--json") {
             o.json = true;
         } else if (a == "--logits-out") {
@@ -1467,6 +1486,20 @@ int main(int argc, char** argv) {
         return cmd_pull(o.extra[0], o.models_dir);
     }
     if (o.cmd == "models") return cmd_models(o.models_dir, o.json);
+    if (o.cmd == "import") {
+        if (o.extra.size() != 1) {
+            NYALA_LOG("error: usage: nyala import PATH.gguf [--name NAME]");
+            return 2;
+        }
+        return cmd_import(o.extra[0], o.import_name, o.models_dir, o.json);
+    }
+    if (o.cmd == "dedupe") {
+        if (!o.extra.empty()) {
+            NYALA_LOG("error: usage: nyala dedupe [--apply] [--models] [--runtime] [--json]");
+            return 2;
+        }
+        return cmd_dedupe(o.models_dir, o.ggml_dir, o.sd_dir, o.dedupe_models, o.dedupe_runtime, o.dedupe_apply, o.json);
+    }
     if (o.cmd == "plan") return cmd_plan(o);
     if (o.cmd == "tune") return cmd_tune(o);
     if (o.cmd == "engines") return cmd_engines(o.models_dir, o.sd_dir, o.ggml_dir, o.llama_server, o.ollama_url, o.json);

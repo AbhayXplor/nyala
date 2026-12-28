@@ -783,6 +783,11 @@ bool base64_decode(const std::string& text, std::string& out);
 // CLI commands: `nyala pull <target>`, `nyala models`, `nyala image ...`.
 int cmd_pull(const std::string& target, const std::string& models_dir);
 int cmd_models(const std::string& models_dir, bool json);
+// Shared storage: hard-link a local GGUF into models_dir, and report/apply
+// hard-link dedupe of identical model and runtime files.
+int cmd_import(const std::string& source, const std::string& name, const std::string& models_dir, bool json);
+int cmd_dedupe(const std::string& models_dir, const std::string& ggml_dir, const std::string& sd_dir, bool scan_models, bool scan_runtime, bool apply,
+               bool json);
 // JSON summary of local text models and image recipes (same shape as `models --json`).
 std::string models_json(const std::string& models_dir);
 // Image CLI entry. argv-style: recipe, prompt, output, and optional params.

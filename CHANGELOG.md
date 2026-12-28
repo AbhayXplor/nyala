@@ -3,6 +3,21 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Shared storage commands (issue #76): `nyala import PATH.gguf [--name NAME]`
+  adds a local GGUF to the model store with a hard link when it is on the same
+  NTFS volume (zero extra disk space) or copies across volumes; an existing
+  identical destination is reused, different content is never overwritten, and
+  `--name` rejects path traversal. `nyala dedupe [--apply] [--models]
+  [--runtime] [--json]` finds identical model weights and runtime DLL/EXE
+  files by size, full-file FNV-1a hash and byte comparison; dry-run reports
+  groups and reclaimable bytes, `--apply` replaces extra copies with hard
+  links through a safe temporary rename. `tests/storage.py` 9/9 PASS. Measured
+  on this workspace: runtime dry-run found 15 duplicate groups and
+  1,256,662,272 bytes (1.17 GiB) reclaimable across `runtime/ggml`,
+  `runtime/llama` and `runtime/sd` (cublasLt 451.6 MiB x3, cublas 95.4 MiB x3,
+  ggml-cuda 634.1 MiB x2, plus ggml CPU/tool DLLs); `--apply` linked 15 copies
+  with 0 errors and a re-run reported 0 reclaimable. Model store dry-run found
+  only already-linked copies (0 bytes reclaimable).
 - Same-model Ollama candidate for local GGUF files: `serve` and `tune` now
   match a local GGUF against installed Ollama models via `/api/show`
   `model_info` (architecture, block count, embedding/feed-forward length,
