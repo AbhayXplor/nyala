@@ -631,6 +631,25 @@ static void image_note_tiling_learned(ImageManager& m, const std::string& recipe
     }
 }
 
+static void image_note_low_vram_learned(ImageManager& m, const std::string& recipe, const std::string& why) {
+    if (m.exp.low_vram) return;
+    m.exp.low_vram = true;
+    m.low_vram_learned = true;
+    NYALA_LOG("[image] learned CPU offload for %s on this hardware: %s", recipe.c_str(), why.substr(0, 140).c_str());
+    ImageSelection s = image_selection_get(m);
+    s.offload = "cpu";
+    s.offload_reason = "learned after image memory error";
+    set_image_selection(m, s);
+    m.selection = s;
+    if (!m.exp_key.empty()) {
+        m.exp.found = true;
+        m.exp.recipe = recipe;
+        m.exp.hw = m.hw;
+        m.exp_key = make_image_select_key(m.models_dir, recipe, m.hw, m.sd_dir);
+        experience_image_save(m.models_dir, m.exp_key, recipe, m.hw, m.exp);
+    }
+}
+
 // Resolve the attention kernel and tiling threshold for this recipe + hardware
 // from the experience store, the tune result, or the default fallback order.
 static void resolve_image_selection(ImageManager& m, const std::string& recipe) {
@@ -654,12 +673,17 @@ static void resolve_image_selection(ImageManager& m, const std::string& recipe) 
         m.exp_recipe = recipe;
         m.exp_key = make_image_select_key(m.models_dir, recipe, hw, m.sd_dir);
     }
+    m.low_vram_learned = m.exp.low_vram;
     ImageSelection s;
     s.requested = m.attn;
     s.tuned = m.exp.tuned;
     s.failed_attn = m.exp.failed_attn;
     s.tiling_over_px = m.exp.tiling_learned ? m.exp.tiling_over_px : 0.0;
     s.tiling_learned = m.exp.tiling_learned;
+    if (m.low_vram != "off" && (m.low_vram_learned || m.offload_active)) {
+        s.offload = "cpu";
+        s.offload_reason = m.low_vram_learned ? "learned for this recipe on this hardware" : "retrying after image memory error";
+    }
     std::string active, source, why;
     if (!is_auto_attn(m.attn)) {
         if (m.attn_fallback) {
@@ -931,6 +955,50 @@ bool image_server_ensure(ImageManager& m, std::string& err) {
     if (m.idle_ttl > 0) cmd += " --weight-residency-ttl " + std::to_string(m.idle_ttl);
     if (!is_auto_attn(m.attn_resolved)) cmd += " --attn-type " + quote_arg(m.attn_resolved);
     if (!m.linear_active.empty() && m.linear_active != "raw" && m.linear_active != "auto") cmd += " --linear-type " + quote_arg(m.linear_active);
+    if (!m.max_vram.empty()) cmd += " --max-vram " + quote_arg(m.max_vram);
+    // Low-VRAM CPU offload: place weights in RAM and keep the text encoder and
+    // VAE on CPU. Enabled by --image-low-vram on, learned from an earlier
+    // memory failure, or automatic when recipe weights plus overhead exceed
+    // the GPU's total VRAM (for example 5.3 GiB of flux2-klein weights on a
+    // 4 GiB or 6 GiB card).
+    bool want_offload = false;
+    std::string offload_why;
+    if (m.low_vram != "off") {
+        if (m.offload_active) {
+            want_offload = true;
+            offload_why = m.low_vram_learned ? "learned for this recipe on this hardware" : "retrying after image memory error";
+        } else if (m.low_vram_learned) {
+            want_offload = true;
+            offload_why = "learned for this recipe on this hardware";
+        } else if (m.low_vram == "on") {
+            want_offload = true;
+            offload_why = "enabled by --image-low-vram on";
+        } else if (m.low_vram == "auto" && m.device != "cpu" && m.active_weights_bytes > 0) {
+            ggml_backend_dev_t gd = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (!gd) gd = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+            if (gd) {
+                size_t free_b = 0, total_b = 0;
+                ggml_backend_dev_memory(gd, &free_b, &total_b);
+                const unsigned long long need = m.active_weights_bytes + (1024ULL << 20);
+                if (total_b > 0 && need > (unsigned long long) total_b) {
+                    char wb[224];
+                    snprintf(wb, sizeof(wb), "recipe weights %llu MiB + 1024 MiB overhead exceed %llu MiB total VRAM", m.active_weights_bytes >> 20,
+                             (unsigned long long) (total_b >> 20));
+                    want_offload = true;
+                    offload_why = wb;
+                }
+            }
+        }
+    }
+    if (want_offload) {
+        cmd += " --offload-to-cpu --backend clip=cpu,vae=cpu";
+        m.offload_active = true;
+        NYALA_LOG("[image] low VRAM offload: %s; weights stay in RAM, text encoder and VAE run on CPU", offload_why.c_str());
+        ImageSelection s = image_selection_get(m);
+        s.offload = "cpu";
+        s.offload_reason = offload_why;
+        set_image_selection(m, s);
+    }
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -1135,6 +1203,8 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
     const Recipe* r = nullptr;
     if (!recipe_for_request(req.recipe, m.models_dir, r, err).empty()) return false;
     job.recipe = r->id;
+    m.active_weights_bytes = 0;
+    for (const auto& f : r->files) m.active_weights_bytes += f.bytes;
     resolve_image_selection(m, r->id);
     const int rw = req.width > 0 ? req.width : r->width;
     const int rh = req.height > 0 ? req.height : r->height;
@@ -1144,6 +1214,8 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
     // threshold starts at 2.5 MP and is lowered when a tiling retry was needed.
     bool tile = req.vae_tiling > 0 || (req.vae_tiling < 0 && (double) px > over_px);
     long long learn_px = 0;
+    bool learn_offload = false;
+    std::string learn_offload_why;
     bool tile_logged = false;
     bool opt_retry_done = false;
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -1212,6 +1284,7 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
                 return false;
             } else {
                 if (learn_px > 0) image_note_tiling_learned(m, r->id, learn_px);
+                if (learn_offload) image_note_low_vram_learned(m, r->id, learn_offload_why);
                 return true;
             }
         }
@@ -1233,6 +1306,17 @@ bool image_generate(ImageManager& m, const ImageRequest& req, ImageJob& job, std
             tile = true;
             tile_logged = false;
             if (lost) image_server_stop(m);
+            err.clear();
+            continue;
+        }
+        if ((mem_err || lost) && !m.offload_active && m.low_vram != "off") {
+            NYALA_LOG("warn: retrying image with CPU weight offload after: %s", err.c_str());
+            m.offload_active = true;
+            if (m.low_vram == "auto") {
+                learn_offload = true;
+                learn_offload_why = err;
+            }
+            image_server_stop(m);
             err.clear();
             continue;
         }
@@ -1290,6 +1374,8 @@ int cmd_image(const ImageCliOptions& o) {
     m.linear_override = o.linear;
     m.cache_mode_override = o.cache_mode;
     m.cache_option_override = o.cache_option;
+    m.low_vram = o.low_vram;
+    m.max_vram = o.max_vram;
     ImageRequest req;
     req.recipe = o.recipe;
     req.prompt = o.prompt;

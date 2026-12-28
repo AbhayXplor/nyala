@@ -3,6 +3,24 @@
 ## Unreleased (v0.2 development)
 
 ### Added
+- Image low-VRAM CPU offload and recovery (issue #78): `--image-low-vram
+auto|on|off` (default `auto`) and `--image-max-vram VALUE` (forwarded as
+  sd-server `--max-vram`). `on`, a learned entry, or `auto` when recipe weights
+  + 1 GiB exceed the GPU's total VRAM starts sd-server with `--offload-to-cpu
+  --backend clip=cpu,vae=cpu` (weights in RAM, text encoder and VAE on CPU) and
+  logs `[image] low VRAM offload: ...`. On an image memory error the request
+  retries with VAE tiling, then CPU weight offload, then the raw baseline;
+  a successful offload retry in `auto` mode is saved as `low_vram` in the image
+  experience store. `image_selection` reports `offload` and `offload_reason`.
+  `tests/image_offload.py` PASS (4/4): forced on generates and logs the
+  decision, auto leaves a fitting 8 GB recipe on GPU, an injected memory
+  failure retries tiling then offload without falsely learning success, and
+  invalid modes are rejected. Measured 256x256, 2 steps, flux2-klein-4b on the
+  8 GB RTX 4060: baseline 3.46 s (2.70 s generate) vs CPU offload 11.45 s
+  (10.63 s generate), about 3.3x slower; offload is therefore reserved for
+  low-VRAM cards, explicit `on`, or memory-error recovery. `--image-max-vram 3`
+  passed through to sd-server succeeded; a 0.5 GiB cap triggered the retry
+  sequence as expected.
 - Shared storage commands (issue #76): `nyala import PATH.gguf [--name NAME]`
   adds a local GGUF to the model store with a hard link when it is on the same
   NTFS volume (zero extra disk space) or copies across volumes; an existing

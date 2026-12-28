@@ -94,6 +94,9 @@ static void print_usage() {
         "  --image-linear TYPE   override sd-server --linear-type: raw | i8 (default: auto from tune)\n"
         "  --image-cache-mode M  override sd-server step cache: spectrum, dbcache, cache-dit, taylorseer, easycache\n"
         "  --image-cache-option S  sd-server cache_option string, e.g. warmup=2 or threshold=0.15,warmup=2\n"
+        "  --image-low-vram MODE image CPU offload: auto (default: when recipe weights + 1 GiB exceed total\n"
+        "                        VRAM, or retry with offload after a memory error), on, off\n"
+        "  --image-max-vram V    pass --max-vram V to sd-server (GiB or assignments, e.g. 6 or cuda0=6)\n"
         "  --text-backend MODE   serve: auto (default: select the best compatible engine from measurements/cache),\n"
         "                        nyala (built-in only), llama (always use llama-server.exe), ollama (external\n"
         "                        Ollama model name with -m)\n"
@@ -164,6 +167,8 @@ struct Options {
     std::string image_attn = "auto";  // auto = learned/tuned kernel or sage2++; or explicit kernel name
     std::string image_opt = "auto";   // auto/balanced | quality | speed
     std::string image_linear, image_cache_mode, image_cache_option;  // explicit execution overrides
+    std::string image_low_vram = "auto";  // auto/on/off: CPU weight offload for small GPUs
+    std::string image_max_vram;            // optional sd-server --max-vram budget
     bool tune_image = false;          // tune --tune-image: benchmark image attention kernels
     std::string tune_attn;            // optional comma-separated candidate list for --tune-image
     std::string tune_opt;             // --tune-opt off|a,b,... (default: all execution options)
@@ -475,6 +480,18 @@ static bool parse_args(int argc, char** argv, Options& o) {
             const char* v = need("--image-cache-option");
             if (!v) return false;
             o.image_cache_option = v;
+        } else if (a == "--image-low-vram") {
+            const char* v = need("--image-low-vram");
+            if (!v) return false;
+            if (strcmp(v, "auto") != 0 && strcmp(v, "on") != 0 && strcmp(v, "off") != 0) {
+                NYALA_LOG("error: --image-low-vram takes auto, on or off");
+                return false;
+            }
+            o.image_low_vram = v;
+        } else if (a == "--image-max-vram") {
+            const char* v = need("--image-max-vram");
+            if (!v) return false;
+            o.image_max_vram = v;
         } else if (a == "--recipe") {
             const char* v = need("--recipe");
             if (!v) return false;
@@ -1528,6 +1545,8 @@ int main(int argc, char** argv) {
         io.linear = o.image_linear;
         io.cache_mode = o.image_cache_mode;
         io.cache_option = o.image_cache_option;
+        io.low_vram = o.image_low_vram;
+        io.max_vram = o.image_max_vram;
         return cmd_image(io);
     }
 
@@ -1577,6 +1596,8 @@ int main(int argc, char** argv) {
         so.image_idle_ttl = o.image_idle_ttl;
         so.image_attn = o.image_attn;
         so.image_opt = o.image_opt;
+        so.image_low_vram = o.image_low_vram;
+        so.image_max_vram = o.image_max_vram;
         so.image_linear = o.image_linear;
         so.image_cache_mode = o.image_cache_mode;
         so.image_cache_option = o.image_cache_option;

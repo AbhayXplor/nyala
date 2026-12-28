@@ -239,6 +239,21 @@ Same fields, plus an input image as base64, data URL or a local file path in
 * The text model stays resident in VRAM. sd-server loads image components on
   demand and adapts to the free VRAM that is left (it offloads some weights to
   RAM when needed).
+* Low-VRAM CPU offload (`--image-low-vram auto|on|off`, default `auto`):
+  sd-server starts with `--offload-to-cpu --backend clip=cpu,vae=cpu` (weights
+  in RAM, text encoder and VAE on CPU) when `on`, when a previous retry was
+  learned for this recipe/hardware, or in `auto` when recipe weights + 1 GiB
+  overhead exceed the GPU's total VRAM. On a memory error the request retries
+  with VAE tiling, then CPU weight offload, then the raw baseline; a
+  successful offload retry in `auto` mode is saved as `low_vram: true` in the
+  image experience store. On the 8 GB RTX 4060, 256x256 2 steps:
+  flux2-klein-4b took 3.46 s normally vs 11.45 s with offload (about 3.3x
+  slower), so offload is kept for small cards, explicit `on`, or recovery.
+  `--image-max-vram VALUE` passes `--max-vram VALUE` to sd-server (GiB or
+  assignments such as `6` or `cuda0=6`); sd-server then limits its own device
+  budget, and a cap that is too small triggers the retry sequence above.
+  `/v1/system` `image_selection` reports `offload` (`off` or `cpu`) and
+  `offload_reason`.
 * `serve --image-idle-ttl SEC` (default 300, `<=0` never) passes
   `--weight-residency-ttl` to sd-server: after SEC idle seconds the image
   weights leave VRAM and RAM, so the text model can use that memory. The next

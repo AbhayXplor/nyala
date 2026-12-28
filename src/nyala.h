@@ -342,6 +342,7 @@ struct ImageExperience {
     std::string reason;
     double tiling_over_px = 0.0;    // learned tiling threshold (0 = default 2.5 MP)
     bool tiling_learned = false;
+    bool low_vram = false;          // learned: run sd-server with CPU offload on this hardware/recipe
     std::vector<std::string> failed_attn;
     std::vector<ImageAttnScore> scores;
     // Quality-gated execution options (measured against the raw baseline).
@@ -359,6 +360,9 @@ struct ImageSelection {
     bool tiling_learned = false;
     std::vector<std::string> failed_attn;
     std::string reason;
+    // CPU offload for low VRAM (--offload-to-cpu, text encoder and VAE on CPU).
+    std::string offload = "off";     // off | cpu
+    std::string offload_reason;
     // Chosen execution option.
     std::string opt_level = "auto";  // auto | quality | balanced | speed
     std::string opt_name = "baseline";
@@ -669,6 +673,8 @@ struct ServeOptions {
     int image_idle_ttl = 300;           // idle seconds before image weights leave VRAM (<=0: never)
     std::string image_attn = "auto";     // auto = use the learned/default kernel; or an explicit kernel name
     std::string image_opt = "auto";      // auto/balanced (quality gate 12/255), quality (raw), speed (gate 25/255)
+    std::string image_low_vram = "auto"; // auto | on | off: CPU weight offload for low-VRAM cards
+    std::string image_max_vram;          // optional sd-server --max-vram budget (GiB or assignments)
     std::string image_linear;            // explicit --image-linear (raw|i8); empty = auto
     std::string image_cache_mode;        // explicit --image-cache-mode; empty = auto
     std::string image_cache_option;      // explicit --image-cache-option; empty = auto
@@ -753,6 +759,11 @@ struct ImageManager {
     std::string linear_override;         // explicit --image-linear (empty = not set)
     std::string cache_mode_override;     // explicit --image-cache-mode
     std::string cache_option_override;   // explicit --image-cache-option
+    std::string low_vram = "auto";       // auto | on | off: CPU weight offload for small GPUs
+    std::string max_vram;                // optional sd-server --max-vram budget
+    bool offload_active = false;         // session: sd-server started with CPU offload
+    bool low_vram_learned = false;       // experience: offload needed for this recipe/hardware
+    unsigned long long active_weights_bytes = 0;  // current recipe weight size for the auto decision
     std::string opt_name = "baseline";
     std::string opt_source = "baseline";
     std::string opt_linear;              // "" = raw/default, "i8"
@@ -804,6 +815,7 @@ struct ImageCliOptions {
     int threads = 0;
     std::string image_opt = "auto";
     std::string linear, cache_mode, cache_option;
+    std::string low_vram = "auto", max_vram;
 };
 int cmd_image(const ImageCliOptions& o);
 // `nyala tune --tune-image [--recipe RECIPE] [--tune-attn a,b,...] [--json]`
